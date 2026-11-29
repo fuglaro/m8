@@ -556,13 +556,19 @@ fn answer(
             .{c.name},
         );
 
-    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, c.arguments, .{}) catch
+    var args = std.json.parseFromSliceLeaky(std.json.Value, arena, c.arguments, .{}) catch
         return failure(arena, c.id, "arguments could not be read", .{});
     if (args != .object) return failure(arena, c.id, "arguments could not be read", .{});
+    const argument_count = args.object.count();
+    args = try toolbox.stripLocked(arena, tool, args);
+    var raw_args = c.arguments;
+    if (args.object.count() != argument_count)
+        raw_args = try std.json.Stringify.valueAlloc(arena, args, .{});
 
     for (tool.properties) |prop| {
+        if (toolbox.locked(tool, prop.name)) continue;
         if (!prop.required) continue;
-        if (args != .object or args.object.get(prop.name) == null)
+        if (args.object.get(prop.name) == null)
             return failure(arena, c.id, "'{s}' is required", .{prop.name});
     }
 
@@ -599,9 +605,9 @@ fn answer(
         .value = try std.mem.join(arena, " ", tool.env_values),
     });
     // Enforce required top-level enums against converted strings before running the tool.
-    const call_env = try toolbox.callEnv(arena, args, c.arguments, c.id);
+    const call_env = try toolbox.callEnv(arena, args, raw_args, c.id);
     for (tool.properties) |prop| {
-        if (!prop.required or std.mem.indexOfScalar(u8, prop.name, '.') != null or
+        if (toolbox.locked(tool, prop.name) or !prop.required or std.mem.indexOfScalar(u8, prop.name, '.') != null or
             std.mem.endsWith(u8, prop.type, "[]") or std.mem.indexOfScalar(u8, prop.type, '|') == null) continue;
 
         // Restrict the value the command receives, not its original JSON type.

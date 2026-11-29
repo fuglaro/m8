@@ -97,7 +97,7 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
                 try s.write(t.description);
             }
             try s.objectField("parameters");
-            try toolbox.writeParameters(&s, t.properties);
+            try toolbox.writeToolParameters(&s, t);
             try s.endObject();
         }
         try s.endArray();

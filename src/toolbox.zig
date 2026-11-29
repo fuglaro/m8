@@ -260,11 +260,16 @@ pub fn parse(arena: Allocator, mode: Mode, header: []const u8, content: []const 
         }
     }
 
+    const env_vars: []const api.EnvVar = if (env_var.len > 0) try arena.dupe(api.EnvVar, &.{.{
+        .key = env_var,
+        .value = try std.mem.join(arena, " ", env_values.items),
+    }}) else &.{};
+
     return .{
         .name = name,
         .env_var = env_var,
         .env_values = env_values.items,
-        .env_vars = if (env_var.len > 0) &.{.{ .key = env_var, .value = try std.mem.join(arena, " ", env_values.items) }} else &.{},
+        .env_vars = env_vars,
         .description = std.mem.trim(u8, description.items, "\n"),
         .command = command,
         .shields = shields.items,
@@ -272,7 +277,41 @@ pub fn parse(arena: Allocator, mode: Mode, header: []const u8, content: []const 
     };
 }
 
-/// The environment a call hands its tool: one variable per scalar that has an
+/// Whether a ledger-provided environment value locks a declared parameter.
+pub fn locked(tool: Tool, name: []const u8) bool {
+    for (tool.env_vars) |v| {
+        const at = std.mem.indexOf(u8, v.key, name) orelse continue;
+        if (at == 2 and v.key.len == name.len + 4 and
+            std.mem.eql(u8, v.key[0..2], "__") and
+            std.mem.eql(u8, v.key[at + name.len ..], "__")) return true;
+    }
+    return false;
+}
+
+/// The parameter shape offered to the model. Ledger-locked properties remain
+/// part of the tool contract, but are supplied by the ledger rather than the
+/// model.
+pub fn modelProperties(arena: Allocator, tool: Tool) Allocator.Error![]const Property {
+    var out: std.ArrayList(Property) = .empty;
+    for (tool.properties) |p| if (!locked(tool, p.name)) {
+        try out.append(arena, p);
+    };
+    return out.items;
+}
+
+/// Remove model attempts to supply ledger-locked parameters. The caller uses
+/// this same sanitized value for scalar environment variables and raw JSON.
+pub fn stripLocked(arena: Allocator, tool: Tool, args: std.json.Value) Allocator.Error!std.json.Value {
+    if (args != .object) return args;
+    var object: std.json.ObjectMap = .empty;
+    var it = args.object.iterator();
+    while (it.next()) |entry| {
+        if (locked(tool, entry.key_ptr.*)) continue;
+        try object.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return .{ .object = object };
+}
+
 /// env spelling, the whole call as JSON, and which call it is.
 ///
 /// A scalar is a string, a number or a boolean — what a shell can read as a
@@ -333,9 +372,14 @@ pub fn writeSchema(s: *std.json.Stringify, t: Tool) SchemaError!void {
         try s.write(t.description);
     }
     try s.objectField("parameters");
-    try writeParameters(s, t.properties);
+    try writeToolParameters(s, t);
     try s.endObject();
     try s.endObject();
+}
+
+/// Write only parameters not supplied by ledger configuration.
+pub fn writeToolParameters(s: *std.json.Stringify, tool: Tool) SchemaError!void {
+    return writeObject(s, tool.properties, "", &.{}, tool);
 }
 
 /// The schema itself, without the field an api hangs it from.
@@ -344,7 +388,7 @@ pub fn writeSchema(s: *std.json.Stringify, t: Tool) SchemaError!void {
 /// `input_schema`. The schema under it is the same schema, so it is written
 /// here once and each codec names its own field.
 pub fn writeParameters(s: *std.json.Stringify, props: []const Property) SchemaError!void {
-    return writeObject(s, props, "", &.{});
+    return writeObject(s, props, "", &.{}, null);
 }
 
 /// Stated explicitly because `writeObject` and `writeType` are mutually
@@ -356,6 +400,7 @@ fn writeObject(
     props: []const Property,
     prefix: []const u8,
     extras: []const Extra,
+    locked_tool: ?Tool,
 ) SchemaError!void {
     try s.beginObject();
     try writeExtras(s, extras, &.{ "type", "properties", "required" });
@@ -364,15 +409,17 @@ fn writeObject(
     try s.objectField("properties");
     try s.beginObject();
     for (props) |p| {
+        if (locked_tool != null and locked(locked_tool.?, p.name)) continue;
         const leaf = segment(p.name, prefix) orelse continue;
         try s.objectField(leaf);
-        try writeType(s, props, p);
+        try writeType(s, props, p, locked_tool);
     }
     try s.endObject();
 
     try s.objectField("required");
     try s.beginArray();
     for (props) |p| {
+        if (locked_tool != null and locked(locked_tool.?, p.name)) continue;
         const leaf = segment(p.name, prefix) orelse continue;
         if (p.required) try s.write(leaf);
     }
@@ -380,7 +427,7 @@ fn writeObject(
     try s.endObject();
 }
 
-fn writeType(s: *std.json.Stringify, props: []const Property, p: Property) SchemaError!void {
+fn writeType(s: *std.json.Stringify, props: []const Property, p: Property, locked_tool: ?Tool) SchemaError!void {
     // Arrayness lives on the parent type; the children carry plain dots.
     const array = std.mem.endsWith(u8, p.type, "[]");
     const base = if (array) p.type[0 .. p.type.len - 2] else p.type;
@@ -398,7 +445,7 @@ fn writeType(s: *std.json.Stringify, props: []const Property, p: Property) Schem
 
     if (std.mem.eql(u8, base, "object")) {
         // An object's own children carry the descriptions.
-        try writeObject(s, props, p.name, inner);
+        try writeObject(s, props, p.name, inner, locked_tool);
     } else {
         try s.beginObject();
         const is_enum = std.mem.indexOfScalar(u8, base, '|') != null;
@@ -762,6 +809,32 @@ fn schemaOf(arena: Allocator, t: Tool) ![]const u8 {
     var s: std.json.Stringify = .{ .writer = &buf.writer };
     try writeSchema(&s, t);
     return buf.written();
+}
+
+test "ledger parameters lock matching model properties and strip attempted values" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const tool = try parse(arena, .md, "read page_lines 100", "* `page_lines` **integer**\n* `path` **string**");
+
+    try testing.expectEqual(@as(usize, 1), tool.env_vars.len);
+    try testing.expectEqualStrings("__page_lines__", tool.env_vars[0].key);
+    try testing.expect(locked(tool, "page_lines"));
+    const visible = try modelProperties(arena, tool);
+    try testing.expectEqual(@as(usize, 1), visible.len);
+    try testing.expectEqualStrings("path", visible[0].name);
+    const schema = try schemaOf(arena, tool);
+    try testing.expect(std.mem.indexOf(u8, schema, "page_lines") == null);
+    try testing.expect(std.mem.indexOf(u8, schema, "path") != null);
+
+    const supplied = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        "{\"page_lines\":999,\"path\":\"a.txt\"}", .{});
+    const filtered = try stripLocked(arena, tool, supplied);
+    try testing.expect(filtered.object.get("page_lines") == null);
+    try testing.expectEqualStrings("a.txt", filtered.object.get("path").?.string);
+    const raw = try std.json.Stringify.valueAlloc(arena, filtered, .{});
+    const env = try callEnv(arena, filtered, raw, "c1");
+    for (env) |v| try testing.expect(!std.mem.eql(u8, v.key, "__page_lines__"));
 }
 
 test "a flat tool becomes a function declaration" {

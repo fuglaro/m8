@@ -172,10 +172,17 @@ blockless header, and a final bare header offers the tool:
 
 Definition variables and call parameters share the `__name__`
 environment convention. Definitions are written with logical names,
-for example `read PAGE_LINES 100` or `sandbox byte_cap 20000`.
-If both provide the same name, their values are joined with a space,
-with definition values first and call values last. Shields use the
-same convention, so their definition values participate in that merge.
+for example `read page_lines 100` or `sandbox byte_cap 20000`. Several
+ledger values for the same name are joined with a space, in ledger order.
+Shields use the same convention, so their definition values participate in
+that merge.
+
+When a tool declares a property with the same name as a definition variable,
+the ledger owns that parameter: it is omitted from the model-facing schema,
+and any value the model sends for it is discarded. The ledger values still
+reach the tool through the normal environment variable. This lets a ledger
+(or inherited ledger context) fix parameters without relying on the model to
+respect an instruction.
 
 * Content defines, a variable header configures, and a bare header offers.
   * The three stay apart, so a definition with several defaults still reads.

@@ -101,7 +101,7 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
             // The same schema chat completions hangs from `parameters`. Which
             // field it hangs from is all that differs.
             try s.objectField("input_schema");
-            try toolbox.writeParameters(&s, t.properties);
+            try toolbox.writeToolParameters(&s, t);
             try s.endObject();
         }
         try s.endArray();
