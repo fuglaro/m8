@@ -157,10 +157,10 @@ const Frame = struct {
     part: Part = .body,
 };
 
-/// Expand the inherited agent definition files in administrator, user, then
+/// Expand the inherited init files in administrator, user, then
 /// nearest-project order. These are ordinary m8 documents, not a separate
 /// policy language. Missing files contribute nothing.
-pub fn inheritedAgent(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandError![]const doc.Record {
+pub fn inheritedInit(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandError![]const doc.Record {
     var roots: std.ArrayList([]const u8) = .empty;
     // The selected roots are nearest-project, user, system. Reorder explicitly
     // here: inherited definitions are deliberately prefixed system-first.
@@ -175,9 +175,9 @@ pub fn inheritedAgent(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandErr
 
     var out: std.ArrayList(doc.Record) = .empty;
     for (roots.items) |root| {
-        const path = try std.fs.path.join(arena, &.{ root, "core", "agents.md" });
+        const path = try std.fs.path.join(arena, &.{ root, "core", "init.md" });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
+            error.FileNotFound => continue,
             else => return err,
         };
         var diag: doc.Diagnostic = .{};
@@ -188,15 +188,15 @@ pub fn inheritedAgent(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandErr
     return out.items;
 }
 
-/// Prefix inherited definitions once. Only an exact opening sequence counts;
+/// Prefix inherited init records once. Only an exact opening sequence counts;
 /// repetitions elsewhere and partial or outdated prefixes remain untouched.
-pub fn withInheritedAgent(
+pub fn withInheritedInit(
     arena: Allocator,
     io: std.Io,
     dirs: config.Dirs,
     records: []const doc.Record,
 ) ExpandError![]const doc.Record {
-    return prefixOnce(arena, try inheritedAgent(arena, io, dirs), records);
+    return prefixOnce(arena, try inheritedInit(arena, io, dirs), records);
 }
 
 fn prefixOnce(arena: Allocator, prefix: []const doc.Record, records: []const doc.Record) Allocator.Error![]const doc.Record {
@@ -1429,6 +1429,55 @@ test "indirect same-name layer return is a cycle and empty nearest mob owns stat
     try testing.expect((try config.read(arena, f.io, dirs, try config.nameFile(arena, "team/agent/+"))) == null);
 }
 
+test "inherited init skips missing optional files" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const f = try Fixture.init(arena, &threaded, "m8-ledger-init-missing");
+    defer f.deinit(arena);
+
+    const project = try std.fs.path.join(arena, &.{ f.dir, "project" });
+    const system = try std.fs.path.join(arena, &.{ f.dir, "system" });
+    const dirs = config.Dirs{ .roots = &.{project}, .system_root = system };
+    const records = try inheritedInit(arena, f.io, dirs);
+    try testing.expectEqual(@as(usize, 0), records.len);
+}
+
+test "inherited init treats a non-file core path as fatal" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const f = try Fixture.init(arena, &threaded, "m8-ledger-init-wrong-type");
+    defer f.deinit(arena);
+
+    const system = try std.fs.path.join(arena, &.{ f.dir, "system" });
+    const core = try std.fs.path.join(arena, &.{ system, "core" });
+    try std.Io.Dir.cwd().createDirPath(f.io, core);
+    try std.Io.Dir.cwd().createDirPath(f.io, try std.fs.path.join(arena, &.{ core, "init.md" }));
+    const dirs = config.Dirs{ .system_root = system };
+    try testing.expectError(error.IsDir, inheritedInit(arena, f.io, dirs));
+}
+
+test "inherited init fails when a document include is missing" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const f = try Fixture.init(arena, &threaded, "m8-ledger-init-include");
+    defer f.deinit(arena);
+
+    const system = try std.fs.path.join(arena, &.{ f.dir, "system" });
+    const init = try std.fs.path.join(arena, &.{ system, "core", "init.md" });
+    try std.Io.Dir.cwd().createDirPath(f.io, std.fs.path.dirname(init).?);
+    try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = init, .data = "* :brain::missing/agent\n" });
+    const dirs = config.Dirs{ .system_root = system };
+    try testing.expectError(Error.UnknownAgent, inheritedInit(arena, f.io, dirs));
+}
 test "inherited prefix is added once and only an exact opening match counts" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

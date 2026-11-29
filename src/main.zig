@@ -88,6 +88,7 @@ fn overviewCommands(w: *std.Io.Writer) !void {
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
+    try config.checkSystem(io, config.system_dir);
     // Startup setup belongs to normal invocations, never tool children.
     if (!config.isChild(init.environ_map)) {
         if (try config.userDir(arena, init.environ_map)) |path|

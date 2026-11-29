@@ -67,7 +67,7 @@ fn run(ctx: Ctx) !u8 {
         .{ .names = breaks.items },
     );
 
-    const records = try ledger.withInheritedAgent(arena, ctx.io, dirs, expanded.records);
+    const records = try ledger.withInheritedInit(arena, ctx.io, dirs, expanded.records);
 
     const env = try api.childEnvironment(arena, ctx, &.{});
     const handed = try link.handOver(arena, ctx.io, dirs, env, records);

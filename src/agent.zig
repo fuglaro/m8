@@ -58,7 +58,7 @@ pub fn load(
     name: []const u8,
 ) LoadError!Definition {
     const l = try ledger.expand(arena, io, dirs, name);
-    const records = try ledger.withInheritedAgent(arena, io, dirs, l.records);
+    const records = try ledger.withInheritedInit(arena, io, dirs, l.records);
     var def = try project(arena, records);
     if (def.model.len == 0) return Error.NoModel;
     def.name = name;
@@ -249,11 +249,11 @@ const Fixture = struct {
         try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = path, .data = body });
     }
 
-    fn coreAgent(f: Fixture, gpa: Allocator, root: []const u8, body: []const u8) !void {
+    fn coreInit(f: Fixture, gpa: Allocator, root: []const u8, body: []const u8) !void {
         const dir = try std.fs.path.join(gpa, &.{ root, "core" });
         try std.Io.Dir.cwd().createDirPath(f.io, dir);
         try std.Io.Dir.cwd().writeFile(f.io, .{
-            .sub_path = try std.fs.path.join(gpa, &.{ dir, "agents.md" }),
+            .sub_path = try std.fs.path.join(gpa, &.{ dir, "init.md" }),
             .data = body,
         });
     }
@@ -487,7 +487,7 @@ test "an offered tool without a command owner is not offered to the model" {
     try testing.expectEqual(@as(usize, 0), (try offer(arena, def)).len);
 }
 
-test "inherited core agent files prefix system, user and nearest project records" {
+test "inherited core init files prefix system, user and nearest project records" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -499,9 +499,9 @@ test "inherited core agent files prefix system, user and nearest project records
     const user = try std.fs.path.join(arena, &.{ f.dir, "user-root" });
     const system = try std.fs.path.join(arena, &.{ f.dir, "system-root" });
     try f.agent(arena, "test/agent.md", "* :brain::/local/tiny\n* :shield::agent\n");
-    try f.coreAgent(arena, system, "* :shield::system\n");
-    try f.coreAgent(arena, user, "* :shield::user\n");
-    try f.coreAgent(arena, f.dir, "* :shield::project\n");
+    try f.coreInit(arena, system, "* :shield::system\n");
+    try f.coreInit(arena, user, "* :shield::user\n");
+    try f.coreInit(arena, f.dir, "* :shield::project\n");
 
     const roots = [_][]const u8{ f.dir, user, system };
     const dirs: config.Dirs = .{ .roots = &roots, .user_root = user, .system_root = system };

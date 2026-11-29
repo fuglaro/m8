@@ -14,6 +14,7 @@ const std = @import("std");
 const api = @import("api.zig");
 const provider = @import("provider.zig");
 const launch = @import("launch.zig");
+const config = @import("config.zig");
 const doc = @import("m8/doc.zig");
 
 /// A command with its process around it: the whole of a command built on its own.
@@ -27,6 +28,7 @@ const doc = @import("m8/doc.zig");
 pub fn leaf(init: std.process.Init, c: api.Command, called: []const u8) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
+    try config.checkSystem(io, config.system_dir);
     const argv = try init.minimal.args.toSlice(arena);
     const args: []const []const u8 = @ptrCast(argv[@min(1, argv.len)..]);
 

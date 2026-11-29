@@ -16,8 +16,16 @@ The `M8_ST8_*` environment variable names remain unchanged.
 
 Registration is machine-local and records canonical paths in the user's
 private config registry. A cloned project does not become trusted merely by
-existing. Children inherit the validated roots through `M8_ST8_DIRS`; unset it
-for fresh discovery. An explicit list still contains at most one project.
+existing. Children inherit project trust through `M8_ST8_DIRS`; unset it for
+fresh discovery. An explicit list still contains at most one project and cannot
+exclude the system layer.
+
+* System configuration is optional only when filesystem lookup confirms absence.
+  * Every invocation checks system-directory and `core/init.md` access, including
+    child processes and commands built separately.
+  * Permission failures, I/O errors and wrong path types are fatal, not absence.
+  * Configuration reads preserve this distinction; they never fall back on an
+    access failure.
 
 ## File reads
 
@@ -97,18 +105,20 @@ Previously, highlights were read from the `highlights` key in
 `core/config.json`. That JSON key is no longer read; migrate its value to
 `core/highlights.txt`.
 
-## Inherited agent definitions
+## Inherited initialization prefix
 
-Each existing `core/agents.md` contributes m8 records to the front of every
-agent definition, in this order: system config, user config, then the nearest
-registered project `.m8st8`. Missing files are skipped. The files use the
-ordinary agent language and their agent inclusions are expanded normally; they
-are not a separate policy format. Later agent records follow these records in
-the ledger, so normal composition rules still apply. In particular, additive
-shields remain additive; a prompt is guidance to a model, not a technical
-restriction.
+* Each existing `core/init.md` prefixes every agent definition with m8 records.
+  * Order is system → user → nearest registered project.
+  * This is composition, not a script executed once at startup.
+  * The system file participates even when `M8_ST8_DIRS` omits its root.
+* Missing files contribute nothing; other read, parse and include errors are fatal.
+  * The files use the ordinary agent language, with normal inclusion expansion.
+  * They are not a separate policy format.
+* Agent records follow the initialization prefix under normal composition rules.
+  * Additive shields remain additive.
+  * A prompt guides a model; it is not a technical restriction.
 
-For example, a system `core/agents.md` can define and activate a shield that
+For example, a system `core/init.md` can define and activate a shield that
 will be present for every agent:
 
 ```markdown
@@ -348,7 +358,7 @@ M8               absolute path of the m8 launcher running it;
 M8_VERBOSITY      1 under -v, 2 under -vv; a tool is handed
                   it too, and an m8 started with it set says
                   as much without being asked
-M8_ST8_DIRS       validated project/user/system roots, : between
+M8_ST8_DIRS       validated roots, : between; system always participates
 M8_ST8_USER_ROOT  the user config root associated with that list
 M8_ST8_DATA_ROOT  the resolved XDG data root, including /m8st8
 ```

@@ -2,7 +2,7 @@
 //!
 //! Config directories are searched nearest first: registered `.m8st8/` paths
 //! from the nearest project, then the user's own and the system's.
-//! Children inherit the parent's validated `M8_ST8_DIRS` without revalidation.
+//! Children inherit project trust through `M8_ST8_DIRS`; system access is checked anew.
 //!
 //! `core/` is searched the same way. A file is taken from the nearest
 //! directory that has one. Providers are named files under core/providers/,
@@ -34,6 +34,7 @@ pub const Dirs = struct {
 
 /// Resolve native discovery once, including the writable XDG data location.
 pub fn discover(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map) !Dirs {
+    try checkSystem(io, system_dir);
     var user = try userDir(arena, env);
     var data = try homeDir(arena, env, "XDG_DATA_HOME", build_options.user_data_subpath);
     if (env.get(dirs_var) != null) {
@@ -45,11 +46,9 @@ pub fn discover(arena: Allocator, io: std.Io, env: *const std.process.Environ.Ma
     if (env.get(dirs_var)) |told| {
         var it = std.mem.tokenizeScalar(u8, told, ':');
         var include_user = false;
-        var include_system = false;
         while (it.next()) |raw| {
             const d = try std.fs.path.resolve(arena, &.{raw});
             if (std.mem.eql(u8, d, system_dir)) {
-                include_system = true;
                 continue;
             }
             if (user != null and std.mem.eql(u8, d, user.?)) {
@@ -60,7 +59,7 @@ pub fn discover(arena: Allocator, io: std.Io, env: *const std.process.Environ.Ma
         }
         if (project) |p| try dirs.append(arena, p);
         if (include_user) try dirs.append(arena, user.?);
-        if (include_system) try dirs.append(arena, system_dir);
+        try dirs.append(arena, system_dir);
         return .{ .roots = try dirs.toOwnedSlice(arena), .user_root = user, .data_root = data };
     } else {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -98,6 +97,22 @@ pub const dir_name = build_options.project_config_dir_name;
 /// Authored mobs and core resources are read here; writable system-mob state
 /// lives under the user's XDG data home, never under the system config.
 pub const system_dir = build_options.system_config_dir;
+
+/// System policy is optional only when absent, never when access fails.
+/// Check at process entry as well as discovery, including inherited contexts.
+pub fn checkSystem(io: std.Io, root: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var init = dir.openFile(io, "core/init.md", .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer init.close(io);
+    if ((try init.stat(io)).kind != .file) return error.NotFile;
+}
 
 /// Where something new is kept: the nearest directory, unless the only one
 /// there is the system's.
@@ -145,8 +160,7 @@ pub fn coreFiles(
     var out: std.ArrayList([]const u8) = .empty;
     for (try coreDirs(arena, io, env)) |dir| {
         const path = try std.fs.path.join(arena, &.{ dir, name });
-        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
-        try out.append(arena, path);
+        if (try hasFile(io, path)) try out.append(arena, path);
     }
     return out.items;
 }
@@ -203,7 +217,7 @@ pub fn registered(arena: Allocator, io: std.Io, env: *const std.process.Environ.
         return false;
     }
     const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {
+        error.FileNotFound => {
             if (maintain) try deregisterContents(arena, io, env, path);
             return false;
         },
@@ -270,7 +284,7 @@ pub fn candidates(arena: Allocator, io: std.Io, cwd: []const u8) ![]const []cons
 
 fn directoryExists(io: std.Io, path: []const u8) !bool {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
+        error.FileNotFound => return false,
         else => return err,
     };
     dir.close(io);
@@ -360,8 +374,11 @@ pub fn nameFile(arena: Allocator, name: []const u8) ![]const u8 {
 
 pub const tmp_dir_name = ".mob-space";
 
-fn hasFile(io: std.Io, path: []const u8) bool {
-    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+fn hasFile(io: std.Io, path: []const u8) !bool {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
     f.close(io);
     return true;
 }
@@ -383,11 +400,11 @@ pub fn where(arena: Allocator, io: std.Io, dirs: Dirs, rel: []const u8) !?[]cons
     if (stateMob(rel)) |mob| {
         const selected = (try mobSelection(arena, io, dirs, try std.fmt.allocPrint(arena, "{s}/lookup", .{mob}))) orelse return null;
         const root = try stateRoot(arena, dirs, selected.root);
-        return if (hasFile(io, try std.fs.path.join(arena, &.{ root, rel }))) root else null;
+        return if (try hasFile(io, try std.fs.path.join(arena, &.{ root, rel }))) root else null;
     }
     // Authored files overlay independently of the layer that owns state.
     for (dirs.roots) |dir| {
-        if (hasFile(io, try std.fs.path.join(arena, &.{ dir, rel }))) return dir;
+        if (try hasFile(io, try std.fs.path.join(arena, &.{ dir, rel }))) return dir;
     }
     return null;
 }
@@ -400,7 +417,7 @@ fn mobSelection(arena: Allocator, io: std.Io, dirs: Dirs, agent: []const u8) !?s
     }
     for (dirs.roots) |root| {
         const candidate = try std.fs.path.join(arena, &.{ root, "mobs", mob });
-        if (directoryExists(io, candidate) catch false) return .{ .root = root, .name = mob };
+        if (try directoryExists(io, candidate)) return .{ .root = root, .name = mob };
     }
     return null;
 }
@@ -496,7 +513,7 @@ pub fn definition(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8, af
             continue;
         }
         const path = try std.fs.path.join(arena, &.{ root, rel });
-        if (!hasFile(io, path)) continue;
+        if (!try hasFile(io, path)) continue;
         return .{ .root = root, .bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) };
     }
     return null;
@@ -530,7 +547,10 @@ pub fn providers(
     var selected: std.json.ObjectMap = .empty;
     for (try coreDirs(arena, io, env)) |root| {
         const dir_path = try std.fs.path.join(arena, &.{ root, "providers" });
-        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
@@ -883,7 +903,8 @@ test "unregistered config paths in inherited M8_ST8_DIRS are filtered" {
     var env: std.process.Environ.Map = .init(arena);
     try env.put(dirs_var, "/p/.m8st8:/u/m8st8");
     const dirs = try discover(arena, threaded.io(), &env);
-    try testing.expectEqual(@as(usize, 0), dirs.roots.len);
+    try testing.expectEqual(@as(usize, 1), dirs.roots.len);
+    try testing.expectEqualStrings(system_dir, dirs.roots[0]);
 }
 
 test "the user directory follows XDG, then HOME" {
@@ -1040,21 +1061,21 @@ test "children use the validated inherited list without a registry" {
     const original = try std.mem.join(arena, ":", &.{ trusted, untrusted });
     try parent.put(dirs_var, original);
     const validated = try discover(arena, io, &parent);
-    try testing.expectEqual(@as(usize, 1), validated.roots.len);
+    try testing.expectEqual(@as(usize, 2), validated.roots.len);
     try testing.expectEqualStrings(trusted, validated.roots[0]);
 
     var child = try parent.clone(arena);
     try child.put(dirs_var, try std.mem.join(arena, ":", validated.roots));
     try child.put("M8_CALL_ID", "c1");
-    // Neither the inherited roots nor the registry need to remain accessible.
+    // The project root and registry need not remain accessible; the system does.
     try std.Io.Dir.cwd().deleteTree(io, trusted);
     try child.put("XDG_CONFIG_HOME", "/dev/null");
     const inherited = try discover(arena, io, &child);
-    try testing.expectEqual(@as(usize, 1), inherited.roots.len);
+    try testing.expectEqual(@as(usize, 2), inherited.roots.len);
     try testing.expectEqualStrings(trusted, inherited.roots[0]);
     try testing.expectEqualStrings(original, parent.get(dirs_var).?);
     try child.put(dirs_var, "");
-    try testing.expectEqual(@as(usize, 0), (try discover(arena, io, &child)).roots.len);
+    try testing.expectEqual(@as(usize, 1), (try discover(arena, io, &child)).roots.len);
 
     // A normal invocation still validates, rather than trusting the input list.
     try parent.put("XDG_CONFIG_HOME", "/dev/null");
@@ -1063,7 +1084,7 @@ test "children use the validated inherited list without a registry" {
         try testing.expectError(error.NotDir, discover(arena, io, &parent))
     else {
         const cleaned = try discover(arena, io, &parent);
-        try testing.expectEqual(@as(usize, 0), cleaned.roots.len);
+        try testing.expectEqual(@as(usize, 1), cleaned.roots.len);
     }
 }
 
@@ -1417,4 +1438,74 @@ test "unreadable chat state does not fall back to its agent" {
     const path = try filePath(arena, t.io, dirs, "team/agent/+");
     try std.Io.Dir.cwd().createDirPath(t.io, path);
     try testing.expectError(error.IsDir, session.head(arena, t.io, dirs, "team/agent"));
+}
+
+test "system access checks distinguish absence from invalid paths" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = try Tree.init(arena, &threaded, "m8-system-access");
+    defer t.deinit(arena);
+    const system = try t.join(arena, "system");
+    try checkSystem(t.io, system);
+    try std.Io.Dir.cwd().createDirPath(t.io, system);
+    try checkSystem(t.io, system);
+    try t.write(arena, "system/core", "not a directory");
+    try testing.expectError(error.NotDir, checkSystem(t.io, system));
+    try std.Io.Dir.cwd().deleteFile(t.io, try t.join(arena, "system/core"));
+    try t.write(arena, "system/core/init.md", "* :shield::system\n");
+    try checkSystem(t.io, system);
+    try std.Io.Dir.cwd().deleteFile(t.io, try t.join(arena, "system/core/init.md"));
+    try std.Io.Dir.cwd().createDirPath(t.io, try t.join(arena, "system/core/init.md"));
+    try testing.expectError(error.NotFile, checkSystem(t.io, system));
+    try t.write(arena, "not-dir", "not a directory");
+    try testing.expectError(error.NotDir, checkSystem(t.io, try t.join(arena, "not-dir")));
+}
+
+test "system directory and init permission failures are fatal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = try Tree.init(arena, &threaded, "m8-system-permissions");
+    defer t.deinit(arena);
+    try t.write(arena, "system/core/init.md", "* :shield::system\n");
+    const system = try t.join(arena, "system");
+    var dir = try std.Io.Dir.cwd().openDir(t.io, system, .{ .iterate = true });
+    defer dir.close(t.io);
+    try dir.setPermissions(t.io, .fromMode(0));
+    defer dir.setPermissions(t.io, .fromMode(0o700)) catch {};
+    // Privileged runners can still read mode 000: do not report a false pass.
+    if (checkSystem(t.io, system)) |_| return error.SkipZigTest else |err| try testing.expectEqual(error.AccessDenied, err);
+    try dir.setPermissions(t.io, .fromMode(0o700));
+    var init = try dir.openFile(t.io, "core/init.md", .{});
+    defer init.close(t.io);
+    try init.setPermissions(t.io, .fromMode(0));
+    defer init.setPermissions(t.io, .fromMode(0o600)) catch {};
+    try testing.expectError(error.AccessDenied, checkSystem(t.io, system));
+}
+
+test "configuration lookup does not turn wrong path types into fallback" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = try Tree.init(arena, &threaded, "m8-config-errors");
+    defer t.deinit(arena);
+    try t.write(arena, "near/core", "not a directory");
+    try t.write(arena, "far/core/config.json", "{}");
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("M8_CALL_ID", "test");
+    try env.put(dirs_var, try std.mem.join(arena, ":", &.{ try t.join(arena, "near"), system_dir }));
+    try testing.expectError(error.NotDir, core(arena, t.io, &env, "config.json"));
+    try testing.expectError(error.NotDir, providers(arena, t.io, &env));
+    try t.write(arena, "near/mobs", "not a directory");
+    const dirs: Dirs = .{ .roots = &.{ try t.join(arena, "near"), try t.join(arena, "far") } };
+    try testing.expectError(error.NotDir, definition(arena, t.io, dirs, "team/agent", null));
+    try testing.expectError(error.NotDir, pin(arena, t.io, dirs, "team/agent"));
 }
