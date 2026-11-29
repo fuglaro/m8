@@ -187,7 +187,7 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
     // before it. Some records belong together and are shown touching. A
     // terminal is shown every 📜, 🤖, 💭 and 📲 highlighted as markdown.
     var look: doc.Look = if (mode == .m8) try config.highlights(ctx.arena, ctx.io, ctx.env) else .{};
-    look.width = highlight.terminalWidth(ctx.env);
+    look.width = highlight.renderWidth(highlight.terminalWidth(ctx.env));
     var shown: Shown = .{ .last = opts.previous, .written = opts.previous != null, .look = if (mode == .m8) look else null, .trace = opts.trace };
     var status: Status = .{ .err = if (level > 0 and opts.trace == null) ctx.err else null };
     if (opts.echo_given) {

@@ -226,6 +226,17 @@ pub fn terminalWidth(env: *const std.process.Environ.Map) usize {
     return std.fmt.parseInt(usize, cols, 10) catch 0;
 }
 
+// Leave slack for terminals whose emoji cell widths disagree with ours.
+pub fn renderWidth(columns: usize) usize {
+    return columns - (if (columns >= 80) @as(usize, 8) else if (columns >= 40) @as(usize, 4) else 0);
+}
+
+test "render width reserves room for emoji width errors" {
+    for ([_]usize{ 0, 1, 39, 40, 79, 80, 120 }, [_]usize{ 0, 1, 39, 36, 75, 72, 112 }) |columns, expected| {
+        try std.testing.expectEqual(expected, renderWidth(columns));
+    }
+}
+
 /// How many cells a character takes. A table rather than `wcwidth`, which is
 /// libc's and answers for the locale rather than for the terminal.
 pub fn width(cp: u21) usize {

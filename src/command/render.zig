@@ -35,7 +35,8 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\
         \\Reads a document from stdin and writes its emoji spelling as it
         \\arrives. This filter makes no network requests and resolves nothing.
-        \\It uses the terminal width or $COLUMNS.
+        \\It uses the terminal width or $COLUMNS, leaving 8 columns of room
+        \\at widths >= 80, or 4 columns at widths 40-79, for emoji width errors.
         \\
         \\EXAMPLES:
         \\
@@ -68,7 +69,7 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
 
 fn run(ctx: Ctx) !u8 {
     var mode: doc.Mode = .m8;
-    var look: doc.Look = .{ .width = highlight.terminalWidth(ctx.env) };
+    var look: doc.Look = .{ .width = highlight.renderWidth(highlight.terminalWidth(ctx.env)) };
     for (ctx.args) |arg| {
         if (std.mem.eql(u8, arg, "-r")) {
             mode = .md;
