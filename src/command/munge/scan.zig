@@ -464,18 +464,24 @@ fn walk(ctx: Ctx, here: []const u8, pattern: []const u8, out: *std.ArrayList([]c
         // A dotted directory is somebody's machinery rather than their work,
         // and a symlink is a way to walk the same tree twice or leave it.
         if (e.name.len > 0 and e.name[0] == '.') continue;
-        if (e.kind == .sym_link) continue;
+        // NFS and other filesystems may return DT_UNKNOWN. Resolve only
+        // unknown types, and do not follow symlinks when classifying them.
+        const kind = if (e.kind == .unknown)
+            (dir.statFile(ctx.io, e.name, .{ .follow_symlinks = false }) catch continue).kind
+        else
+            e.kind;
+        if (kind == .sym_link) continue;
 
         const full = if (std.mem.eql(u8, here, "."))
             try ctx.arena.dupe(u8, e.name)
         else
             try std.fmt.allocPrint(ctx.arena, "{s}/{s}", .{ here, e.name });
 
-        if (e.kind == .directory) {
+        if (kind == .directory) {
             try walk(ctx, full, pattern, out);
             continue;
         }
-        if (e.kind == .file and matches(pattern, full)) try out.append(ctx.arena, full);
+        if (kind == .file and matches(pattern, full)) try out.append(ctx.arena, full);
     }
 }
 
@@ -589,6 +595,80 @@ test "a glob names what it names" {
     // A dotted name is somebody's machinery unless the pattern says the dot.
     try testing.expect(!matches("**/*", ".git/config"));
     try testing.expect(matches(".*/*", ".git/config"));
+}
+
+test "scan discovers entries when the filesystem reports unknown types" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try @import("../../test_tmp.zig").make(testing.allocator, io, "m8-scan-unknown");
+    defer {
+        Dir.cwd().deleteTree(io, base) catch {};
+        testing.allocator.free(base);
+    }
+    const directory = try std.fs.path.join(arena, &.{ base, "tests/integration" });
+    try Dir.cwd().createDirPath(io, directory);
+    const path = try std.fs.path.join(arena, &.{ directory, "test_launcher.py" });
+    try Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "def test_start_ready_and_stop_kills_process_group():\n    pass\n" });
+    if (@import("builtin").os.tag != .windows) {
+        // Unknown symlinks must still be skipped, not followed by the stat fallback.
+        try Dir.cwd().symLink(io, directory, try std.fs.path.join(arena, &.{ base, "alias" }), .{ .is_directory = true });
+        try Dir.cwd().symLink(io, path, try std.fs.path.join(arena, &.{ base, "linked.py" }), .{});
+    }
+
+    const UnknownTypes = struct {
+        fn directories(userdata: ?*anyopaque, reader: *Dir.Reader, entries: []Dir.Entry) Dir.Reader.Error!usize {
+            const n = try testing.io.vtable.dirRead(userdata, reader, entries);
+            for (entries[0..n]) |*entry| {
+                if (entry.kind == .directory) entry.kind = .unknown;
+            }
+            return n;
+        }
+        fn all(userdata: ?*anyopaque, reader: *Dir.Reader, entries: []Dir.Entry) Dir.Reader.Error!usize {
+            const n = try testing.io.vtable.dirRead(userdata, reader, entries);
+            for (entries[0..n]) |*entry| entry.kind = .unknown;
+            return n;
+        }
+    };
+    // Exercise the production scan with NFS-style directory entries, even on
+    // filesystems that normally supply types. Cover both listing and search.
+    for ([_]@TypeOf(io.vtable.dirRead){ UnknownTypes.directories, UnknownTypes.all }) |dir_read| {
+        var vtable = io.vtable.*;
+        vtable.dirRead = dir_read;
+        const unknown_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+        for ([_][]const u8{
+            "tests/integration/test_launcher.py",
+            "tests*/integration/test_launcher.py",
+            "**/test_launcher.py",
+            "**/*",
+        }) |suffix| {
+            const glob = try std.fs.path.join(arena, &.{ base, suffix });
+            for ([_]bool{ false, true }) |search| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                var err: std.Io.Writer.Allocating = .init(arena);
+                const ctx: Ctx = .{
+                    .arena = arena,
+                    .io = unknown_io,
+                    .mode = .md,
+                    .env = undefined,
+                    .args = if (search)
+                        &.{ "--glob", glob, "--regex", "test_start_ready_and_stop_kills_process_group" }
+                    else
+                        &.{ "--glob", glob },
+                    .in = "",
+                    .out = &out.writer,
+                    .err = &err.writer,
+                    .tty = null,
+                };
+                try testing.expectEqual(@as(u8, 0), try run(ctx));
+                try testing.expect(std.mem.indexOf(u8, out.written(), path) != null);
+                try testing.expect(std.mem.indexOf(u8, out.written(), "alias/") == null);
+                try testing.expect(std.mem.indexOf(u8, out.written(), "linked.py") == null);
+                try testing.expectEqualStrings("", err.written());
+            }
+        }
+    }
 }
 
 test "braces spell themselves out" {
