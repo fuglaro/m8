@@ -155,8 +155,16 @@ m8 say --answer --unwrap :demo/critic//job "Review that."
   for plain answer text.
 * `-i` explicitly adds stdin as prose. Without it stdin is untouched.
 * `--no-advance`, `--new`, and `--parent` control whether a run moves a chat and
-  where it starts. Address suffixes provide the same starting choices; use
-  `--chat` instead of a `//` suffix, never with an address suffix.
+  where it starts. Address suffixes provide the same starting choices and apply
+  to the final target after any `--chat` paths are appended.
+* `--mob MOB --agent AGENT` selects an agent without a compact address. Both
+  options are required and cannot be combined with a compact address; the agent
+  name is relative to the mob and may be nested.
+* `--chat PATH` appends a relative chat path to an agent or existing chat. Repeat
+  it to append more segments: `--mob demo --agent critic --chat delegated --chat job`
+  targets the same chat as `:demo/critic//delegated/job`.
+* Options may precede or follow a compact address, before the prompt. Use `--`
+  before a prompt that could be mistaken for an option.
 
 * `send` runs a ledger and writes the turn without keeping it.
 * `tag :MOB/AGENT` keeps a turn and points the chat at it.

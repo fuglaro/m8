@@ -5,4 +5,5 @@
   > - delegate: give independent tasks to a subagent to save context
 
 * :brain::shared/toolbox/delegate
-* :toolbox::delegate agent :crew/cody
+* :toolbox::delegate mob crew
+* :toolbox::delegate agent cody

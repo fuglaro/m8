@@ -25,7 +25,9 @@ pub const command: api.Command = .{
 const Options = struct {
     word: []const u8,
     prompt: []const u8 = "",
-    chat: ?[]const u8 = null,
+    chats: std.ArrayList([]const u8) = .empty,
+    mob: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
     start: address.Start = .head,
     stay: bool = false,
     piped: bool = false,
@@ -35,11 +37,21 @@ const Options = struct {
     send: bool = true,
     verbosity: u8 = 0,
 
-    fn parse(args: []const []const u8) !Options {
+    fn parse(arena: std.mem.Allocator, args: []const []const u8) !Options {
         var o: Options = .{ .word = "" };
+        var compact = false;
+        var prompt_seen = false;
         var i: usize = 0;
-        while (i < args.len and !address.isAddress(args[i])) : (i += 1) {
+        while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (std.mem.eql(u8, arg, "--")) {
+                if ((o.word.len == 0 and (o.mob == null or o.agent == null)) or prompt_seen or i + 2 != args.len) return error.InvalidOptions;
+                o.prompt = args[i + 1];
+                prompt_seen = true;
+                i += 1;
+                continue;
+            }
+            if (prompt_seen) return error.InvalidOptions;
             if (std.mem.eql(u8, arg, "-r")) {
                 o.render = true;
             } else if (std.mem.eql(u8, arg, "-v")) {
@@ -56,27 +68,72 @@ const Options = struct {
                 o.unwrap = true;
             } else if (std.mem.eql(u8, arg, "--answer")) {
                 o.answer = true;
-            } else if (std.mem.eql(u8, arg, "--new") and o.start == .head) {
+            } else if (std.mem.eql(u8, arg, "--new")) {
+                if (o.start != .head) return error.InvalidOptions;
                 o.start = .new;
-            } else if (std.mem.eql(u8, arg, "--parent") and o.start == .head) {
+            } else if (std.mem.eql(u8, arg, "--parent")) {
+                if (o.start != .head) return error.InvalidOptions;
                 o.start = .parent;
-            } else if (std.mem.eql(u8, arg, "--chat") and o.chat == null and i + 1 < args.len) {
+            } else if (std.mem.eql(u8, arg, "--chat")) {
+                if (i + 1 >= args.len or address.isAddress(args[i + 1])) return error.InvalidOptions;
                 i += 1;
-                o.chat = args[i];
-            } else return error.InvalidOptions;
+                try o.chats.append(arena, args[i]);
+            } else if (std.mem.eql(u8, arg, "--mob")) {
+                if (compact or o.word.len != 0 or o.mob != null or i + 1 >= args.len or address.isAddress(args[i + 1])) return error.InvalidOptions;
+                i += 1;
+                o.mob = args[i];
+            } else if (std.mem.eql(u8, arg, "--agent")) {
+                if (compact or o.word.len != 0 or o.agent != null or i + 1 >= args.len or address.isAddress(args[i + 1])) return error.InvalidOptions;
+                i += 1;
+                o.agent = args[i];
+            } else if (address.isAddress(arg) and o.word.len == 0) {
+                if (o.word.len != 0 or o.mob != null or o.agent != null) return error.InvalidOptions;
+                o.word = arg;
+                compact = true;
+            } else if (o.word.len != 0 or (o.mob != null and o.agent != null)) {
+                o.prompt = arg;
+                prompt_seen = true;
+            } else {
+                return error.InvalidOptions;
+            }
         }
-        if (i == args.len or args.len > i + 2) return error.InvalidOptions;
-        o.word = args[i];
-        if (args.len == i + 2) o.prompt = args[i + 1];
+        if (compact and (o.mob != null or o.agent != null)) return error.InvalidOptions;
+        if (!compact) {
+            if (o.mob == null or o.agent == null) return error.InvalidOptions;
+            const mob = o.mob.?;
+            const agent = o.agent.?;
+            if (mob.len == 0 or agent.len == 0 or std.mem.indexOfScalar(u8, mob, '/') != null or
+                std.mem.indexOf(u8, agent, "//") != null or std.mem.endsWith(u8, agent, ":") or
+                std.mem.endsWith(u8, agent, "-") or std.mem.endsWith(u8, agent, "=")) return error.InvalidOptions;
+            const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ mob, agent });
+            if (config.mobName(full) == null or !std.mem.eql(u8, config.mobName(full).?, mob) or !config.authored(full)) return error.InvalidOptions;
+            o.word = try std.fmt.allocPrint(arena, ":{s}", .{full});
+        }
         if (o.render and o.unwrap or !o.send and o.answer) return error.InvalidOptions;
         return o;
     }
 
+    fn validChatPath(path: []const u8) bool {
+        if (path.len == 0 or std.mem.startsWith(u8, path, "/") or std.mem.endsWith(u8, path, "/")) return false;
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, "+") or std.mem.indexOfAny(u8, part, "\\:=") != null) return false;
+        }
+        return true;
+    }
+
     fn target(self: *Options, a: address.Address, arena: std.mem.Allocator) !address.Address {
         var out = a;
-        if (self.chat) |chat| {
-            if (a.suffix != .none or a.kind != .chat or !config.authored(a.name)) return error.ChatAddressConflict;
-            const name = try std.fmt.allocPrint(arena, "{s}//{s}", .{ a.name, chat });
+        if (self.chats.items.len > 0) {
+            if (a.kind != .chat) return error.ChatAddressConflict;
+            const owner = if (std.mem.indexOf(u8, a.name, "//")) |marker| a.name[0..marker] else a.name;
+            if (!config.authored(owner)) return error.ChatAddressConflict;
+            var name = a.name;
+            for (self.chats.items, 0..) |chat, index| {
+                if (!validChatPath(chat)) return error.InvalidName;
+                const separator: []const u8 = if (index == 0 and std.mem.indexOf(u8, name, "//") == null) "//" else "/";
+                name = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ name, separator, chat });
+            }
             if (config.mobName(name) == null or !session.isChat(name)) return error.InvalidName;
             out.name = name;
         }
@@ -95,7 +152,7 @@ const Options = struct {
 };
 
 fn run(given: Ctx) !u8 {
-    var o = Options.parse(given.args) catch {
+    var o = Options.parse(given.arena, given.args) catch {
         try given.err.writeAll("m8 say: name one address and at most one quoted prompt; see m8 say --help\n");
         return 1;
     };
@@ -108,7 +165,7 @@ fn run(given: Ctx) !u8 {
     const typed = try address.typed(arena, io, dirs, o.word, ctx.err);
     const a = o.target(typed, arena) catch |e| {
         try ctx.err.writeAll(switch (e) {
-            error.ChatAddressConflict => "m8 say: --chat takes an agent address without //chat or a suffix; use --no-advance, --parent or --new\n",
+            error.ChatAddressConflict => "m8 say: --chat needs an authored agent or chat address; use --no-advance, --parent or --new\n",
             error.StartConflict => "m8 say: the address suffix and starting option disagree\n",
             error.NothingToReset => "m8 say: only a chat can start from its parent or agent\n",
             error.InvalidName => "m8 say: --chat needs a relative chat path\n",
@@ -232,6 +289,7 @@ fn readTerminal(reader: ?*std.Io.Reader, arena: std.mem.Allocator) ![]const u8 {
 fn help(_: Ctx, w: *std.Io.Writer) !void {
     try w.writeAll(
         \\  m8 say [OPTS] :MOB/AGENT[:|-|=] ["PROMPT"]
+        \\  m8 say --mob MOB --agent AGENT [OPTS] ["PROMPT"]
         \\
         \\Says something to a chat and keeps the run. Only that chat advances.
         \\A subchat is a fork: :mob/agent//aside starts where its parent is.
@@ -243,7 +301,10 @@ fn help(_: Ctx, w: *std.Io.Writer) !void {
         \\
         \\PROMPT is one argument, even if it begins with a dash. It is a 🙋
         \\submission, or the ❗ answer when the conversation awaits one.
-        \\Options precede the address. Stdin is untouched unless -i is given.
+        \\Options may precede or follow the address and must come before PROMPT.
+        \\A prompt beginning with a dash is preserved; use -- before it when
+        \\it could be mistaken for an option. Use -- to disambiguate a prompt from an option.
+        \\Stdin is untouched unless -i is given.
         \\
         \\OPTIONS:
         \\
@@ -251,7 +312,9 @@ fn help(_: Ctx, w: *std.Io.Writer) !void {
         \\  -v             Report thoughts and tool calls on stderr, one line each.
         \\  -vv            Write the whole turn to stderr as it happens.
         \\  -i             Read stdin as prose and say it after PROMPT.
-        \\  --chat NAME    Select a subchat instead of writing //NAME.
+        \\  --mob MOB --agent AGENT
+        \\                 Select an agent; both are required and cannot accompany an address.
+        \\  --chat PATH     Select a subchat; repeat to append relative path segments.
         \\  --new          Start from the agent, not the chat's current head.
         \\  --parent       Start from the chat's parent.
         \\  --no-advance   Keep the run without moving any chat.
@@ -261,8 +324,9 @@ fn help(_: Ctx, w: *std.Io.Writer) !void {
         \\
         \\CONSTRAINTS AND OUTPUT:
         \\
-        \\--chat takes an agent address without //chat or a trailing suffix.
-        \\Use --no-advance, --parent or --new with it. Starting options must
+        \\--chat takes an authored agent or existing chat; it appends path segments.
+        \\The address suffix applies to the final chat. Use --no-advance, --parent
+        \\or --new to control how that final chat starts. Starting options must
         \\agree with the suffix, and --new and --parent cannot be combined.
         \\--unwrap and -r are alternatives; --answer needs a run.
         \\
@@ -280,13 +344,70 @@ fn help(_: Ctx, w: *std.Io.Writer) !void {
     );
 }
 
+test "say addressing syntax and prompt parsing" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const o = try Options.parse(alloc, &.{ ":mob/agent-", "--chat", "nested/first", "--chat", "second", "--no-advance", "--help" });
+    try t.expectEqualStrings("--help", o.prompt);
+    try t.expectEqual(@as(usize, 2), o.chats.items.len);
+    try t.expect(o.stay);
+    const mob_flags = try Options.parse(alloc, &.{ "--mob", "mob", "--agent", "agent", "--no-send", "--", "-hello" });
+    try t.expectEqualStrings(":mob/agent", mob_flags.word);
+    try t.expectEqualStrings("-hello", mob_flags.prompt);
+    try t.expectError(error.InvalidOptions, Options.parse(t.allocator, &.{ "--mob", "mob" }));
+    try t.expectError(error.InvalidOptions, Options.parse(alloc, &.{ "--mob", "mob", "--agent", "agent", ":other/agent" }));
+    try t.expectError(error.InvalidOptions, Options.parse(alloc, &.{ ":mob/agent", "--mob", "mob", "--agent", "agent" }));
+    const mob_agent_chat = try Options.parse(alloc, &.{ "--mob", "mob", "--agent", "agent", "--chat", "x" });
+    try t.expectEqualStrings(":mob/agent", mob_agent_chat.word);
+    try t.expectEqualStrings("x", mob_agent_chat.chats.items[0]);
+    const bare_colon_prompt = try Options.parse(alloc, &.{ ":mob/agent", ":prompt" });
+    try t.expectEqualStrings(":prompt", bare_colon_prompt.prompt);
+    const colon_prompt = try Options.parse(alloc, &.{ ":mob/agent", "--", ":prompt" });
+    try t.expectEqualStrings(":prompt", colon_prompt.prompt);
+    try t.expectError(error.InvalidOptions, Options.parse(alloc, &.{ "--mob", "mob", "--agent", "agent", ":prompt" }));
+    const mob_agent_colon_prompt = try Options.parse(alloc, &.{ "--mob", "mob", "--agent", "agent", "--", ":prompt" });
+    try t.expectEqualStrings(":prompt", mob_agent_colon_prompt.prompt);
+    for ([_][]const []const u8{
+        &.{ "--mob", "crew/sub", "--agent", "cody" },
+        &.{ "--mob", "crew", "--agent", "../cody" },
+        &.{ "--mob", "crew", "--agent", "cody//other" },
+        &.{ "--mob", "crew", "--agent", "cody-" },
+    }) |invalid| try t.expectError(error.InvalidOptions, Options.parse(alloc, invalid));
+}
+
+test "chat paths append safely to agents and existing chats" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base: address.Address = .{ .kind = .chat, .name = "mob/agent" };
+    var repeated = try Options.parse(allocator, &.{ ":mob/agent", "--chat", "one", "--chat", "two/three", "--no-advance" });
+    const assembled = try repeated.target(base, allocator);
+    try t.expectEqualStrings("mob/agent//one/two/three", assembled.name);
+    var existing = try Options.parse(allocator, &.{ "--chat", "leaf", ":mob/agent//parent" });
+    const nested = try existing.target(.{ .kind = .chat, .name = "mob/agent//parent" }, allocator);
+    try t.expectEqualStrings("mob/agent//parent/leaf", nested.name);
+    for ([_][]const u8{ "", "/absolute", "../escape", "a/../b", "a//b", "a/", "./x", "a\\b", "a/+/turn" }) |path| {
+        var invalid: Options = .{ .word = "" };
+        try invalid.chats.append(allocator, path);
+        try t.expectError(error.InvalidName, invalid.target(base, allocator));
+    }
+    var conflict: Options = .{ .word = "" };
+    try conflict.chats.append(allocator, "child");
+    try t.expectError(error.ChatAddressConflict, conflict.target(.{ .kind = .model, .name = "model" }, allocator));
+}
 test "say options leave the prompt alone and stdin opt-in" {
     const t = std.testing;
-    const o = try Options.parse(&.{ "--chat", "aside", ":mob/agent", "--help" });
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const o = try Options.parse(alloc, &.{ "--chat", "aside", ":mob/agent", "--help" });
     try t.expectEqualStrings("--help", o.prompt);
-    try t.expectEqualStrings("aside", o.chat.?);
+    try t.expectEqualStrings("aside", o.chats.items[0]);
     try t.expect(!o.piped);
-    try t.expect((try Options.parse(&.{ "-i", ":mob/agent" })).piped);
+    try t.expect((try Options.parse(alloc, &.{ "-i", ":mob/agent" })).piped);
     for ([_][]const []const u8{
         &.{ "--new", "--parent", ":mob/agent" },
         &.{ "--chat", ":mob/agent" },
@@ -295,10 +416,10 @@ test "say options leave the prompt alone and stdin opt-in" {
         &.{ "-r", "--unwrap", ":mob/agent" },
         &.{ "--answer", "--no-send", ":mob/agent" },
         &.{ ":mob/agent", "one", "two" },
-    }) |args| try t.expectError(error.InvalidOptions, Options.parse(args));
+    }) |args| try t.expectError(error.InvalidOptions, Options.parse(alloc, args));
 }
 
-test "chat option rejects suffixes but own-chat suffixes work" {
+test "chat options append paths before applying suffixes" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -307,14 +428,21 @@ test "chat option rejects suffixes but own-chat suffixes work" {
         const a: address.Address = .{ .kind = .chat, .name = "mob/agent", .suffix = suffix };
         _ = try o.target(a, arena.allocator());
         try t.expectEqual(suffix == .oneshot, o.stay);
-        var explicit: Options = .{ .word = ":mob/agent", .chat = "aside" };
+        var explicit: Options = .{ .word = ":mob/agent" };
+        try explicit.chats.append(arena.allocator(), "aside");
         if (suffix == .none) {
             const result = try explicit.target(a, arena.allocator());
             try t.expectEqualStrings("mob/agent//aside", result.name);
-        } else try t.expectError(error.ChatAddressConflict, explicit.target(a, arena.allocator()));
+        } else {
+            const result = try explicit.target(a, arena.allocator());
+            try t.expectEqualStrings("mob/agent//aside", result.name);
+            try t.expectEqual(suffix == .oneshot, explicit.stay);
+        }
     }
-    var o: Options = .{ .word = "", .chat = "aside" };
-    try t.expectError(error.ChatAddressConflict, o.target(.{ .kind = .chat, .name = "mob/agent//other" }, arena.allocator()));
+    var o: Options = .{ .word = "" };
+    try o.chats.append(arena.allocator(), "aside");
+    const nested = try o.target(.{ .kind = .chat, .name = "mob/agent//other" }, arena.allocator());
+    try t.expectEqualStrings("mob/agent//other/aside", nested.name);
     var bad: Options = .{ .word = "", .start = .parent };
     try t.expectError(error.StartConflict, bad.target(.{ .kind = .chat, .name = "mob/agent", .suffix = .reset }, arena.allocator()));
 }
@@ -367,6 +495,27 @@ const Invocation = struct {
     }
 };
 
+test "say --mob/--agent resolves like a :mob/agent address" {
+    const t = std.testing;
+    var heap: std.heap.ArenaAllocator = .init(t.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const arena = heap.allocator();
+    const sigil_address = try Invocation.say(arena, io, &.{ "--no-send", ":demo/echo", "hello" }, "", false);
+    const mob_agent_flags = try Invocation.say(arena, io, &.{ "--no-send", "--mob", "demo", "--agent", "echo", "hello" }, "", false);
+    try t.expectEqual(@as(u8, 0), sigil_address.status);
+    try t.expectEqual(@as(u8, 0), mob_agent_flags.status);
+    try t.expectEqualStrings(sigil_address.out, mob_agent_flags.out);
+    try t.expectEqualStrings(sigil_address.err, mob_agent_flags.err);
+    const named = try Invocation.say(arena, io, &.{ "--no-send", ":demo/echo//parent/child", "hello" }, "", false);
+    const repeated = try Invocation.say(arena, io, &.{ "--no-send", ":demo/echo", "--chat", "parent", "--chat", "child", "hello" }, "", false);
+    try t.expectEqual(@as(u8, 0), named.status);
+    try t.expectEqual(@as(u8, 0), repeated.status);
+    try t.expectEqualStrings(named.out, repeated.out);
+    try t.expectEqualStrings(named.err, repeated.err);
+}
 test "say through Ctx retains piped submissions in every presentation" {
     const t = std.testing;
     var heap: std.heap.ArenaAllocator = .init(t.allocator);
