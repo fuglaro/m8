@@ -602,19 +602,29 @@ fn list(ctx: Ctx, path: []const u8, cap: usize, config: PageConfig, asked: ?[]co
 
 fn renderDirectoryPage(ctx: Ctx, rows: []const ListingRow, page: usize, cap: usize, config: PageConfig) ![]const u8 {
     var one: std.Io.Writer.Allocating = .init(ctx.arena);
-    for (rows) |row| if (row.page == page) switch (row.kind) {
-        .directory => try one.writer.print("{s}/\n", .{row.full}),
-        .file => try one.writer.print("{s}{s}\n", .{ row.full, try measure(ctx, row.full, cap, config) }),
-        .sym_link => {
-            var link: [Dir.max_path_bytes]u8 = undefined;
-            const n = Dir.cwd().readLink(ctx.io, row.full, &link) catch {
-                try one.writer.print("{s} -> (no longer here)\n", .{row.full});
-                continue;
-            };
-            try one.writer.print("{s} -> {s}\n", .{ row.full, link[0..n] });
-        },
-        else => try one.writer.print("{s}\n", .{row.full}),
-    };
+    for (rows) |row| {
+        if (row.page != page) continue;
+        // Some filesystems leave the entry kind unknown. Resolve only that
+        // case, without following links, rather than presenting a directory
+        // as a bare filename. Known directories never need metadata reads.
+        const kind = if (row.kind == .unknown) blk: {
+            const st = Dir.cwd().statFile(ctx.io, row.full, .{ .follow_symlinks = false }) catch break :blk row.kind;
+            break :blk st.kind;
+        } else row.kind;
+        switch (kind) {
+            .directory => try one.writer.print("{s}/\n", .{row.full}),
+            .file => try one.writer.print("{s}{s}\n", .{ row.full, try measure(ctx, row.full, cap, config) }),
+            .sym_link => {
+                var link: [Dir.max_path_bytes]u8 = undefined;
+                const n = Dir.cwd().readLink(ctx.io, row.full, &link) catch {
+                    try one.writer.print("{s} -> (no longer here)\n", .{row.full});
+                    continue;
+                };
+                try one.writer.print("{s} -> {s}\n", .{ row.full, link[0..n] });
+            },
+            else => try one.writer.print("{s}\n", .{row.full}),
+        }
+    }
     return one.written();
 }
 /// What a file is worth saying in a listing.
@@ -710,6 +720,19 @@ test "listing measure reports text pages and binary size" {
     };
     try testing.expectEqualStrings(" (31 lines, 1-2 pages)", try measure(ctx, text_path, default_byte_cap, .{}));
     try testing.expectEqualStrings(" (4B)", try measure(ctx, binary_path, default_byte_cap, .{}));
+
+    // Simulate a filesystem that supplies no entry type. A known directory
+    // must retain its slash even when it can no longer be statted.
+    const missing = try std.fs.path.join(arena, &.{ root, "gone" });
+    const rows = [_]ListingRow{
+        .{ .full = root, .kind = .unknown, .estimated_bytes = 0, .page = 0 },
+        .{ .full = missing, .kind = .directory, .estimated_bytes = 0, .page = 0 },
+        .{ .full = text_path, .kind = .unknown, .estimated_bytes = 0, .page = 0 },
+    };
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "{s}/\n{s}/\n{s} (31 lines, 1-2 pages)\n", .{ root, missing, text_path }),
+        try renderDirectoryPage(ctx, &rows, 0, default_byte_cap, .{}),
+    );
 }
 
 test "page lines and bytes are independently configurable" {
