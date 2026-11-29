@@ -176,7 +176,7 @@ pub fn inheritedAgent(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandErr
     var out: std.ArrayList(doc.Record) = .empty;
     for (roots.items) |root| {
         const path = try std.fs.path.join(arena, &.{ root, "core", "agents.md" });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(config.max_file)) catch |err| switch (err) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             else => return err,
         };

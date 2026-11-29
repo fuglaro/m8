@@ -70,7 +70,7 @@ pub fn status(term: std.process.Child.Term) u8 {
         .exited => |code| code,
         // A signalled child is not an exit status; report it the way a shell
         // does rather than pretending it returned something.
-        .signal => |s| @as(u8, 128) +| @as(u8, @truncate(@intFromEnum(s))),
+        .signal => |s| @as(u8, 128) +| @as(u8, @truncate(@backingInt(s))),
         else => 1,
     };
 }

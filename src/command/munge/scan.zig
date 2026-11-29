@@ -740,7 +740,6 @@ fn searchGlob(raw: ?[]const u8) []const u8 {
     return glob;
 }
 
-
 test "the current directory spelling searches the tree" {
     try testing.expectEqualStrings(everything, searchGlob("."));
     try testing.expectEqualStrings(everything, searchGlob("./"));

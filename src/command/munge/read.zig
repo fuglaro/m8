@@ -448,7 +448,9 @@ fn write(ctx: Ctx, path: []const u8, bytes: []const u8, pages: []const Page, wan
         if (capped) try ctx.out.print(" Returning fewer pages due to a {d} byte cap.", .{cap});
         try ctx.out.writeAll("]\n");
         if (to + 1 < pages.len) {
-            if (line_advice)
+            if (last.ends_mid)
+                try ctx.out.print("(Use pages=\"{d}-{d}\" to continue.)\n", .{ to + 2, pages.len })
+            else if (line_advice)
                 try lineAdvice(ctx, last.last_line, line_limit)
             else
                 try pageAdvice(ctx, want.from, to, pages.len);
@@ -916,4 +918,27 @@ test "line offsets start at their page and limits only cap the end" {
     try testing.expect(lineContinuation(null, 10, null));
     try testing.expect(lineContinuation("", 10, null));
     try testing.expect(!lineContinuation("2-3", 10, 5));
+}
+test "line-limited reads continue a byte-capped long line by page" {
+    const Invocation = @import("../../command_input_test.zig").Invocation;
+    var invocation = try Invocation.init();
+    defer invocation.deinit();
+    const arena = invocation.arena.allocator();
+    const body = try arena.alloc(u8, 25000);
+    @memset(body, 'x');
+    const pages = try paginate(arena, body);
+    const want = selectCombined(null, 0, 1, pages, body).span;
+    const ctx = invocation.ctx(&.{}, null);
+    try testing.expectEqual(@as(u8, 0), try write(ctx, "long.txt", body, pages, want, default_byte_cap, true, true, 1));
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "Ends mid-line 1.") != null);
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "(Use pages=\"7-9\" to continue.)") != null);
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "Use offset=") == null);
+
+    // Following the advice reaches the unseen suffix of the same line.
+    invocation.out.clearRetainingCapacity();
+    const next = selectCombined("7-9", null, null, pages, body).span;
+    try testing.expectEqual(@as(usize, 18000), pages[next.from].at);
+    try testing.expectEqual(@as(u8, 0), try write(ctx, "long.txt", body, pages, next, default_byte_cap, true, false, null));
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "Opens mid-line 1.") != null);
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "[End of file]") != null);
 }

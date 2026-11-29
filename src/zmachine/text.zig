@@ -69,7 +69,7 @@ fn alphabetChar(s: *const Story, which: Alphabet, index: u8) u8 {
 
     const table = s.alphabetTable();
     if (table != 0) {
-        const at = table + @as(u32, @intFromEnum(which)) * 26 + index;
+        const at = table + @as(u32, @backingInt(which)) * 26 + index;
         return s.byteAt(at);
     }
     const row = switch (which) {
@@ -207,9 +207,9 @@ fn decodeDepth(s: *const Story, addr: u32, sink: Sink, depth: u8) anyerror!Decod
 /// bits exactly, which leaves no room to add to the last one and come back
 /// round — the wrap has to happen after the addition, not during it.
 fn rotate(from: Alphabet, up: bool) Alphabet {
-    const n: u8 = @intFromEnum(from);
+    const n: u8 = @backingInt(from);
     const next: u8 = if (up) (n + 1) % 3 else (n + 2) % 3;
-    return @enumFromInt(@as(u2, @intCast(next)));
+    return @fromBackingInt(@intCast(@as(u2, @intCast(next))));
 }
 
 /// Decode into a freshly allocated ZSCII string. For dictionary words, object

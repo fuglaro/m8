@@ -46,7 +46,7 @@ pub fn through(ctx: Ctx, argv: []const []const u8, environ: ?*const std.process.
     var child = try std.process.spawn(ctx.io, .{ .argv = argv, .environ_map = child_env });
     return switch (try child.wait(ctx.io)) {
         .exited => |code| code,
-        .signal => |s| @as(u8, 128) +| @as(u8, @truncate(@intFromEnum(s))),
+        .signal => |s| @as(u8, 128) +| @as(u8, @truncate(@backingInt(s))),
         else => 1,
     };
 }

@@ -19,6 +19,13 @@ private config registry. A cloned project does not become trusted merely by
 existing. Children inherit the validated roots through `M8_ST8_DIRS`; unset it
 for fresh discovery. An explicit list still contains at most one project.
 
+## File reads
+
+* Agent definitions, saved turns and configuration files have no fixed read-size cap.
+  * Each file is read into memory; available memory remains the practical limit.
+* A missing chat pointer follows its parent.
+  * A file-read failure is an error, not a missing pointer or a reset.
+
 ## Core resources
 
 `core/` resolves **per file**, nearest first. A selected file is taken whole;

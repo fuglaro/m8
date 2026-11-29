@@ -446,7 +446,7 @@ const Riff = struct {
                 const term = r.child.?.wait(r.ctx.io) catch std.process.Child.Term{ .unknown = 0 };
                 r.stopped = switch (term) {
                     .exited => |code| if (code == 0) null else code,
-                    .signal, .stopped => |signal| @intFromEnum(signal),
+                    .signal, .stopped => |signal| @backingInt(signal),
                     else => null,
                 };
                 // A failed, silent run has not consumed the draft from the
@@ -1378,7 +1378,7 @@ test "a stopped child changes the waiting line as the editor changes" {
     try r.render();
     try testing.expect(std.mem.indexOf(u8, r.drawn.items[0].items, "Stopped(7) and waiting " ++ written_hint) != null);
 
-    r.stopped = @intFromEnum(posix.SIG.TERM);
+    r.stopped = @backingInt(posix.SIG.TERM);
     try r.render();
     try testing.expect(std.mem.indexOf(u8, r.drawn.items[0].items, "Stopped(15) and waiting " ++ written_hint) != null);
 

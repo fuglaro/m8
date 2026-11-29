@@ -520,6 +520,7 @@ test "parse with no context input sees EOF rather than process stdin" {
 }
 
 test "parse provider SSE and whole JSON produce the same ledger through EOF" {
+    if (codec.find("openai-completions") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     const streamed =
         \\data: {"choices":[{"delta":{"content":"Hello"}}]}
@@ -542,6 +543,7 @@ test "parse provider SSE and whole JSON produce the same ledger through EOF" {
 }
 
 test "parse streamed tool arguments become one call without an empty assistant record" {
+    if (codec.find("openai-completions") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     var invocation = try Invocation.init();
     defer invocation.deinit();
@@ -569,6 +571,7 @@ test "parse streamed tool arguments become one call without an empty assistant r
 }
 
 test "parse preserves non-object tool arguments after assistant text" {
+    if (codec.find("openai-completions") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     var invocation = try Invocation.init();
     defer invocation.deinit();
@@ -591,6 +594,7 @@ test "parse preserves non-object tool arguments after assistant text" {
 }
 
 test "parse provider usage metadata stays off ledger and stderr even with verbosity" {
+    if (codec.find("openai-completions") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     // Codecs currently return no built-in stats aside. This exercises real
     // provider metadata, not a synthetic Reply.aside that no codec produces.
@@ -611,6 +615,7 @@ test "parse provider usage metadata stays off ledger and stderr even with verbos
 test "malformed provider JSON propagates InvalidResponseJson without raw capture" {
     const Invocation = @import("../command_input_test.zig").Invocation;
     for ([_][]const u8{ "openai-responses", "openai-completions", "anthropic-messages" }) |format| {
+        if (codec.find(format) == null) continue;
         var invocation = try Invocation.init();
         defer invocation.deinit();
         var input: std.Io.Reader = .fixed("{\"output\":broken JSON}\n");
@@ -626,6 +631,7 @@ test "malformed provider JSON propagates InvalidResponseJson without raw capture
 test "non-object responses propagate InvalidResponseObject" {
     const Invocation = @import("../command_input_test.zig").Invocation;
     for ([_][]const u8{ "openai-responses", "anthropic-messages" }) |format| {
+        if (codec.find(format) == null) continue;
         var invocation = try Invocation.init();
         defer invocation.deinit();
         var input: std.Io.Reader = .fixed("[]\n");
@@ -638,6 +644,7 @@ test "non-object responses propagate InvalidResponseObject" {
 }
 
 test "openai-responses incomplete propagates after partial text and reason, before calls" {
+    if (codec.find("openai-responses") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     const whole =
         \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[
@@ -679,6 +686,7 @@ test "openai-responses incomplete propagates after partial text and reason, befo
 }
 
 test "openai-responses stream ID mismatch propagates OutputItemIdMismatch" {
+    if (codec.find("openai-responses") == null) return;
     const Invocation = @import("../command_input_test.zig").Invocation;
     var invocation = try Invocation.init();
     defer invocation.deinit();

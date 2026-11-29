@@ -827,8 +827,7 @@ test "ledger parameters lock matching model properties and strip attempted value
     try testing.expect(std.mem.indexOf(u8, schema, "page_lines") == null);
     try testing.expect(std.mem.indexOf(u8, schema, "path") != null);
 
-    const supplied = try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        "{\"page_lines\":999,\"path\":\"a.txt\"}", .{});
+    const supplied = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"page_lines\":999,\"path\":\"a.txt\"}", .{});
     const filtered = try stripLocked(arena, tool, supplied);
     try testing.expect(filtered.object.get("page_lines") == null);
     try testing.expectEqualStrings("a.txt", filtered.object.get("path").?.string);

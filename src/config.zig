@@ -13,8 +13,6 @@ const Allocator = std.mem.Allocator;
 const highlight = @import("m8/highlight.zig");
 const build_options = @import("build_options");
 
-pub const max_file = 4 * 1024 * 1024;
-
 /// The config directories m8 found, nearest first and `:` between, as a
 /// child is told them.
 pub const dirs_var = "M8_ST8_DIRS";
@@ -161,7 +159,7 @@ pub fn core(
     name: []const u8,
 ) !?[]const u8 {
     for (try coreFiles(arena, io, env, name)) |path|
-        return try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file));
+        return try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
     return null;
 }
 
@@ -499,7 +497,7 @@ pub fn definition(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8, af
         }
         const path = try std.fs.path.join(arena, &.{ root, rel });
         if (!hasFile(io, path)) continue;
-        return .{ .root = root, .bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file)) };
+        return .{ .root = root, .bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) };
     }
     return null;
 }
@@ -507,14 +505,20 @@ pub fn definition(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8, af
 pub const DefinitionError = @typeInfo(@typeInfo(@TypeOf(definition)).@"fn".return_type.?).error_union.error_set;
 
 /// Read a file from the nearest config directory that has one.
+/// Only absence is null; an unreadable state file must not reset a chat.
 pub fn read(arena: Allocator, io: std.Io, dirs: Dirs, rel: []const u8) !?[]const u8 {
     // State has one owner: read it directly, without an existence probe.
     const root = if (stateMob(rel)) |mob| blk: {
         const selected = (try mobSelection(arena, io, dirs, try std.fmt.allocPrint(arena, "{s}/lookup", .{mob}))) orelse return null;
         break :blk try stateRoot(arena, dirs, selected.root);
     } else (try where(arena, io, dirs, rel)) orelse return null;
-    return std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ root, rel }), arena, .limited(max_file)) catch null;
+    return std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ root, rel }), arena, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
 }
+
+pub const ReadError = @typeInfo(@typeInfo(@TypeOf(read)).@"fn".return_type.?).error_union.error_set;
 
 /// Provider files select by basename before inheritance is resolved. Parent
 /// objects contribute defaults; child values win recursively.
@@ -534,7 +538,7 @@ pub fn providers(
             const name = entry.name[0 .. entry.name.len - 5];
             if (selected.contains(name)) continue;
             const path = try std.fs.path.join(arena, &.{ dir_path, entry.name });
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file));
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
             try selected.put(arena, try arena.dupe(u8, name), parsed);
         }
@@ -1010,10 +1014,10 @@ test "child validation preserves stale registrations and normal validation clean
     try std.Io.Dir.cwd().deleteTree(io, project);
     try env.put("M8_CALL_ID", "c1");
     try testing.expect(!try registered(arena, io, &env, project));
-    try testing.expectEqualStrings(project, try std.Io.Dir.cwd().readFileAlloc(io, entry, arena, .limited(max_file)));
+    try testing.expectEqualStrings(project, try std.Io.Dir.cwd().readFileAlloc(io, entry, arena, .unlimited));
     _ = env.swapRemove("M8_CALL_ID");
     try testing.expect(!try registered(arena, io, &env, project));
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(io, entry, arena, .limited(max_file)));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(io, entry, arena, .unlimited));
 }
 
 test "children use the validated inherited list without a registry" {
@@ -1373,4 +1377,44 @@ test "home locations use configured subpaths and XDG leaf names" {
             try testing.expect((try homeDir(arena, &env, case.xdg, case.path)) == null);
         _ = env.swapRemove(case.xdg);
     }
+}
+
+test "definitions and saved turns can exceed four MiB" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = try Tree.init(arena, &threaded, "m8-large-documents");
+    defer t.deinit(arena);
+    const dirs: Dirs = .{ .roots = &.{t.root} };
+    const content = try arena.alloc(u8, 4 * 1024 * 1024 + 1);
+    @memset(content, 'x');
+    const source = try std.fmt.allocPrint(arena, "* :raising_hand::\n  > {s}\n", .{content});
+    try t.write(arena, "mobs/team/agent.md", source);
+    try testing.expectEqualStrings(source, (try definition(arena, t.io, dirs, "team/agent", null)).?.bytes);
+    const session = @import("session.zig");
+    try session.write(arena, t.io, dirs, "team/agent/+/large", &.{.{ .sigil = .user, .content = content }});
+    const saved = (try read(arena, t.io, dirs, try nameFile(arena, "team/agent/+/large"))).?;
+    var diag: @import("m8/doc.zig").Diagnostic = .{};
+    const records = try @import("m8/doc.zig").parse(arena, saved, &diag);
+    try testing.expectEqualStrings(content, records[0].content.?);
+}
+
+test "unreadable chat state does not fall back to its agent" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = try Tree.init(arena, &threaded, "m8-unreadable-state");
+    defer t.deinit(arena);
+    const dirs: Dirs = .{ .roots = &.{t.root} };
+    try t.write(arena, "mobs/team/agent.md", "* :brain::/toy/echo\n");
+    const session = @import("session.zig");
+    try testing.expectEqualStrings("team/agent", try session.head(arena, t.io, dirs, "team/agent"));
+    // A directory is unreadable as a file even when tests run as root.
+    const path = try filePath(arena, t.io, dirs, "team/agent/+");
+    try std.Io.Dir.cwd().createDirPath(t.io, path);
+    try testing.expectError(error.IsDir, session.head(arena, t.io, dirs, "team/agent"));
 }

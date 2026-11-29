@@ -203,7 +203,7 @@ fn runStdlib(ctx: Ctx, endpoint: []const u8, body: ?[]const u8, content_type: []
         };
 
         var retry_seconds: ?u64 = null;
-        if (!retried and @intFromEnum(response.head.status) == 429) {
+        if (!retried and @backingInt(response.head.status) == 429) {
             var it = response.head.iterateHeaders();
             while (it.next()) |h| {
                 if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {

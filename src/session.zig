@@ -81,7 +81,7 @@ pub const Error = error{
 };
 
 /// What reading where a chat has got to can run into.
-pub const ReadError = Error || error{ UnknownAgent, InvalidName, CrossMobReference, NoDataHome } || doc.ParseError || Allocator.Error;
+pub const ReadError = config.ReadError || Error || error{ UnknownAgent, InvalidName, CrossMobReference, NoDataHome } || doc.ParseError || Allocator.Error;
 
 /// True for a name m8 generated rather than a person authored: a turn, a
 /// chat. Used to find the agent a conversation is really

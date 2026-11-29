@@ -449,7 +449,7 @@ pub const Machine = struct {
 
         if (op < 0xC0) {
             // Short form: one operand, or none when the type says omitted.
-            const kind: OperandKind = @enumFromInt(@as(u2, @intCast((op >> 4) & 0x03)));
+            const kind: OperandKind = @fromBackingInt(@intCast(@as(u2, @intCast((op >> 4) & 0x03))));
             if (kind == .omitted) return m.do0(op & 0x0F);
             const a = try m.readOperand(kind);
             return m.do1(op & 0x0F, a);
@@ -488,7 +488,7 @@ pub const Machine = struct {
         _ = m;
         for (into, 0..) |*k, i| {
             const shift: u3 = @intCast(6 - i * 2);
-            k.* = @enumFromInt(@as(u2, @intCast((byte >> shift) & 0x03)));
+            k.* = @fromBackingInt(@intCast(@as(u2, @intCast((byte >> shift) & 0x03))));
         }
     }
 
