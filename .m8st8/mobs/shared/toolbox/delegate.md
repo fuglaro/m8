@@ -10,7 +10,7 @@
   >   chatID=$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')
   >   fresh=(--new)
   > fi
-  > m8 say --answer --unwrap "${fresh[@]}" --mob "$__mob__" --agent "$__agent__" --chat delegated --chat "$chatID" "$__task__"
+  > "$M8" say --answer --unwrap "${fresh[@]}" --mob "$__mob__" --agent "$__agent__" --chat delegated --chat "$chatID" "$__task__"
   > printf '\n\n[Use chatID=%s to continue the conversation]\n' "$chatID"
   > ```
   > * `mob` **string**
