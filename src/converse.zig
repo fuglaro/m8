@@ -633,6 +633,14 @@ fn answer(
     var err_sink: std.Io.Writer.Allocating = .init(arena);
     var tty_storage: api.TtyFiles = undefined;
 
+    // Budget only our displayed quote lead and right-hand breathing room.
+    // A nested `m8 call` separately reserves its literal receipt indentation.
+    const tool_env = try api.childEnvironment(arena, ctx, env.items);
+    const lead_columns: usize = if (ctx.mode == .m8) 2 else doc.lead(.md).len;
+    const width = @import("m8/width.zig");
+    try width.reserve(arena, tool_env, highlight.terminalWidth(ctx.env), lead_columns);
+    try width.reserve(arena, tool_env, 0, @import("build_options").output_margin);
+
     const call = @import("command/call.zig");
     // A tool command answers in m8. It may use `m8 call` to turn an ordinary
     // program into that answer, or implement the protocol itself; the choice
@@ -641,11 +649,10 @@ fn answer(
         .arena = arena,
         .io = io,
         .mode = ctx.mode,
-        .env = ctx.env,
+        .env = tool_env,
         .self = ctx.self,
         .verbosity = ctx.verbosity,
         .call_id = c.id,
-        .extra_env = env.items,
         .args = &.{},
         .in = "",
         .out = if (live) |l| &l.writer else &captured.writer,
@@ -1363,6 +1370,69 @@ test "answer tees a live single-call response and final trace once" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace.written(), "* :receipt::c1"));
     try std.testing.expect(std.mem.indexOf(u8, trace.written(), "* :green_circle::c1") != null);
 }
+
+test "answer reserves tool COLUMNS budget for live and captured responses" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("COLUMNS", "80");
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = threaded.io(),
+        .mode = .m8,
+        .self = @import("test_options").launcher,
+        .env = &env,
+        .args = &.{},
+        .in = "",
+        .out = &out.writer,
+        .err = &out.writer,
+        .tty = null,
+    };
+
+    const margin = @import("build_options").output_margin;
+    const cases = [_]struct { custom: ?[]const u8, width: usize }{
+        .{ .custom = null, .width = 80 },
+        // A tool's own COLUMNS wins over the machine width before our lead
+        // and margin are reserved.
+        .{ .custom = "60", .width = 60 },
+        .{ .custom = "1", .width = 1 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |streaming| {
+        var tool_env_vars: [1]api.EnvVar = undefined;
+        const vars: []const api.EnvVar = if (case.custom) |custom| blk: {
+            tool_env_vars[0] = .{ .key = "COLUMNS", .value = custom };
+            break :blk &tool_env_vars;
+        } else &.{};
+        const base_width = @max(20, case.width -| 2 -| margin);
+        const want = if (nested) @max(20, base_width -| 4) else base_width;
+        const command: []const []const u8 = if (nested)
+            &.{ "m8", "call", "/bin/sh", "-c", "printf '%s\\n' \"$COLUMNS\"" }
+        else
+            &.{ "/bin/sh", "-c", "printf '* :receipt::c1\\n  >     %s\\n' \"$COLUMNS\"" };
+        const tools = [_]toolbox.Tool{.{
+            .name = "width",
+            .env_vars = vars,
+            .command = .{ .argv = command },
+        }};
+        var shown: Shown = .{};
+        var live: LiveTool = .{ .arena = arena, .out = &out.writer, .mode = .m8, .shown = &shown };
+        var how: Went = .settled;
+        const records = try answer(ctx, "", "", "", .{}, &tools, &tools, .{
+            .name = "width",
+            .id = "c1",
+            .arguments = "{}",
+        }, &.{}, &how, if (streaming) &live else null);
+        try std.testing.expectEqual(@as(usize, 2), records.len);
+        try std.testing.expectEqualStrings("c1", records[0].value);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{d}", .{want}), records[0].content.?);
+        try std.testing.expectEqual(sigil.Sigil.ok, records[1].sigil);
+    };
+}
+
 test "only a verdict naming the call settles it" {
     const said = [_]doc.Record{
         .{ .sigil = .result, .value = "c1", .content = "hi" },

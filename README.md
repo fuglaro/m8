@@ -86,6 +86,13 @@ m8 :demo/eliza -- "I am not sleeping well."
   ChatGPT plan.
 * `m8 --help` lists every command, and `m8 COMMAND --help` explains one.
 
+## Build options
+
+`zig build -Doutput-margin=2` reserves two extra columns of breathing room
+for tool output, in addition to framing and literal indentation. Use `0` to
+disable the extra margin. Known widths passed to tools through `COLUMNS`
+never shrink below 20 columns.
+
 ## A short tour
 
 An address names an agent's chat, and saying something to it moves the chat on:

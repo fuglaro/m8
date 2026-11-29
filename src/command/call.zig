@@ -22,6 +22,8 @@
 const std = @import("std");
 const api = @import("../api.zig");
 const doc = @import("../m8/doc.zig");
+const width = @import("../m8/width.zig");
+const highlight = @import("../m8/highlight.zig");
 const argline = @import("call/argline.zig");
 const Ctx = api.Ctx;
 
@@ -136,6 +138,10 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
     // a shield does to an environment it does in its own process, further out
     // than this one.
     const environ = try api.childEnvironment(ctx.arena, ctx, ctx.extra_env);
+    // The outer display budgets for its quote lead. Here only a literal
+    // receipt adds indentation; markdown and document passthrough add none.
+    const padding = if (how == .framed) doc.Sigil.result.indent().len else 0;
+    try width.reserve(ctx.arena, environ, highlight.terminalWidth(ctx.env), padding);
     const full = try executable(ctx.arena, ctx.self, argv);
 
     var child = try std.process.spawn(ctx.io, .{
@@ -804,4 +810,53 @@ test "document QUESTION is shown separately and retained for protocol capture" {
     try testing.expectEqualStrings("QUESTION:tool:continue?\n", display.written());
     try testing.expectEqualStrings("QUESTION:tool:continue?\n", protocol_err.written());
     try testing.expectEqualStrings("", out.written());
+}
+
+test "call gives children only its own padding budget in every output mode" {
+    for ([_]Answer{ .framed, .scrolled, .unwrapped, .document }) |how| {
+        var invocation = try @import("../command_input_test.zig").Invocation.init();
+        defer invocation.deinit();
+        const arena = invocation.arena.allocator();
+        const expected = if (how == .framed) "76" else "80";
+        const script = "printf '%s\\n' \"$COLUMNS\"";
+        try testing.expectEqual(@as(u8, 0), try execute(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, how));
+        if (how == .framed or how == .scrolled) {
+            var diag: doc.Diagnostic = .{};
+            const records = try doc.parse(arena, invocation.out.written(), &diag);
+            try testing.expectEqualStrings(expected, records[0].content.?);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, invocation.out.written(), expected));
+        }
+    }
+}
+
+test "call preserves unknown widths and clamps tiny widths for the subprocess" {
+    for ([_]?[]const u8{ null, "bad", "0", "1", "20" }) |columns| {
+        var invocation = try @import("../command_input_test.zig").Invocation.init();
+        defer invocation.deinit();
+        if (columns) |value| try invocation.env.put("COLUMNS", value) else _ = invocation.env.swapRemove("COLUMNS");
+        // A known fallback is tested in width.zig. Unknown remains unknown
+        // here when the test process is not attached to a terminal.
+        if (highlight.terminalWidth(&invocation.env) > 0 and (columns == null or std.mem.eql(u8, columns.?, "bad") or std.mem.eql(u8, columns.?, "0"))) continue;
+        try testing.expectEqual(@as(u8, 0), try execute(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "printf '%s\\n' \"${COLUMNS-unset}\"" }, .framed));
+        var diag: doc.Diagnostic = .{};
+        const records = try doc.parse(invocation.arena.allocator(), invocation.out.written(), &diag);
+        const expected = if (columns) |value| (if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "20")) "20" else value) else "unset";
+        try testing.expectEqualStrings(expected, records[0].content.?);
+    }
+}
+
+test "document and no-wrap wrappers do not repeatedly shrink nested calls" {
+    for ([_]Answer{ .document, .unwrapped }) |how| {
+        var invocation = try @import("../command_input_test.zig").Invocation.init();
+        defer invocation.deinit();
+        // Model the budget already reserved by an outer display.
+        try invocation.env.put("COLUMNS", "76");
+        var ctx = invocation.ctx(&.{}, null);
+        ctx.self = @import("test_options").launcher;
+        try testing.expectEqual(@as(u8, 0), try execute(ctx, &.{ "m8", "call", "/bin/sh", "-c", "printf '%s\\n' \"$COLUMNS\"" }, how));
+        var diag: doc.Diagnostic = .{};
+        const records = try doc.parse(invocation.arena.allocator(), invocation.out.written(), &diag);
+        try testing.expectEqualStrings("72", records[0].content.?);
+    }
 }

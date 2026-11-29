@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
     const minimal = core or said_minimal;
     const small = minimal or said_small;
     const optimize: std.builtin.OptimizeMode = if (small) .ReleaseSmall else requested_optimize;
+    const output_margin = b.option(usize, "output-margin", "Output margin in columns (default: 2)") orelse 2;
     const no_curl_dep = b.option(
         bool,
         "no-curl-dep",
@@ -56,7 +57,7 @@ pub fn build(b: *std.Build) void {
 
     // The launcher: every command but the ones named apart, reached by
     // calling it.
-    const exe = command(b, target, optimize, small, "m8", "src/main.zig", "", every, no_curl_dep, formats, split, layout, version);
+    const exe = command(b, target, optimize, small, output_margin, "m8", "src/main.zig", "", every, no_curl_dep, formats, split, layout, version);
     b.getInstallStep().dependOn(install(b, exe));
 
     const run = b.addRunArtifact(exe);
@@ -67,7 +68,7 @@ pub fn build(b: *std.Build) void {
     var apart = std.mem.tokenizeAny(u8, split, ", ");
     while (apart.next()) |name| {
         if (!among(every, name)) std.process.fatal("-Dsplit: no command named '{s}'", .{name});
-        const leaf = command(b, target, optimize, small, b.fmt("m8-{s}", .{name}), "src/leaf.zig", name, every, no_curl_dep, formats, split, layout, version);
+        const leaf = command(b, target, optimize, small, output_margin, b.fmt("m8-{s}", .{name}), "src/leaf.zig", name, every, no_curl_dep, formats, split, layout, version);
         b.getInstallStep().dependOn(install(b, leaf));
     }
 
@@ -80,8 +81,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     // The tests are of the sources, so they are handed every command.
-    tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version));
-    const test_launcher = command(b, target, optimize, small, "m8-test-launcher", "src/main.zig", "", every, no_curl_dep, formats, "", layout, version);
+    tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin));
+    const test_launcher = command(b, target, optimize, small, output_margin, "m8-test-launcher", "src/main.zig", "", every, no_curl_dep, formats, "", layout, version);
     const test_options = b.addOptions();
     test_options.addOptionPath("launcher", test_launcher.getEmittedBin());
     tests.root_module.addOptions("test_options", test_options);
@@ -107,6 +108,7 @@ fn command(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     small: bool,
+    output_margin: usize,
     name: []const u8,
     root: []const u8,
     which: []const u8,
@@ -127,7 +129,7 @@ fn command(
             .strip = if (small) true else null,
         }),
     });
-    exe.root_module.addOptions("build_options", options(b, which, every, no_curl_dep, formats, split, layout, version));
+    exe.root_module.addOptions("build_options", options(b, which, every, no_curl_dep, formats, split, layout, version, output_margin));
     return exe;
 }
 
@@ -147,8 +149,10 @@ fn options(
     split: []const u8,
     layout: Layout,
     version: []const u8,
+    output_margin: usize,
 ) *std.Build.Step.Options {
     const o = b.addOptions();
+    o.addOption(usize, "output_margin", output_margin);
     o.addOption([]const u8, "command", which);
     o.addOption([]const u8, "version", version);
     o.addOption([]const u8, "split", split);
