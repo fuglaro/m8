@@ -33,6 +33,12 @@ const posix = std.posix;
 /// to write down how, close what it will not now run, and keep all of it.
 var interrupted = std.atomic.Value(bool).init(false);
 
+/// Whether the run received a request to stop, even if a child reports its
+/// termination as a provider or tool failure instead of `Interrupted`.
+pub fn wasInterrupted() bool {
+    return interrupted.load(.monotonic);
+}
+
 fn onInterrupt(sig: posix.SIG) callconv(.c) void {
     // A second one is someone who meant it: stop where it stands.
     if (interrupted.swap(true, .monotonic)) {
@@ -106,6 +112,7 @@ const Progress = struct {
 /// Run whatever `ctx.in` holds, writing the reply as it arrives, and hand
 /// back the turn: what arrived, settled, and everything the run added.
 pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
+    interrupted.store(false, .monotonic);
     const arena = handed.arena;
     var ctx = handed;
     ctx.verbosity = @max(handed.verbosity, opts.verbosity);

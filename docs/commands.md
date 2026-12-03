@@ -63,6 +63,13 @@ m8 :demo/mathy/+/tduyxbutjb -- "Tell me more."
   :demo/mathy//aside/+/tduyxbutjb      a turn in the subchat
   ```
 * `:brain:` and 🧠 also mark an address, so a printed reference can be pasted back.
+* `say` keeps completed model and tool output as the run progresses.
+  * Ctrl-C stops the run and prints its last saved 🧠 checkpoint, if any.
+  * The checkpoint goes to stderr with `--answer` or `--unwrap`, leaving stdout
+    for the requested payload. Interrupted runs exit with status 130.
+  * A second Ctrl-C forces termination without waiting for a checkpoint.
+  * A tool left without an answer is not automatically rerun: its side effects
+    may already have happened.
 * A trailing `:` asks without advancing the chat. `-` starts from the authored
   agent; `=` starts from the chat's parent. In launcher shorthand only, a
   separate `--` after the address introduces prompt words. Explicit `say` takes

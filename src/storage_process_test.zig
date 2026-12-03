@@ -5,7 +5,7 @@ const launcher = @import("test_options").launcher;
 const A = std.mem.Allocator;
 const io = std.testing.io;
 
-const Result = struct { out: []const u8, err: []const u8, ok: bool };
+const Result = struct { out: []const u8, err: []const u8, ok: bool, exit_code: ?u8 };
 
 fn path(a: A, parts: []const []const u8) ![]const u8 {
     return std.fs.path.join(a, parts);
@@ -83,7 +83,7 @@ const Setup = struct {
         argv[0] = self.executable;
         @memcpy(argv[1..], args);
         const r = try std.process.run(self.a, io, .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = &self.env, .stdout_limit = .limited(4 * 1024 * 1024), .stderr_limit = .limited(4 * 1024 * 1024) });
-        return .{ .out = r.stdout, .err = r.stderr, .ok = r.term == .exited and r.term.exited == 0 };
+        return .{ .out = r.stdout, .err = r.stderr, .ok = r.term == .exited and r.term.exited == 0, .exit_code = if (r.term == .exited) r.term.exited else null };
     }
     fn expect(self: *Setup, args: []const []const u8, fragment: []const u8) !void {
         const r = try self.run(args);
@@ -261,4 +261,48 @@ test "incomplete Responses turn persists partial output without dispatching call
     if (!finished.ok) std.debug.print("completed control:\n{s}\n{s}\n", .{ finished.out, finished.err });
     try std.testing.expect(finished.ok);
     try std.testing.expect(exists(marker));
+}
+
+test "interrupted say prints its saved checkpoint without polluting answer payloads" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+    // Only the launcher child receives the signal, never the test runner.
+    // Both a clean provider exit and a failed one still mean an interrupted run.
+    for ([_]u8{ 0, 1 }) |code| {
+        const script = try std.fmt.allocPrint(a,
+            \\/bin/cat >/dev/null
+            \\printf '* :robot::\n  > saved before interrupt\n'
+            \\kill -INT "$PPID"
+            \\exit {d}
+        , .{code});
+        const provider_json = try std.json.Stringify.valueAlloc(a, .{
+            .cmd = [_][]const u8{ "/bin/sh", "-c", script },
+        }, .{});
+        try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+        for ([_][]const []const u8{
+            &.{ "say", ":demo/echo", "please" },
+            &.{ "say", "--answer", ":demo/echo", "please" },
+            &.{ "say", "--unwrap", ":demo/echo", "please" },
+            &.{ "say", "--answer", "--unwrap", ":demo/echo", "please" },
+        }, 0..) |args, at| {
+            const result = try s.run(args);
+            try t.expectEqual(@as(?u8, 130), result.exit_code);
+            const pointer = try std.Io.Dir.cwd().readFileAlloc(io, try path(a, &.{ s.root, "project/mobs/demo/.chats/echo/+.md" }), a, .limited(1 << 20));
+            const receipt = std.mem.trim(u8, pointer, " \n\r\t");
+            try t.expect(receipt.len > 0);
+            const receipt_output = if (at == 0) result.out else result.err;
+            try t.expect(std.mem.indexOf(u8, receipt_output, receipt) != null);
+            if (at != 0) try t.expectEqualStrings("", result.out);
+            const saved = try s.run(&.{ "cat", ":demo/echo" });
+            try t.expect(saved.ok);
+            try t.expect(std.mem.indexOf(u8, saved.out, "saved before interrupt") != null);
+        }
+    }
 }

@@ -232,7 +232,7 @@ fn run(given: Ctx) !u8 {
         .home = try address.home(arena, io, dirs, a, name),
     };
     const verbosity = @max(ctx.verbosity, o.verbosity);
-    const turn = try converse.run(inner, .{
+    const result = converse.run(inner, .{
         .owner = a.name,
         .keep = keeping.keeper(),
         .echo_given = !deferred and ctx.mode == .md,
@@ -240,6 +240,17 @@ fn run(given: Ctx) !u8 {
         .previous = if (ctx.mode == .m8 and !o.answer and !o.unwrap) said.?.sigil else null,
         .trace = if (verbosity >= 2) ctx.err else null,
     });
+    if (converse.wasInterrupted()) {
+        // Answer-only and unwrapped output remain payloads. Their checkpoint
+        // belongs on stderr, framed as m8 so it can still be used as a reference.
+        if (keeping.last) |checkpoint| {
+            const writer = if (deferred) ctx.err else ctx.out;
+            try doc.write(writer, if (deferred) .md else ctx.mode, .{ .sigil = .agent, .value = checkpoint });
+            try writer.flush();
+        }
+        return 130;
+    }
+    const turn = try result;
     const kept = try keeping.finish(turn);
     if (o.answer) {
         var n = turn.len;
@@ -333,6 +344,9 @@ fn help(_: Ctx, w: *std.Io.Writer) !void {
         \\A terminal receives rendered records; other stdout receives m8
         \\Markdown. --answer --unwrap writes only answer text, without routing
         \\values. An answer is taken only from this run, never an earlier turn.
+        \\Ctrl-C prints the last saved brain reference, if any, and exits 130.
+        \\With --answer or --unwrap that reference goes to stderr, not stdout.
+        \\A second Ctrl-C forces termination without waiting.
         \\
         \\EXAMPLES:
         \\
