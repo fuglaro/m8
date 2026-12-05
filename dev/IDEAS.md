@@ -2,8 +2,6 @@
 
 ## TODO (Upcoming and WIP)
 
-* unsloth/inkling2mini
-
 * Review everything again on the mission statement in the README.md.
   - and on our implied style guide. One agent reflected after direction:
     That principle helps beyond this instance too: in this codebase, a one-use helper
@@ -23,7 +21,7 @@
 
 ## Commands and UX
 
-* Threads - like `git log --graph --decorate --oneline --all`.
+* List chats / Threads - like `git log --graph --decorate --oneline --all`.
   * dangling turns, forks, dates
   * structure first, summaries later
 * List agents.
