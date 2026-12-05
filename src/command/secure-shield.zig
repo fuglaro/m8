@@ -17,7 +17,8 @@ pub const command: api.Command = .{
     .help = page,
 };
 
-fn run(ctx: Ctx) !u8 {
+fn run(handed: Ctx) !u8 {
+    const ctx = api.transportContext(handed);
     const w = try wrapping.cut(ctx.args);
 
     var names: std.ArrayList([]const u8) = .empty;
@@ -97,4 +98,29 @@ fn page(ctx: Ctx, out: *std.Io.Writer) !void {
         \\missing backends and unknown names fail closed.
         \\
     );
+}
+
+test "secure shield transports M8_CHAT when native sandboxing is available" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var probe = std.process.spawn(std.testing.io, .{
+        .argv = &.{ "sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true" },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    switch (try probe.wait(std.testing.io)) {
+        .exited => |code| if (code != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+
+    var invocation = try @import("../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    try invocation.env.put("M8_CHAT", ":demo/mathy//job");
+    try invocation.env.put("TMPDIR", "/tmp");
+    const ctx = invocation.ctx(&.{
+        "no-writes",
+        "/bin/sh",
+        "-c",
+        "[ \"${M8_CHAT-unset}\" = ':demo/mathy//job' ]",
+    }, null);
+    try std.testing.expectEqual(@as(u8, 0), try run(ctx));
 }

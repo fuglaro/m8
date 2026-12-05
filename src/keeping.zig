@@ -25,7 +25,7 @@ pub const Keeping = struct {
     last: ?[]const u8 = null,
 
     pub fn keeper(self: *Keeping) converse.Keeper {
-        return .{ .ctx = self, .home = self.home, .keep = keep };
+        return .{ .ctx = self, .home = self.home, .keep = keep, .rebase = rebase };
     }
 
     fn keep(ctx: *anyopaque, piece: []const doc.Record) anyerror![]const u8 {
@@ -35,9 +35,34 @@ pub const Keeping = struct {
         return name;
     }
 
+    fn rebase(ctx: *anyopaque) void {
+        const self: *Keeping = @ptrCast(@alignCast(ctx));
+        self.last = null;
+    }
+
     /// The turn the run ended on. A run that added nothing was handed
     /// nothing to keep, and what was said to it is still a turn.
     pub fn finish(self: *Keeping, turn: []const doc.Record) ![]const u8 {
         return self.last orelse address.tag(self.arena, self.io, self.dirs, self.a, turn, self.moving);
     }
 };
+
+test "rebasing a no-advance keeper clears its checkpoint but keeps its movement policy" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var keeping: Keeping = .{
+        .arena = arena_state.allocator(),
+        .io = threaded.io(),
+        .dirs = .{},
+        .a = .{ .kind = .chat, .name = "mob/agent//job" },
+        .moving = .{ .stay = true },
+        .home = "",
+        .last = "old-checkpoint",
+    };
+    const keeper = keeping.keeper();
+    keeper.rebase.?(keeper.ctx);
+    try std.testing.expect(keeping.last == null);
+    try std.testing.expect(keeping.moving.stay);
+}

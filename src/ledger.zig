@@ -29,6 +29,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const doc = @import("m8/doc.zig");
+const context_directive = @import("context_directive.zig");
 const model = @import("m8/model.zig");
 const session = @import("session.zig");
 const toolbox = @import("toolbox.zig");
@@ -342,6 +343,15 @@ fn walk(
         const r = top.records[top.at];
         const first = top.starts_document and top.at == 0;
         top.at += 1;
+        // Context-control brain records can be present in a stored or piped
+        // ledger (for example, when a streamed run is tagged). They are
+        // historical markers, never instructions to a later read.
+        if (context_directive.isDirective(r)) {
+            try out.append(arena, try canonical(arena, top.mode, r));
+            continue;
+        }
+        if (r.sigil == .agent and r.content == null and
+            (std.mem.eql(u8, r.value, "//new") or std.mem.eql(u8, r.value, "//parent"))) continue;
 
         // Only an opening turn reference continues lineage. Interior ones
         // retain a turn's identity without reading its history again. Snips
@@ -476,7 +486,7 @@ fn restate(arena: Allocator, from: doc.Mode, to: doc.Mode, r: doc.Record) !doc.R
 pub fn runsOn(arena: Allocator, records: []const doc.Record) !?model.Model {
     var found: ?model.Model = null;
     for (records) |r| {
-        if (r.sigil != .agent) continue;
+        if (r.sigil != .agent or context_directive.isDirective(r)) continue;
         if (try model.parse(arena, r.value)) |m| found = m;
     }
     return found;
@@ -602,6 +612,25 @@ const Fixture = struct {
         gpa.free(f.dir);
     }
 };
+
+test "historical context controls are ignored when a ledger is read" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const input = [_]doc.Record{
+        .{ .sigil = .agent, .value = "/toy/echo" },
+        .{ .sigil = .user, .content = "before" },
+        .{ .sigil = .agent, .value = "//new" },
+        .{ .sigil = .agent, .value = "//parent" },
+        .{ .sigil = .user, .content = "after" },
+    };
+    const expanded = try expandRecords(arena_state.allocator(), threaded.io(), .{}, &input, .md);
+    try std.testing.expectEqual(@as(usize, 3), expanded.records.len);
+    try std.testing.expectEqualStrings("/toy/echo", expanded.records[0].value);
+    try std.testing.expectEqualStrings("before", expanded.records[1].content.?);
+    try std.testing.expectEqualStrings("after", expanded.records[2].content.?);
+}
 
 test "an inclusion lands where it was written, not at the front" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});

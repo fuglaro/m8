@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const doc = @import("m8/doc.zig");
 const config = @import("config.zig");
+const context_directive = @import("context_directive.zig");
 const model = @import("m8/model.zig");
 
 /// The folder turns are kept in, beside the chat that made them.
@@ -147,6 +148,7 @@ pub fn deref(arena: Allocator, io: std.Io, dirs: config.Dirs, ptr: []const u8) R
     var diag: doc.Diagnostic = .{};
     for (try doc.parse(arena, src, &diag)) |r| {
         if (r.sigil == .agent) {
+            if (context_directive.isDirective(r)) continue;
             if (!model.is(r.value)) {
                 const mob = config.mobName(r.value) orelse return error.InvalidName;
                 if (!std.mem.eql(u8, scope, mob)) return error.CrossMobReference;
@@ -206,12 +208,13 @@ pub fn settleAll(
 ) ![]const doc.Record {
     var out: std.ArrayList(doc.Record) = .empty;
     for (records) |r| {
-        if ((r.sigil == .agent or r.sigil == .skill) and !model.is(r.value)) {
+        const directive = context_directive.isDirective(r);
+        if (!directive and (r.sigil == .agent or r.sigil == .skill) and !model.is(r.value)) {
             const mob = config.mobName(r.value) orelse return error.InvalidName;
             if (dirs.mob) |scope| if (!std.mem.eql(u8, scope, mob)) return error.CrossMobReference;
         }
         var one = r;
-        if (r.sigil == .agent) one.value = try settle(arena, io, dirs, r.value);
+        if (r.sigil == .agent and !directive) one.value = try settle(arena, io, dirs, r.value);
         try out.append(arena, one);
     }
     return out.items;
@@ -323,6 +326,7 @@ pub fn write(
 
 fn validateReferences(dirs: config.Dirs, records: []const doc.Record) !void {
     for (records) |r| {
+        if (context_directive.isDirective(r)) continue;
         if ((r.sigil == .agent or r.sigil == .skill) and !model.is(r.value)) {
             const mob = config.mobName(r.value) orelse return error.InvalidName;
             if (dirs.mob) |scope| if (!std.mem.eql(u8, scope, mob)) return error.CrossMobReference;

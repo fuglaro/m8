@@ -28,6 +28,10 @@ pub const Ctx = struct {
     self: []const u8 = "m8",
     /// Verbosity parsed at the process root and raised for this run.
     verbosity: u8 = 0,
+    /// Explicit chat addressed by the current command, in canonical address
+    /// spelling (for example `:demo/mathy//job`). Empty when no chat was
+    /// explicitly addressed; model and turn targets are never chats.
+    chat: []const u8 = "",
     /// The call this is answering, which names the 🧾 or 🚫 written back.
     /// Empty when a command was run straight from the shell.
     call_id: []const u8 = "",
@@ -68,6 +72,16 @@ pub const Ctx = struct {
 /// environment.
 pub const EnvVar = struct { key: []const u8, value: []const u8 };
 
+/// Recover chat identity carried across a process boundary. Explicit command
+/// context wins; callers that establish a fresh/unaddressed run must clear
+/// `M8_CHAT` before calling this.
+pub fn transportContext(ctx: Ctx) Ctx {
+    if (ctx.chat.len > 0) return ctx;
+    var transported = ctx;
+    if (ctx.env.get("M8_CHAT")) |chat| transported.chat = chat;
+    return transported;
+}
+
 /// Build the environment for an external process boundary.
 pub fn childEnvironment(arena: Allocator, ctx: Ctx, overlays: []const EnvVar) !*std.process.Environ.Map {
     var m = try ctx.env.clone(arena);
@@ -78,6 +92,13 @@ pub fn childEnvironment(arena: Allocator, ctx: Ctx, overlays: []const EnvVar) !*
     var verbosity_buf: [3]u8 = undefined;
     const verbosity = try std.fmt.bufPrint(&verbosity_buf, "{}", .{ctx.verbosity});
     try m.put("M8_VERBOSITY", verbosity);
+    // A child inherits only the chat explicitly addressed by this run. This
+    // also removes a caller's stale M8_CHAT when this run has no chat target.
+    if (ctx.chat.len > 0) {
+        try m.put("M8_CHAT", ctx.chat);
+    } else {
+        _ = m.swapRemove("M8_CHAT");
+    }
     // Preserve the parent's config context; process launch neither discovers
     // config nor revalidates the list, and overlays cannot replace it.
     for ([_][]const u8{ config.dirs_var, config.user_root_var, config.data_root_var }) |key| {
@@ -210,6 +231,13 @@ test "a child environment adds process state without changing its base" {
     try std.testing.expectEqualStrings("/right/m8", child.get("M8").?);
     try std.testing.expectEqualStrings("2", child.get("M8_VERBOSITY").?);
     try std.testing.expectEqualStrings("yes", child.get("KEPT").?);
+    try base.put("M8_CHAT", ":stale/parent");
+    var addressed_ctx = ctx;
+    addressed_ctx.chat = ":demo/mathy//job";
+    const addressed = try childEnvironment(arena, addressed_ctx, &.{.{ .key = "M8_CHAT", .value = ":wrong/chat" }});
+    try std.testing.expectEqualStrings(":demo/mathy//job", addressed.get("M8_CHAT").?);
+    const unaddressed = try childEnvironment(arena, ctx, &.{.{ .key = "M8_CHAT", .value = ":wrong/chat" }});
+    try std.testing.expect(unaddressed.get("M8_CHAT") == null);
     try std.testing.expectEqualStrings("one", child.get("EXTRA").?);
     try std.testing.expectEqualStrings(base.get(config.dirs_var).?, child.get(config.dirs_var).?);
     // Even a bad registry location must not be inspected during child launch.

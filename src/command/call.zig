@@ -78,12 +78,10 @@ fn run(ctx: Ctx) !u8 {
         return Error.NothingToRun;
     }
 
-    // Which call this answers is said in the environment, like everything
-    // else a call says. Typed at a shell there is none, and the answer names
-    // nothing.
-    var inner = ctx;
-    if (ctx.env.get("M8_CALL_ID")) |id| inner.call_id = id;
-    return spawn(inner, expanded, options.how, cwd, if (ctx.verbosity > 0) ctx.err else null);
+    const inner = api.transportContext(ctx);
+    var answering = inner;
+    if (ctx.env.get("M8_CALL_ID")) |id| answering.call_id = id;
+    return spawn(answering, expanded, options.how, cwd, if (ctx.verbosity > 0) ctx.err else null);
 }
 
 /// Run an already-built command line.
@@ -859,4 +857,24 @@ test "document and no-wrap wrappers do not repeatedly shrink nested calls" {
         const records = try doc.parse(invocation.arena.allocator(), invocation.out.written(), &diag);
         try testing.expectEqualStrings("72", records[0].content.?);
     }
+}
+
+test "a transported chat survives nested m8 call process boundaries" {
+    var invocation = try @import("../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    try invocation.env.put("M8_CHAT", ":demo/mathy//job");
+    var ctx = invocation.ctx(&.{
+        "m8",
+        "call",
+        "--md",
+        "/bin/sh",
+        "-c",
+        "printf '%s' \"${M8_CHAT-unset}\"",
+    }, null);
+    ctx.self = @import("test_options").launcher;
+
+    // This invokes the outer `m8 call`; its child starts a new m8 process,
+    // whose root Ctx has no `.chat` field populated from the environment.
+    try testing.expectEqual(@as(u8, 0), try run(ctx));
+    try testing.expect(std.mem.indexOf(u8, invocation.out.written(), ":demo/mathy//job") != null);
 }

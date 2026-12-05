@@ -59,8 +59,49 @@ What a tool is handed:
   Anything nested, dotted or arrayed has no scalar env
   spelling and lives here instead.
 * `M8_CALL_ID`, which call this is.
-* `M8_EXCLAMATION_1` and up, what the person answered the
-  call. See [Asking the Person](#asking-the-person).
+* `M8_EXCLAMATION_1` and up, what the person answered the call. See
+  [Asking the Person](#asking-the-person).
+
+`M8_CHAT`, when present, is the canonical address of the chat explicitly
+addressed by `m8 say`, or named by a leading chat reference in `m8 send`,
+including the leading `:` (for example `:demo/mathy//job`). A tool can use it
+to act on or archive the chat it was called from. It is absent for `say`
+addressed to a turn or model, or for `send` whose input does not identify a
+chat. Each command boundary sets or clears it from that command's own target,
+so a nested unaddressed command does not inherit an outer chat and a nested
+`say` names its own chat.
+
+A tool may ask the active run to fork its context by writing a bare brain
+record in its response:
+
+```m8
+* :brain:://new
+```
+
+`//new` starts the next model request from the chat's authored agent;
+`//parent` starts from the addressed chat's parent head. These are transient
+control records, not ledger entries or tool receipts. The request is deferred
+until every tool in that model response's batch has succeeded. When multiple
+controls are returned, the last one in the batch determines the base; ordinary
+records following a control in that same tool response are carried into the
+fresh context, but its 🟢/🚫 verdict is not. If any call fails, the run keeps
+and returns the ordinary history—including calls and verdicts—and does not
+change context. A successful request begins a fresh ledger lineage at the
+selected base. The control itself is consumed, but ordinary records from the
+tool response remain in the old lineage and display; records after the boundary
+are also copied into the new context as its seed. On a successful live boundary,
+`send` streams the consumed control followed by its resolved base brain and the
+handoff seed. `tag` recognizes that sequence, keeps the preceding history as
+its own immutable turn, and keeps following records as a fresh lineage. Failed
+batches emit no boundary, so old history remains one turn. If the run is later
+read from its ledger, stored `//new` and `//parent` brain records are ordinary
+historical records and never replay a control. `say` does not emit this pipeline
+boundary; its own keeper already handles the fresh lineage. The run must have
+an active chat (`M8_CHAT`) to resolve either control; otherwise it reports
+`NothingToReset`.
+
+When `m8 say --no-advance` is used, this fresh context does not move the chat
+pointer. It still refreshes the active base for the rest of the run.
 
 An inherited `__<NAME>__` environment variable is available
 as a fallback when the call does not supply that argument.
@@ -284,3 +325,30 @@ M8_EXCLAMATION_1_ask      a shield's first
 ```bash
 [ -n "${M8_EXCLAMATION_1+x}" ] || { echo "QUESTION:tool: deploy to prod?" >&2; exit 75; }
 ```
+
+## Context notifications
+
+An agent definition can configure a one-time context reminder with a bare brain
+record:
+
+```m8
+* :brain:://context>50:[harness] Context is large; prepare handoff soon.
+```
+
+The decimal threshold is in thousands of tokens, and triggers only when the
+last provider-reported input usage is strictly greater than it (here, 50,000).
+After a completed tool batch, if the model will continue, m8 checks that exact
+usage from the provider response that requested the batch. An identical user
+header in the expanded ledger suppresses another reminder; the directive itself
+does not. Otherwise m8 appends and displays a raising-hand record whose header
+is exactly the text after the colon (including `[harness]`, if present), before
+the next model request. There is no estimate,
+usage is not carried across requests, and a final model reply, a tool question,
+or a stopping refusal does not trigger a reminder. A reminder never restarts or
+otherwise changes context. The directive remains in the active configuration
+but is not expanded as an agent reference or selected as a model.
+
+The directive can be written anywhere records can be authored, including an
+agent definition, input ledger, or tool output. A malformed `//context...`
+spelling is not a directive; it is handled like an ordinary brain reference
+and may therefore report a missing agent.

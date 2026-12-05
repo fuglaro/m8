@@ -216,6 +216,9 @@ fn mergeParameterObjects(arena: Allocator, left: std.json.ObjectMap, right: std.
 /// still JSON, and those mean nothing until the last brace.
 pub const Reply = struct {
     calls: []const Call = &.{},
+    /// Exact provider-reported input usage, when supplied by its stderr protocol.
+    /// Null means unavailable; callers must not infer it from human stats.
+    input_tokens: ?u64 = null,
     /// Something to say beside the reply, to whoever is watching the run
     /// rather than reading it: a line for stderr, such as what the call cost.
     aside: []const u8 = "",

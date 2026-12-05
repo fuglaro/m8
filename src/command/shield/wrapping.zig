@@ -39,7 +39,8 @@ pub fn cut(args: []const []const u8) !Wrapped {
 
 /// Hand the command the terminal and this process's exit status. A wrapper is
 /// not a filter: what it wraps talks to whoever m8 was talking to.
-pub fn through(ctx: Ctx, argv: []const []const u8, environ: ?*const std.process.Environ.Map) !u8 {
+pub fn through(handed: Ctx, argv: []const []const u8, environ: ?*const std.process.Environ.Map) !u8 {
+    const ctx = api.transportContext(handed);
     try ctx.out.flush();
     try ctx.err.flush();
     const child_env = environ orelse try api.childEnvironment(ctx.arena, ctx, &.{});
@@ -49,4 +50,17 @@ pub fn through(ctx: Ctx, argv: []const []const u8, environ: ?*const std.process.
         .signal => |s| @as(u8, 128) +| @as(u8, @truncate(@backingInt(s))),
         else => 1,
     };
+}
+
+test "wrapper transports M8_CHAT from its process environment" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    try invocation.env.put("M8_CHAT", ":demo/mathy//job");
+    const ctx = invocation.ctx(&.{}, null);
+    const argv = &[_][]const u8{
+        "/bin/sh",
+        "-c",
+        "[ \"${M8_CHAT-unset}\" = ':demo/mathy//job' ]",
+    };
+    try std.testing.expectEqual(@as(u8, 0), try through(ctx, argv, null));
 }

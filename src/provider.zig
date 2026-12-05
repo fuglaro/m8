@@ -296,6 +296,19 @@ fn providerInput(arena: Allocator, input: []const u8) ![]const u8 {
     return out.written();
 }
 
+/// Read only the machine usage diagnostic. A malformed or overflowing line is
+/// intentionally indistinguishable from unavailable metadata.
+fn usageInput(line: []const u8) ?u64 {
+    const prefix = "::usage::input_tokens=";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    var value = line[prefix.len..];
+    if (std.mem.endsWith(u8, value, "\n")) value = value[0 .. value.len - 1];
+    if (std.mem.endsWith(u8, value, "\r")) value = value[0 .. value.len - 1];
+    if (value.len == 0) return null;
+    for (value) |c| if (c < '0' or c > '9') return null;
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+
 /// The turn and diagnostics share one poll loop, so a provider can explain a
 /// wait even while the turn parser is blocked waiting for its next record.
 const PipelineReader = struct {
@@ -305,6 +318,7 @@ const PipelineReader = struct {
     err: *std.Io.Writer,
     said: [3]std.ArrayList(u8) = @splat(.empty),
     stages: []const usize,
+    input_tokens: ?u64 = null,
 
     fn diagnostics(self: *PipelineReader) !void {
         for (self.stages, 1..) |stage, index| {
@@ -319,13 +333,18 @@ const PipelineReader = struct {
                 else
                     break;
                 const line = text[start..end];
-                // Keep the existing bounded failure explanation, but drain and
-                // show diagnostics even after that explanation is full.
-                const room = 8192 - self.said[stage].items.len;
-                try self.said[stage].appendSlice(self.arena, line[0..@min(room, line.len)]);
-                if (!(line[line.len - 1] == '\n' and std.mem.startsWith(u8, line, "::stats::"))) {
-                    try self.err.writeAll(line);
-                    try self.err.flush();
+                const is_usage = std.mem.startsWith(u8, line, "::usage::");
+                if (is_usage) {
+                    if (usageInput(line)) |count| self.input_tokens = count;
+                } else {
+                    // Keep the existing bounded failure explanation, but drain and
+                    // show diagnostics even after that explanation is full.
+                    const room = 8192 - self.said[stage].items.len;
+                    try self.said[stage].appendSlice(self.arena, line[0..@min(room, line.len)]);
+                    if (!(line[line.len - 1] == '\n' and std.mem.startsWith(u8, line, "::stats::"))) {
+                        try self.err.writeAll(line);
+                        try self.err.flush();
+                    }
                 }
                 start = end;
             }
@@ -458,6 +477,7 @@ pub fn run(
         return parse_err;
     };
     if (failed) return Error.ProviderFailed;
+    turn.input_tokens = r.input_tokens;
     for (said) |diagnostic| if (diagnostic.len > 0) {
         try routeDiagnostics(arena, diagnostic, &turn.aside);
     };
@@ -661,6 +681,164 @@ const Collect = struct {
         _ = try self.got.close();
     }
 };
+
+test "usage protocol accepts only exact unsigned decimal counts" {
+    try testing.expectEqual(@as(?u64, 52341), usageInput("::usage::input_tokens=52341\n"));
+    try testing.expectEqual(@as(?u64, 52341), usageInput("::usage::input_tokens=52341\r\n"));
+    try testing.expectEqual(@as(?u64, 0), usageInput("::usage::input_tokens=0"));
+    try testing.expect(usageInput("::usage::input_tokens=\n") == null);
+    try testing.expect(usageInput("::usage::input_tokens=12x\n") == null);
+    try testing.expect(usageInput("::usage::input_tokens=-1\n") == null);
+    try testing.expect(usageInput("::usage::input_tokens=18446744073709551616\n") == null);
+    try testing.expect(usageInput("::stats::52341 in\n") == null);
+}
+
+test "pipeline returns exact usage metadata, and ignores absent or malformed diagnostics" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = threaded.io();
+
+    inline for (.{
+        .{ "printf '::usage::input_tokens=52341\\n' >&2;", @as(?u64, 52341) },
+        .{ "printf '::usage::input_tokens=oops\\n' >&2;", @as(?u64, null) },
+        .{ "printf '::stats::52341 in\\n' >&2;", @as(?u64, null) },
+        .{ "true;", @as(?u64, null) },
+    }) |case| {
+        var thrown: std.Io.Writer.Allocating = .init(arena);
+        var collect: Collect = .{ .arena = arena };
+        const script = try std.fmt.allocPrint(
+            arena,
+            "cat >/dev/null; {s} printf '* :robot::\\n  > answer\\n'",
+            .{case[0]},
+        );
+        const reply = try run(arena, io, .{ .cmd = &.{ "/bin/sh", "-c", script } }, null, "", collect.sink(), &thrown.writer);
+        try testing.expectEqual(case[1], reply.input_tokens);
+        try testing.expectEqualStrings("answer", try collect.got.said(arena));
+    }
+}
+
+test "OpenAI stats emit exact input usage only when an input field is present" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = threaded.io();
+
+    const config_text = try std.Io.Dir.cwd().readFileAlloc(io, ".m8st8/core/providers/openai-common.json", arena, .unlimited);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, config_text, .{});
+    const script = root.object.get("stats").?.object.get("cmd").?.array.items[1].string;
+
+    const output_only = try runStatsFormatter(arena, io, script, "body.usage.output_tokens: 12\n");
+    try testing.expect(std.mem.indexOf(u8, output_only, "::usage::") == null);
+
+    const cached = try runStatsFormatter(arena, io, script, "body.usage.prompt_tokens: 88\nbody.usage.prompt_tokens_details.cached_tokens: 17\n");
+    try testing.expect(std.mem.indexOf(u8, cached, "::usage::input_tokens=88\n") != null);
+
+    const canonical = try runStatsFormatter(arena, io, script, "body.usage.input_tokens: 88\nbody.usage.prompt_tokens: 99\nbody.usage.input_tokens_details.cached_tokens: 17\n");
+    try testing.expect(std.mem.indexOf(u8, canonical, "::usage::input_tokens=88\n") != null);
+    try testing.expect(std.mem.indexOf(u8, canonical, "::usage::input_tokens=105") == null);
+}
+
+test "Anthropic stats select whole and streaming usage and include all input categories" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = threaded.io();
+    const config_text = try std.Io.Dir.cwd().readFileAlloc(io, ".m8st8/core/providers/anthropic.json", arena, .unlimited);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, config_text, .{});
+    const stats = root.object.get("stats").?;
+    const script = stats.object.get("cmd").?.array.items[1].string;
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (stats.object.get("body").?.array.items) |path| try paths.append(arena, path.string);
+
+    // Keep the standalone documentation fragment usable and in sync.
+    const example_text = try std.Io.Dir.cwd().readFileAlloc(io, "docs/examples/stats-anthropic.json", arena, .unlimited);
+    const example = try std.json.parseFromSliceLeaky(std.json.Value, arena, example_text, .{});
+    try testing.expectEqualStrings(
+        try std.json.Stringify.valueAlloc(arena, stats, .{}),
+        try std.json.Stringify.valueAlloc(arena, example.object.get("stats").?, .{}),
+    );
+
+    for ([_]struct { response: []const u8, usage: ?u64, detail: []const u8 }{
+        .{
+            .response = "{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":60,\"cache_creation_input_tokens\":20,\"output_tokens\":12}}",
+            .usage = 100,
+            .detail = "100 in, 60 cached (60%), 20 written, 12 out",
+        },
+        .{
+            .response = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":60,\"cache_creation_input_tokens\":20,\"output_tokens\":1}}}\n\n" ++
+                "event: message_delta\ndata: {\"usage\":{\"output_tokens\":12}}\n\n" ++
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            .usage = 100,
+            .detail = "100 in, 60 cached (60%), 20 written, 12 out",
+        },
+        .{
+            .response = "{\"usage\":{\"input_tokens\":88,\"output_tokens\":12}}",
+            .usage = 88,
+            .detail = "88 in, 0 cached (0%), 12 out",
+        },
+        .{
+            .response = "{\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":100,\"output_tokens\":12}}",
+            .usage = 100,
+            .detail = "100 in, 100 cached (100%), 12 out",
+        },
+        .{
+            .response = "{\"usage\":{\"output_tokens\":12}}",
+            .usage = null,
+            .detail = "0 in, 0 cached (0%), 12 out",
+        },
+        .{
+            .response = "{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":-1,\"output_tokens\":12}}",
+            .usage = null,
+            .detail = "20 in, 0 cached (0%), 12 out",
+        },
+        .{
+            .response = "{\"usage\":{\"input_tokens\":9007199254740991,\"cache_creation_input_tokens\":1}}",
+            .usage = null,
+            .detail = "",
+        },
+        .{ .response = "{\"error\":{\"message\":\"unavailable\"}}", .usage = null, .detail = "" },
+    }) |case| {
+        const selected = try @import("command/url-provider/stats.zig").select(arena, case.response, "", &.{}, paths.items);
+        const output = try runStatsFormatter(arena, io, script, selected);
+        if (case.usage) |count| {
+            const diagnostic = try std.fmt.allocPrint(arena, "::usage::input_tokens={d}\n", .{count});
+            try testing.expect(std.mem.startsWith(u8, output, diagnostic));
+        } else try testing.expect(std.mem.indexOf(u8, output, "::usage::") == null);
+        if (case.detail.len > 0) {
+            try testing.expect(std.mem.indexOf(u8, output, "::stats::") != null);
+            try testing.expect(std.mem.indexOf(u8, output, case.detail) != null);
+        }
+        if (std.mem.indexOf(u8, case.response, "unavailable") != null)
+            try testing.expectEqualStrings("", output);
+    }
+}
+
+fn runStatsFormatter(arena: Allocator, io: std.Io, script: []const u8, input: []const u8) ![]const u8 {
+    const command = try std.fmt.allocPrint(arena, "printf %s {s} | awk {s}", .{
+        try shellQuote(arena, input),
+        try shellQuote(arena, script),
+    });
+    const result = try std.process.run(arena, io, .{ .argv = &.{ "/bin/sh", "-c", command } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    return result.stdout;
+}
+
+fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeByte(39);
+    for (text) |c| {
+        if (c == 39) try out.writer.writeAll("'\\''") else try out.writer.writeByte(c);
+    }
+    try out.writer.writeByte(39);
+    return out.written();
+}
 
 test "packed input is expanded before the provider command" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});

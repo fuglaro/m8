@@ -13,6 +13,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent.zig");
+const address = @import("address.zig");
+const context_directive = @import("context_directive.zig");
 const config = @import("config.zig");
 const ledger = @import("ledger.zig");
 const policy = @import("policy.zig");
@@ -58,6 +60,11 @@ pub const Options = struct {
     /// out is the whole turn. What `send` does; the address prompt shows only
     /// what the run adds.
     echo_given: bool = false,
+    /// Set to the boundary between the final settled input lineage and this
+    /// run's answer. A continuation overwrites it with its own boundary.
+    answer_start: ?*usize = null,
+    /// Emit transient lineage markers for a downstream `tag` consumer.
+    stream_boundaries: bool = false,
     /// Keep the run as it goes rather than once it is over. What a provider
     /// or a tool has finished saying happened, whatever becomes of the next
     /// one, so a run that dies keeps everything up to where it died.
@@ -86,6 +93,8 @@ pub const Keeper = struct {
     home: []const u8,
     /// Keep these records as a turn, and say what it is called.
     keep: *const fn (ctx: *anyopaque, piece: []const doc.Record) anyerror![]const u8,
+    /// Forget the previous checkpoint when a tool successfully forks context.
+    rebase: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// How much of a run has been handed to its keeper, and what the next piece
@@ -109,10 +118,138 @@ const Progress = struct {
     }
 };
 
+/// A tool may request a context fork with an otherwise ordinary 🧠 record.
+/// These records are consumed by the runner and never enter the ledger.
+fn brainControl(r: doc.Record) ?address.Start {
+    if (r.sigil != .agent or r.content != null) return null;
+    if (std.mem.eql(u8, r.value, "//new")) return .new;
+    if (std.mem.eql(u8, r.value, "//parent")) return .parent;
+    return null;
+}
+
+fn successfulToolAnswer(records: []const doc.Record, id: []const u8) bool {
+    var ok = false;
+    for (records) |r| {
+        if (!std.mem.eql(u8, r.value, id)) continue;
+        if (r.sigil == .failed) return false;
+        if (r.sigil == .ok) ok = true;
+    }
+    return ok;
+}
+
+/// Control metadata and the seed records following it, held until the tool
+/// batch outcome is known. The seed is copied into the ordinary ledger as it
+/// arrives; this buffer is only for starting a successful continuation.
+const BatchControl = struct {
+    requested: ?address.Start = null,
+    handoff: std.ArrayList(doc.Record) = .empty,
+    succeeded: bool = true,
+
+    fn observe(self: *BatchControl, answers: []const doc.Record, id: []const u8, how: Went) void {
+        self.succeeded = self.succeeded and successfulToolAnswer(answers, id) and how == .settled;
+    }
+};
+
+fn contextNotifications(arena: Allocator, records: []const doc.Record, input_tokens: ?u64) ![]const doc.Record {
+    const usage = input_tokens orelse return &.{};
+    var notifications: std.ArrayList(doc.Record) = .empty;
+    for (records) |directive| {
+        if (!context_directive.isDirective(directive)) continue;
+        const threshold = context_directive.threshold(directive.value).?;
+        if (usage <= threshold) continue;
+        const text = context_directive.message(directive.value).?;
+        var present = false;
+        for (records) |record| {
+            // An inherited or historical reminder suppresses another one only
+            // when it is the exact user header configured by this directive.
+            if (record.sigil == .user and record.content == null and std.mem.eql(u8, record.value, text)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) for (notifications.items) |queued| {
+            if (std.mem.eql(u8, queued.value, text)) {
+                present = true;
+                break;
+            }
+        };
+        if (!present) try notifications.append(arena, .{ .sigil = .user, .value = text });
+    }
+    return notifications.items;
+}
+
+fn controlBase(arena: Allocator, ctx: Ctx, dirs: config.Dirs, start: address.Start) ![]const u8 {
+    if (ctx.chat.len == 0) return address.Error.NothingToReset;
+    var diag: address.Diagnostic = .{};
+    const a = address.resolve(arena, ctx.io, dirs, ctx.chat, &diag) catch return address.Error.NothingToReset;
+    if (a.kind != .chat) return address.Error.NothingToReset;
+    return address.readFrom(arena, ctx.io, dirs, a, start) catch return address.Error.NothingToReset;
+}
+
+fn emitStreamBoundary(arena: Allocator, opts: Options, out: *std.Io.Writer, mode: doc.Mode, shown: *Shown, control: address.Start, base: []const u8, handoff: []const doc.Record) !void {
+    // `send` echoes its input and streams its output. Give a downstream `tag`
+    // an explicit live boundary, then the resolved base and seed records that
+    // begin the new lineage. Addressed `say` output remains unchanged.
+    if (!opts.stream_boundaries) return;
+    const marker: doc.Record = .{ .sigil = .agent, .value = if (control == .new) "//new" else "//parent" };
+    try show(arena, out, mode, shown, marker);
+    try show(arena, out, mode, shown, .{ .sigil = .agent, .value = base });
+    for (handoff) |record| try show(arena, out, mode, shown, record);
+    try out.flush();
+}
+
+const Continuation = struct {
+    ctx: Ctx,
+    opts: Options,
+};
+
+fn restartAtControl(
+    arena: Allocator,
+    ctx: Ctx,
+    opts: Options,
+    base: []const u8,
+    handoff: []const doc.Record,
+    previous: ?sigil.Sigil,
+) !Continuation {
+    var seed: std.ArrayList(doc.Record) = .empty;
+    try seed.append(arena, .{ .sigil = .agent, .value = base });
+    try seed.appendSlice(arena, handoff);
+    var document: std.Io.Writer.Allocating = .init(arena);
+    try doc.writeAll(&document.writer, .md, seed.items);
+    var next = ctx;
+    next.in = document.written();
+    var next_opts = opts;
+    // The old ledger was already displayed as it ran. Continue in the fresh
+    // context without echoing it a second time.
+    next_opts.echo_given = false;
+    next_opts.previous = previous;
+    if (opts.keep) |keeper| if (keeper.rebase) |reset| reset(keeper.ctx);
+    return .{ .ctx = next, .opts = next_opts };
+}
+
 /// Run whatever `ctx.in` holds, writing the reply as it arrives, and hand
-/// back the turn: what arrived, settled, and everything the run added.
+/// back the final lineage: what arrived, settled, and the final run's additions.
 pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
     interrupted.store(false, .monotonic);
+    var ctx = handed;
+    var current_opts = opts;
+    while (true) {
+        switch (try runContinued(ctx, current_opts)) {
+            .finished => |records| return records,
+            .restart => |next| {
+                ctx = next.ctx;
+                current_opts = next.opts;
+            },
+        }
+    }
+}
+
+const Step = union(enum) {
+    finished: []const doc.Record,
+    restart: Continuation,
+};
+
+fn runContinued(handed: Ctx, opts: Options) !Step {
     const arena = handed.arena;
     var ctx = handed;
     ctx.verbosity = @max(handed.verbosity, opts.verbosity);
@@ -186,6 +323,7 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
 
     // Lineage names what it continues, never a pointer to it: pointers move.
     const settled = try session.settleAll(arena, io, dirs, given);
+    if (opts.answer_start) |boundary| boundary.* = settled.len;
 
     // Everything this run adds, in the order it happened.
     var turn: std.ArrayList(doc.Record) = .empty;
@@ -221,11 +359,14 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
         // do about it is the model's.
         var unasked = records.items.len;
         while (unasked > 0 and records.items[unasked - 1].sigil != .question) unasked -= 1;
+        var owed_state: BatchControl = .{};
+        var owed_stop_for_question = false;
         for (owed, 0..) |asked, n| {
             const cut = for (records.items[unasked..]) |r| {
                 if (r.sigil == .call and std.mem.eql(u8, ledger.callId(r.value), ledger.callId(asked.value))) break true;
             } else false;
             if (cut or interrupted.load(.monotonic)) {
+                owed_state.succeeded = false;
                 const closed = (try failure(arena, ledger.callId(asked.value), "{s}", .{if (cut) died else stopped}))[0];
                 try show(arena, out, mode, &shown, closed);
                 try records.append(arena, closed);
@@ -245,11 +386,22 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
             var how: Went = .settled;
             var live: LiveTool = .{ .arena = arena, .out = out, .mode = mode, .shown = &shown };
             const streaming = owed.len == 1;
-            for (try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, said, &how, if (streaming) &live else null), 0..) |record, at| {
-                if (streaming and at < live.displayed)
-                    try shown.traceRecord(arena, record)
-                else
-                    try show(arena, out, mode, &shown, record);
+            const answers = try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, said, &how, if (streaming) &live else null);
+            owed_state.observe(answers, c.id, how);
+            var live_remaining = live.displayed;
+            var after_control = false;
+            for (answers) |record| {
+                if (brainControl(record)) |control| {
+                    owed_state.requested = control;
+                    after_control = true;
+                    continue;
+                }
+                if (after_control and record.sigil != .ok and record.sigil != .failed)
+                    try owed_state.handoff.append(arena, record);
+                if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
+                    live_remaining -= 1;
+                    try shown.traceRecord(arena, record);
+                } else try show(arena, out, mode, &shown, record);
                 try records.append(arena, record);
                 try turn.append(arena, record);
             }
@@ -264,8 +416,21 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
             };
             try out.flush();
             try progress.keep(arena, turn.items);
-            if (how != .settled) break :talking;
+            if (how != .settled) {
+                owed_stop_for_question = how == .asked;
+                break;
+            }
         }
+        if (owed_state.requested) |control| {
+            if (owed_state.succeeded) {
+                try progress.keep(arena, turn.items);
+                const base = try controlBase(arena, ctx, dirs, control);
+                try emitStreamBoundary(arena, opts, out, mode, &shown, control, base, owed_state.handoff.items);
+                return .{ .restart = try restartAtControl(arena, ctx, opts, base, owed_state.handoff.items, shown.last) };
+            }
+            try progress.keep(arena, turn.items);
+        }
+        if (owed_stop_for_question) break :talking;
 
         // No cap. A model that keeps calling tools is doing what it was given
         // tools for, and where to stop is the trust model's business — `ask`
@@ -344,6 +509,8 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
             }
             if (answered.calls.len == 0) break;
             const calls = answered.calls;
+            var control_state: BatchControl = .{};
+            var stop_for_question = false;
             for (calls, 0..) |c, n| {
                 const asked = try called(arena, c);
                 // Show the call before running it: on a terminal that is the only
@@ -375,6 +542,7 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
 
                 // Made, and never started.
                 if (interrupted.load(.monotonic)) {
+                    control_state.succeeded = false;
                     const closed = (try failure(arena, c.id, "{s}", .{stopped}))[0];
                     try show(arena, out, mode, &shown, closed);
                     try records.append(arena, closed);
@@ -399,17 +567,50 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
                     try records.append(arena, waits);
                     try turn.append(arena, waits);
                 };
-                for (answers, 0..) |record, at| {
-                    if (streaming and at < live.displayed)
-                        try shown.traceRecord(arena, record)
-                    else
-                        try show(arena, out, mode, &shown, record);
+                control_state.observe(answers, c.id, how);
+                var live_remaining = live.displayed;
+                var after_control = false;
+                for (answers) |record| {
+                    if (brainControl(record)) |control| {
+                        control_state.requested = control;
+                        after_control = true;
+                        continue;
+                    }
+                    if (after_control and record.sigil != .ok and record.sigil != .failed)
+                        try control_state.handoff.append(arena, record);
+                    if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
+                        live_remaining -= 1;
+                        try shown.traceRecord(arena, record);
+                    } else try show(arena, out, mode, &shown, record);
                     try records.append(arena, record);
                     try turn.append(arena, record);
                 }
                 try out.flush();
                 try progress.keep(arena, turn.items);
-                if (how == .asked) break :talking;
+                if (how != .settled) {
+                    stop_for_question = true;
+                    break;
+                }
+            }
+            // Controls take effect only after every member of the provider's
+            // tool batch returned a successful verdict. Until then they are
+            // transient and the ordinary history remains authoritative.
+            if (control_state.requested) |control| {
+                if (control_state.succeeded) {
+                    try progress.keep(arena, turn.items);
+                    const base = try controlBase(arena, ctx, dirs, control);
+                    try emitStreamBoundary(arena, opts, out, mode, &shown, control, base, control_state.handoff.items);
+                    return .{ .restart = try restartAtControl(arena, ctx, opts, base, control_state.handoff.items, shown.last) };
+                }
+                try progress.keep(arena, turn.items);
+            }
+            if (stop_for_question) break :talking;
+            for (try contextNotifications(arena, records.items, answered.input_tokens)) |notification| {
+                try show(arena, out, mode, &shown, notification);
+                try records.append(arena, notification);
+                try turn.append(arena, notification);
+                try out.flush();
+                try progress.keep(arena, turn.items);
             }
         }
     }
@@ -419,7 +620,7 @@ pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
     var whole: std.ArrayList(doc.Record) = .empty;
     try whole.appendSlice(arena, settled);
     try whole.appendSlice(arena, turn.items);
-    return whole.items;
+    return .{ .finished = whole.items };
 }
 
 /// The 📲 a call is written down as.
@@ -659,6 +860,7 @@ fn answer(
         .env = tool_env,
         .self = ctx.self,
         .verbosity = ctx.verbosity,
+        .chat = ctx.chat,
         .call_id = c.id,
         .args = &.{},
         .in = "",
@@ -718,8 +920,12 @@ fn toolAnswer(
 ) ![]const doc.Record {
     var kept: std.ArrayList(doc.Record) = .empty;
     var disallowed: ?sigil.Sigil = null;
+    var after_control = false;
     for (records) |r| {
-        if (policy.fromTool(r.sigil)) {
+        if (brainControl(r) != null) after_control = true;
+        // A handoff may carry a user turn, but a tool cannot introduce one
+        // into ordinary history without having first opened a control boundary.
+        if (policy.fromTool(r.sigil) or (after_control and r.sigil == .user)) {
             try kept.append(arena, r);
         } else if (disallowed == null) {
             disallowed = r.sigil;
@@ -1181,7 +1387,8 @@ const LiveTool = struct {
     }
 
     pub fn begin(self: *LiveTool, s: sigil.Sigil, value: []const u8) !void {
-        self.allowed = policy.fromTool(s);
+        self.allowed = policy.fromTool(s) and !(s == .agent and
+            (std.mem.eql(u8, value, "//new") or std.mem.eql(u8, value, "//parent")));
         self.lines = 0;
         if (!self.allowed) return;
         try self.shown.begin(self.out, s);
@@ -1220,6 +1427,127 @@ fn hasVerdict(records: []const doc.Record, id: []const u8) bool {
         else => {},
     };
     return false;
+}
+
+test "context reminders use reported usage, exact user headers, and all directives" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    const arena = heap.allocator();
+    const directive: doc.Record = .{ .sigil = .agent, .value = "//context>50:[harness] Context is large; prepare handoff soon." };
+    const records = [_]doc.Record{directive};
+    try std.testing.expectEqual(@as(usize, 0), (try contextNotifications(arena, &records, null)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try contextNotifications(arena, &records, 50_000)).len);
+    const notifications = try contextNotifications(arena, &records, 50_001);
+    try std.testing.expectEqual(@as(usize, 1), notifications.len);
+    try std.testing.expectEqual(sigil.Sigil.user, notifications[0].sigil);
+    try std.testing.expectEqualStrings("[harness] Context is large; prepare handoff soon.", notifications[0].value);
+
+    const inherited = [_]doc.Record{
+        directive,
+        .{ .sigil = .user, .value = "[harness] Context is large; prepare handoff soon." },
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try contextNotifications(arena, &inherited, 50_001)).len);
+    const wrong_shape = [_]doc.Record{
+        directive,
+        .{ .sigil = .user, .value = "[harness] Context is large; prepare handoff soon.", .content = "different body" },
+    };
+    try std.testing.expectEqual(@as(usize, 1), (try contextNotifications(arena, &wrong_shape, 50_001)).len);
+
+    const non_directive = [_]doc.Record{
+        .{ .sigil = .user, .value = "//context>50:ordinary user header" },
+        .{ .sigil = .bot, .value = "//context>50:ordinary bot header" },
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try contextNotifications(arena, &non_directive, 50_001)).len);
+}
+
+test "reported tool-batch usage inserts configured reminder before the next provider request" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    const arena = heap.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = try @import("test_tmp.zig").make(arena, io, "m8-context-reminder");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
+    const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    try std.Io.Dir.cwd().createDirPath(io, providers_dir);
+    const provider_script = try std.fs.path.join(arena, &.{ root, "provider.sh" });
+    const tool_script = try std.fs.path.join(arena, &.{ root, "tool.sh" });
+    const provider_body =
+        "#!/bin/sh\n" ++
+        "request=$(cat)\n" ++
+        "if [ ! -e \"$STATE\" ]; then touch \"$STATE\"; printf '* :calling::work,c1\\n  > {}\\n'; " ++
+        "else if printf '%s' \"$request\" | grep -Fq '[harness] Context is large; prepare handoff soon.'; then " ++
+        "printf '* :robot::reminder-seen\\n'; else printf '* :robot::reminder-missing\\n'; fi; fi\n" ++
+        "printf '::usage::input_tokens=50001\\n' >&2\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = provider_script, .data = provider_body });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tool_script, .data = "#!/bin/sh\nprintf '* :brain:://context>50:[harness] Context is large; prepare handoff soon.\\n'\nexit 0\n" });
+    const provider_config = try std.json.Stringify.valueAlloc(arena, .{ .cmd = &.{ "/bin/sh", provider_script } }, .{});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "scripted.json" }), .data = provider_config });
+    const agent_text = try std.fmt.allocPrint(
+        arena,
+        "* :brain:://context>50:[harness] Context is large; prepare handoff soon.\n\n* :brain::/scripted/model\n\n* :toolbox::work\n  > `/bin/sh` `{s}`\n\n* :toolbox::work\n",
+        .{tool_script},
+    );
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent_dir, "agent.md" }), .data = agent_text });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("M8_CALL_ID", "context-reminder-test");
+    try env.put(config.dirs_var, root);
+    try env.put(config.user_root_var, try std.fs.path.join(arena, &.{ root, "user" }));
+    try env.put(config.data_root_var, try std.fs.path.join(arena, &.{ root, "data" }));
+    try env.put("HOME", root);
+    try env.put("XDG_CONFIG_HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("TMPDIR", root);
+    try env.put("STATE", try std.fs.path.join(arena, &.{ root, "provider-state" }));
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = io,
+        .mode = .md,
+        .env = &env,
+        .self = @import("test_options").launcher,
+        .args = &.{},
+        .chat = ":demo/agent//job",
+        .in = "* :brain::demo/agent//job\n\n* :brain:://context>50:[harness] Context is large; prepare handoff soon.\n\n* :raising_hand::\n  > do the work\n",
+        .out = &out.writer,
+        .err = &err.writer,
+        .tty = null,
+    };
+    const result = try run(ctx, .{ .owner = "demo/agent" });
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "[harness] Context is large; prepare handoff soon.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "reminder-seen") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "reminder-missing") == null);
+    var calls: usize = 0;
+    for (result) |record| if (record.sigil == .user and std.mem.eql(u8, record.value, "[harness] Context is large; prepare handoff soon.")) {
+        calls += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), calls);
+
+    // Directives from both input and tool output remain ordinary ledger
+    // records through settlement, tagging, and a subsequent read.
+    var directives: std.ArrayList(doc.Record) = .empty;
+    for (result) |record| if (context_directive.isDirective(record)) {
+        try directives.append(arena, record);
+    };
+    try std.testing.expect(directives.items.len >= 2);
+    try directives.append(arena, .{ .sigil = .bot, .value = "tag roundtrip" });
+    const dirs = try config.discover(arena, io, &env);
+    var diag: address.Diagnostic = .{};
+    const chat = try address.resolve(arena, io, dirs, ":demo/agent//job", &diag);
+    const tagged = try address.tag(arena, io, dirs, chat, directives.items, .{});
+    const tagged_path = try config.nameFile(arena, tagged);
+    const tagged_source = (try config.read(arena, io, dirs, tagged_path)).?;
+    var parse_diag: doc.Diagnostic = .{};
+    const tagged_records = try doc.parse(arena, tagged_source, &parse_diag);
+    var roundtrip_directives: usize = 0;
+    for (tagged_records) |record| if (context_directive.isDirective(record)) {
+        roundtrip_directives += 1;
+    };
+    try std.testing.expectEqual(directives.items.len - 1, roundtrip_directives);
 }
 
 test "a run is kept a piece at a time, each naming the one before" {
@@ -1268,6 +1596,411 @@ test "a run is kept a piece at a time, each naming the one before" {
     try std.testing.expectEqualStrings("+/t1", pieces[1][0].value);
     try std.testing.expectEqual(sigil.Sigil.call, pieces[1][1].sigil);
     try std.testing.expectEqual(sigil.Sigil.ok, pieces[1][2].sigil);
+}
+
+test "brain context controls are transient candidates and require every tool success" {
+    const control: doc.Record = .{ .sigil = .agent, .value = "//new" };
+    try std.testing.expectEqual(address.Start.new, brainControl(control).?);
+    try std.testing.expectEqual(address.Start.parent, brainControl(.{ .sigil = .agent, .value = "//parent" }).?);
+    try std.testing.expect(brainControl(.{ .sigil = .agent, .value = "mathy" }) == null);
+    try std.testing.expect(brainControl(.{ .sigil = .agent, .value = "//new", .content = "not a control" }) == null);
+
+    const succeeded = [_]doc.Record{
+        control,
+        .{ .sigil = .ok, .value = "c1" },
+    };
+    try std.testing.expect(successfulToolAnswer(&succeeded, "c1"));
+    const failed = [_]doc.Record{
+        control,
+        .{ .sigil = .failed, .value = "c1" },
+    };
+    try std.testing.expect(!successfulToolAnswer(&failed, "c1"));
+    try std.testing.expect(!successfulToolAnswer(&succeeded, "other"));
+}
+
+test "brain control permits a raising-hand handoff without weakening ordinary tool policy" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const controlled = [_]doc.Record{
+        .{ .sigil = .agent, .value = "//new" },
+        .{ .sigil = .user, .content = "handoff" },
+    };
+    const kept = try toolAnswer(arena, &controlled, "c1", 0, "", false);
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    try std.testing.expectEqual(sigil.Sigil.agent, kept[0].sigil);
+    try std.testing.expectEqual(sigil.Sigil.user, kept[1].sigil);
+    try std.testing.expectEqual(sigil.Sigil.ok, kept[2].sigil);
+
+    const ordinary = [_]doc.Record{.{ .sigil = .user, .content = "forbidden" }};
+    const rejected = try toolAnswer(arena, &ordinary, "c2", 0, "", false);
+    try std.testing.expectEqual(@as(usize, 1), rejected.len);
+    try std.testing.expectEqual(sigil.Sigil.failed, rejected[0].sigil);
+    const before_control = [_]doc.Record{
+        .{ .sigil = .user, .content = "not handoff" },
+        .{ .sigil = .agent, .value = "//new" },
+    };
+    const rejected_before = try toolAnswer(arena, &before_control, "c3", 0, "", false);
+    try std.testing.expectEqual(sigil.Sigil.failed, rejected_before[rejected_before.len - 1].sigil);
+}
+
+test "control restart expands its fresh base and carries raising-hand handoff" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    const arena = heap.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = try @import("test_tmp.zig").make(arena, io, "m8-control-restart");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
+    const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    try std.Io.Dir.cwd().createDirPath(io, providers_dir);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ agent_dir, "echo.md" }),
+        .data = "* :brain::/toy/echo\n",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "toy.json" }),
+        .data = "{\"cmd\":[\"m8\",\"toy-provider\"]}\n",
+    });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("M8_CALL_ID", "control-restart-test");
+    try env.put(config.dirs_var, root);
+    try env.put(config.user_root_var, try std.fs.path.join(arena, &.{ root, "user" }));
+    try env.put(config.data_root_var, try std.fs.path.join(arena, &.{ root, "data" }));
+    try env.put("HOME", root);
+    try env.put("XDG_CONFIG_HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("TMPDIR", root);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = io,
+        .mode = .md,
+        .env = &env,
+        .self = @import("test_options").launcher,
+        .args = &.{},
+        .in = "",
+        .out = &out.writer,
+        .err = &err.writer,
+        .tty = null,
+    };
+    const handoff = [_]doc.Record{.{ .sigil = .user, .content = "carry this" }};
+    var boundary: usize = 0;
+    const continuation = try restartAtControl(arena, ctx, .{ .owner = "demo/echo", .answer_start = &boundary }, "demo/echo", &handoff, null);
+    const result = try run(continuation.ctx, continuation.opts);
+    try std.testing.expectEqual(@as(usize, 2), boundary);
+    try std.testing.expectEqual(@as(usize, 1), for (result) |r| {
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "carry this")) break @as(usize, 1);
+    } else 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "carry this") != null);
+
+    var empty_boundary: usize = 0;
+    const empty = try restartAtControl(arena, ctx, .{ .owner = "demo/echo", .answer_start = &empty_boundary }, "demo/echo", &.{}, null);
+    _ = try run(empty.ctx, empty.opts);
+    try std.testing.expectEqual(@as(usize, 1), empty_boundary);
+}
+
+const TrackedPiece = struct { epoch: usize, records: []const doc.Record };
+const TrackingKeeper = struct {
+    arena: Allocator,
+    pieces: std.ArrayList(TrackedPiece) = .empty,
+    epoch: usize = 0,
+
+    fn keep(ctx: *anyopaque, records: []const doc.Record) anyerror![]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        try self.pieces.append(self.arena, .{ .epoch = self.epoch, .records = try self.arena.dupe(doc.Record, records) });
+        return std.fmt.allocPrint(self.arena, "checkpoint-{d}", .{self.pieces.items.len});
+    }
+
+    fn rebase(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.epoch += 1;
+    }
+
+    fn keeper(self: *@This()) Keeper {
+        return .{ .ctx = self, .home = "", .keep = keep, .rebase = rebase };
+    }
+};
+
+const ControlScenario = struct {
+    result: []const doc.Record,
+    displayed: []const u8,
+    pieces: []const TrackedPiece,
+    rebases: usize,
+};
+
+fn runControlScenario(arena: Allocator, io: std.Io, multiple_tools: bool, fail_second: bool, parent_control: bool, stream_boundary: bool) !ControlScenario {
+    const root = try @import("test_tmp.zig").make(arena, io, "m8-control-batch");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
+    const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    try std.Io.Dir.cwd().createDirPath(io, providers_dir);
+    const provider_script = try std.fs.path.join(arena, &.{ root, "provider.sh" });
+    const tool_script = try std.fs.path.join(arena, &.{ root, "tool.sh" });
+    const provider_body =
+        "#!/bin/sh\n" ++
+        "request=$(cat)\n" ++
+        "if printf '%s' \"$request\" | grep -q 'original prompt' && printf '%s' \"$request\" | grep -q 'calling'; then\n" ++
+        "  printf '* :robot::old-history\\n'\n" ++
+        "elif printf '%s' \"$request\" | grep -q 'handoff payload' && ! printf '%s' \"$request\" | grep -q 'original prompt'; then\n" ++
+        "  if printf '%s' \"$request\" | grep -q 'parent base'; then printf '* :robot::parent-context\\n'; else printf '* :robot::fresh-context\\n'; fi\n" ++
+        "elif [ \"$MULTI\" = 1 ]; then\n" ++
+        "  printf '* :calling::handoff,c1\\n  > {}\\n\\n* :calling::handoff,c2\\n  > {}\\n'\n" ++
+        "else\n" ++
+        "  printf '* :calling::handoff,c1\\n  > {}\\n'\n" ++
+        "fi\n";
+    const tool_body =
+        "#!/bin/sh\n" ++
+        "printf '* :brain::%s\\n\\n* :raising_hand::\\n  > handoff payload\\n' \"$CONTROL\"\n" ++
+        "if [ \"$FAIL_SECOND\" != 1 ] || [ \"$M8_CALL_ID\" != c2 ]; then exit 0; else exit 7; fi\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = provider_script, .data = provider_body });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tool_script, .data = tool_body });
+    const provider_config = try std.json.Stringify.valueAlloc(arena, .{
+        .cmd = &.{ "/bin/sh", provider_script },
+        .MULTI = if (multiple_tools) "1" else "0",
+    }, .{});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "scripted.json" }), .data = provider_config });
+    const agent_text = try std.fmt.allocPrint(
+        arena,
+        "* :brain::/scripted/model\n\n* :toolbox::handoff\n  > `/bin/sh` `{s}`\n\n* :toolbox::handoff\n",
+        .{tool_script},
+    );
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent_dir, "agent.md" }), .data = agent_text });
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("M8_CALL_ID", "control-batch-test");
+    try env.put(config.dirs_var, root);
+    try env.put(config.user_root_var, try std.fs.path.join(arena, &.{ root, "user" }));
+    try env.put(config.data_root_var, try std.fs.path.join(arena, &.{ root, "data" }));
+    try env.put("HOME", root);
+    try env.put("XDG_CONFIG_HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("TMPDIR", root);
+    try env.put("MULTI", if (multiple_tools) "1" else "0");
+    try env.put("FAIL_SECOND", if (fail_second) "1" else "0");
+    try env.put("CONTROL", if (parent_control) "//parent" else "//new");
+    if (parent_control) {
+        const dirs = try config.discover(arena, io, &env);
+        var address_diag: address.Diagnostic = .{};
+        const parent = try address.resolve(arena, io, dirs, ":demo/agent//job", &address_diag);
+        _ = try address.tag(arena, io, dirs, parent, &.{
+            .{ .sigil = .agent, .value = "demo/agent" },
+            .{ .sigil = .user, .content = "parent base" },
+        }, .{});
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const chat_name: []const u8 = if (parent_control) "demo/agent//job/sub" else "demo/agent//job";
+    const input = try std.fmt.allocPrint(arena, "* :brain::{s}\n\n* :raising_hand::\n  > original prompt\n", .{chat_name});
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = io,
+        .mode = .md,
+        .env = &env,
+        .self = @import("test_options").launcher,
+        .chat = try std.fmt.allocPrint(arena, ":{s}", .{chat_name}),
+        .args = &.{},
+        .in = input,
+        .out = &out.writer,
+        .err = &err.writer,
+        .tty = null,
+    };
+    var keeper_state: TrackingKeeper = .{ .arena = arena };
+    const result = try run(ctx, .{ .owner = "demo/agent", .keep = keeper_state.keeper(), .echo_given = stream_boundary, .stream_boundaries = stream_boundary });
+    return .{
+        .result = result,
+        .displayed = out.written(),
+        .pieces = keeper_state.pieces.items,
+        .rebases = keeper_state.epoch,
+    };
+}
+
+test "stream boundaries require explicit opt-in and can be emitted repeatedly" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var shown: Shown = .{};
+    const handoff = [_]doc.Record{.{ .sigil = .user, .content = "handoff" }};
+    // `say` echoes its input, but that does not opt it into send's protocol.
+    try emitStreamBoundary(arena, .{ .echo_given = true }, &out.writer, .md, &shown, .new, "demo/agent", &handoff);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    // The same explicit option remains suitable for a later restart boundary.
+    try emitStreamBoundary(arena, .{ .stream_boundaries = true }, &out.writer, .md, &shown, .new, "demo/agent", &handoff);
+    try emitStreamBoundary(arena, .{ .stream_boundaries = true }, &out.writer, .md, &shown, .parent, "demo/agent//job", &handoff);
+    var diag: doc.Diagnostic = .{};
+    const records = try doc.parse(arena, out.written(), &diag);
+    var markers: usize = 0;
+    for (records) |record| if (brainControl(record) != null) {
+        markers += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), markers);
+    try std.testing.expectEqualStrings("//parent", records[3].value);
+}
+
+test "successful tool control restarts from expanded base with its post-boundary handoff" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const scenario = try runControlScenario(heap.allocator(), threaded.io(), false, false, false, false);
+    var got_handoff = false;
+    var got_fresh_reply = false;
+    var got_old_prompt = false;
+    var got_fresh_checkpoint = false;
+    var handoff_kept_in_old_checkpoint = false;
+    var old_verdict_checkpointed = false;
+    for (scenario.result) |r| {
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) got_handoff = true;
+        if (r.sigil == .bot and std.mem.eql(u8, r.value, "fresh-context")) got_fresh_reply = true;
+        if (std.mem.indexOf(u8, r.content orelse r.value, "original prompt") != null) got_old_prompt = true;
+        try std.testing.expect(brainControl(r) == null);
+    }
+    for (scenario.pieces) |piece| {
+        if (piece.epoch == 0) for (piece.records) |r| {
+            if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) handoff_kept_in_old_checkpoint = true;
+            if (r.sigil == .ok and std.mem.eql(u8, r.value, "c1")) old_verdict_checkpointed = true;
+        };
+        if (piece.epoch == 1) {
+            var has_seed = false;
+            var has_handoff = false;
+            var has_old_call = false;
+            for (piece.records) |r| {
+                if (r.sigil == .agent and std.mem.eql(u8, r.value, "demo/agent")) has_seed = true;
+                if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) has_handoff = true;
+                if (r.sigil == .call) has_old_call = true;
+            }
+            if (has_seed and has_handoff and !has_old_call) got_fresh_checkpoint = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), scenario.rebases);
+    try std.testing.expect(handoff_kept_in_old_checkpoint);
+    try std.testing.expect(old_verdict_checkpointed);
+    try std.testing.expect(got_fresh_checkpoint);
+    try std.testing.expect(got_handoff);
+    try std.testing.expect(got_fresh_reply);
+    try std.testing.expect(!got_old_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.displayed, "//new") == null);
+}
+
+test "send stream marks a successful context boundary with its resolved base and seed" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const scenario = try runControlScenario(heap.allocator(), threaded.io(), false, false, false, true);
+    var diag: doc.Diagnostic = .{};
+    const streamed = try doc.parse(heap.allocator(), scenario.displayed, &diag);
+    var boundary: ?usize = null;
+    for (streamed, 0..) |record, i| {
+        if (record.sigil == .agent and std.mem.eql(u8, record.value, "//new")) boundary = i;
+    }
+    const at = boundary orelse return error.MissingStreamBoundary;
+    try std.testing.expect(at + 2 < streamed.len);
+    try std.testing.expectEqual(sigil.Sigil.agent, streamed[at + 1].sigil);
+    try std.testing.expectEqualStrings("demo/agent", streamed[at + 1].value);
+    try std.testing.expectEqual(sigil.Sigil.user, streamed[at + 2].sigil);
+    try std.testing.expectEqualStrings("handoff payload", streamed[at + 2].content orelse "");
+}
+
+test "parent control reseeds from the addressed chat's parent head" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const scenario = try runControlScenario(heap.allocator(), threaded.io(), false, false, true, false);
+    var got_handoff = false;
+    var got_reply = false;
+    var got_original = false;
+    for (scenario.result) |r| {
+        if (r.sigil == .bot and std.mem.eql(u8, r.value, "parent-context")) got_reply = true;
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) got_handoff = true;
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "original prompt")) got_original = true;
+        try std.testing.expect(brainControl(r) == null);
+    }
+    try std.testing.expect(got_handoff);
+    try std.testing.expect(got_reply);
+    try std.testing.expect(!got_original);
+}
+
+test "successful multi-tool batch defers the context handoff until every verdict" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const scenario = try runControlScenario(heap.allocator(), threaded.io(), true, false, false, false);
+    var users: usize = 0;
+    var calls: usize = 0;
+    var fresh = false;
+    for (scenario.result) |r| {
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) users += 1;
+        if (r.sigil == .call) calls += 1;
+        if (r.sigil == .bot and std.mem.eql(u8, r.value, "fresh-context")) fresh = true;
+        try std.testing.expect(brainControl(r) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), users);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try std.testing.expect(fresh);
+}
+
+test "failed multi-tool control batch preserves original history and does not restart" {
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const scenario = try runControlScenario(heap.allocator(), threaded.io(), true, true, false, false);
+    var got_original = false;
+    var got_old_reply = false;
+    var got_handoff = false;
+    var calls: usize = 0;
+    var verdicts: usize = 0;
+    var checkpoint_handoff = false;
+    var checkpoint_before_second = false;
+    var handoff_before_verdict = false;
+    for (scenario.result) |r| {
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "original prompt")) got_original = true;
+        if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) got_handoff = true;
+        if (r.sigil == .bot and std.mem.eql(u8, r.value, "old-history")) got_old_reply = true;
+        if (r.sigil == .call) calls += 1;
+        if (r.sigil == .ok or r.sigil == .failed) verdicts += 1;
+        try std.testing.expect(brainControl(r) == null);
+    }
+    for (scenario.pieces) |piece| {
+        try std.testing.expectEqual(@as(usize, 0), piece.epoch);
+        var first_succeeded = false;
+        var second_finished = false;
+        var seed_present = false;
+        var seed_at: ?usize = null;
+        var verdict_at: ?usize = null;
+        for (piece.records, 0..) |r, at| {
+            if (r.sigil == .user and std.mem.eql(u8, r.content orelse "", "handoff payload")) {
+                checkpoint_handoff = true;
+                seed_present = true;
+                if (seed_at == null) seed_at = at;
+            }
+            if (r.sigil == .ok and std.mem.eql(u8, r.value, "c1")) {
+                first_succeeded = true;
+                verdict_at = at;
+            }
+            if ((r.sigil == .ok or r.sigil == .failed) and std.mem.eql(u8, r.value, "c2")) second_finished = true;
+        }
+        if (first_succeeded and seed_present and !second_finished) checkpoint_before_second = true;
+        if (seed_at != null and verdict_at != null and seed_at.? < verdict_at.?) handoff_before_verdict = true;
+    }
+    try std.testing.expect(got_original);
+    try std.testing.expect(got_handoff);
+    try std.testing.expect(got_old_reply);
+    try std.testing.expect(checkpoint_handoff);
+    try std.testing.expect(checkpoint_before_second);
+    try std.testing.expect(handoff_before_verdict);
+    try std.testing.expectEqual(@as(usize, 2), calls);
+    try std.testing.expectEqual(@as(usize, 2), verdicts);
+    try std.testing.expect(std.mem.indexOf(u8, scenario.displayed, "//new") == null);
 }
 
 test "tool receipts survive a missing verdict" {
@@ -1336,6 +2069,28 @@ test "live tool parses split headers and gates disallowed records" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "visib✨e\n  >\n  >     second") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "* :green_circle::c1\n"));
 }
+test "live tool consumes brain control records without displaying them" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var captured: std.Io.Writer.Allocating = .init(arena);
+    var shown: Shown = .{};
+    var live: LiveTool = .{
+        .arena = arena,
+        .out = &out.writer,
+        .mode = .md,
+        .shown = &shown,
+        .captured = &captured.writer,
+    };
+    const wire = "* :brain:://new\n\n* :receipt::c1\n  > result\n\n* :green_circle::c1\n";
+    for (wire) |byte| try live.writer.writeByte(byte);
+    try live.finish();
+    try std.testing.expectEqualStrings(wire, captured.written());
+    try std.testing.expectEqual(@as(usize, 1), live.displayed);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "//new") == null);
+}
+
 test "answer tees a live single-call response and final trace once" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1376,6 +2131,44 @@ test "answer tees a live single-call response and final trace once" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "* :receipt::c1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace.written(), "* :receipt::c1"));
     try std.testing.expect(std.mem.indexOf(u8, trace.written(), "* :green_circle::c1") != null);
+}
+
+test "answer carries addressed chat through its synthetic call context" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var env: std.process.Environ.Map = .init(arena);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const chat = ":demo/mathy//job";
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = threaded.io(),
+        .mode = .md,
+        .self = @import("test_options").launcher,
+        .env = &env,
+        .chat = chat,
+        .args = &.{},
+        .in = "",
+        .out = &out.writer,
+        .err = &out.writer,
+        .tty = null,
+    };
+    const tools = [_]toolbox.Tool{.{
+        .name = "nested-chat",
+        .command = .{ .argv = &.{
+            "m8", "call", "--md", "/bin/sh", "-c", "printf '%s' \"${M8_CHAT-unset}\"",
+        } },
+    }};
+    var how: Went = .settled;
+    const records = try answer(ctx, "", "", "", .{}, &tools, &tools, .{
+        .name = "nested-chat",
+        .id = "chat-test",
+        .arguments = "{}",
+    }, &.{}, &how, null);
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expect(std.mem.indexOf(u8, records[0].content.?, chat) != null);
 }
 
 test "answer reserves tool COLUMNS budget for live and captured responses" {

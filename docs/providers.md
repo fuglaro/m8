@@ -106,6 +106,13 @@ A final fragment is forwarded when the stage closes stderr.
 * A failed provider also has its stderr given as the reason.
 * A complete `::stats::` line is the one exception. It goes to the chat's
   `+.log`, and to the terminal under `-v`. See [Stats commands](#stats-commands).
+* `::usage::input_tokens=52341` is a machine diagnostic for an exact total
+  input-token count (including cached input). It is consumed by the provider
+  pipeline and returned as optional `codec.Reply.input_tokens`; it is not shown
+  as a human diagnostic or written into the ledger. A provider should emit it on
+  stderr only when it has an exact count. Missing, malformed, or overflowing
+  values mean unavailable, never an estimate from `::stats::` or another
+  human-readable line.
 * `-v` reaches every stage as `M8_VERBOSITY`, so each says no more than was
   asked for.
 
@@ -262,7 +269,9 @@ inline upload and model-list command. Both `openai-responses.json` and
 `openai-completions.json` inherit it, adding their encoder, parser, request
 parameter defaults and usage selectors. The formatter accepts either API's token
 field names; Completions requests `stream_options.include_usage` for streaming
-stats. Providers may omit cached or reasoning token counts.
+stats. When exact usage is present, the shared formatter emits its normalized
+input count as `::usage::input_tokens=...` as well as rendering human stats.
+Providers may omit cached or reasoning token counts.
 
 `local-omlx.json` and `codex.json` inherit Responses; `google.json` inherits
 Completions. The shared inline uploader verifies the file's hash before emitting
@@ -815,9 +824,16 @@ no live-timing guarantee is made.
 
 ### Examples
 
-[The Anthropic stats fragment](examples/stats-anthropic.json) is self-contained:
-its inline POSIX awk formatter handles whole-response and streaming usage,
-retaining counts across events. The existing
+The built-in `anthropic.json` also emits human stats and exact input usage.
+Its formatter handles whole-response and streaming usage, retaining input/cache
+counts from message start while later events update the output count. Anthropic's
+`input_tokens`, `cache_read_input_tokens`, and `cache_creation_input_tokens` are
+disjoint, so all three are added for the total input count. Missing optional cache
+counts default to zero; without a valid base input count, no machine usage is
+emitted.
+
+[The Anthropic stats fragment](examples/stats-anthropic.json) is a self-contained
+copy of that configuration. The existing
 [Codex configuration](../.m8st8/core/providers/codex.json) shows OpenAI usage.
 Neither requires an installed helper script.
 

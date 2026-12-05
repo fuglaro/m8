@@ -220,6 +220,10 @@ fn run(given: Ctx) !u8 {
     var discard_buf: [1024]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buf);
     var inner = ctx;
+    inner.chat = if (a.kind == .chat)
+        try std.fmt.allocPrint(arena, ":{s}", .{a.name})
+    else
+        "";
     inner.in = document.written();
     const deferred = o.unwrap or o.answer;
     if (deferred) inner.out = &discard.writer;
@@ -232,8 +236,10 @@ fn run(given: Ctx) !u8 {
         .home = try address.home(arena, io, dirs, a, name),
     };
     const verbosity = @max(ctx.verbosity, o.verbosity);
+    var answer_start = records.items.len;
     const result = converse.run(inner, .{
         .owner = a.name,
+        .answer_start = if (o.answer) &answer_start else null,
         .keep = keeping.keeper(),
         .echo_given = !deferred and ctx.mode == .md,
         .verbosity = verbosity,
@@ -254,7 +260,7 @@ fn run(given: Ctx) !u8 {
     const kept = try keeping.finish(turn);
     if (o.answer) {
         var n = turn.len;
-        while (n > records.items.len) : (n -= 1) {
+        while (n > answer_start) : (n -= 1) {
             const r = turn[n - 1];
             if ((r.sigil == .bot and (r.content != null or r.value.len > 0)) or (r.sigil == .question and r.content != null)) {
                 if (o.unwrap) {
@@ -530,6 +536,84 @@ test "say --mob/--agent resolves like a :mob/agent address" {
     try t.expectEqualStrings(named.out, repeated.out);
     try t.expectEqualStrings(named.err, repeated.err);
 }
+test "say --answer returns the ordinary run's final reply only" {
+    const t = std.testing;
+    var heap: std.heap.ArenaAllocator = .init(t.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{});
+    defer threaded.deinit();
+    const result = try Invocation.say(heap.allocator(), threaded.io(), &.{ "--answer", ":demo/echo", "hello" }, "", false);
+    try t.expectEqual(@as(u8, 0), result.status);
+    try t.expectEqualStrings("* :robot::\n  > hello\n", result.out);
+    try t.expectEqualStrings("", result.err);
+}
+
+test "say --answer finds a reply after an empty handoff" {
+    const t = std.testing;
+    var heap: std.heap.ArenaAllocator = .init(t.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const arena = heap.allocator();
+    const root = try @import("../test_tmp.zig").make(arena, io, "m8-say-answer-empty-handoff");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
+    const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    try std.Io.Dir.cwd().createDirPath(io, providers_dir);
+    const provider_script = try std.fs.path.join(arena, &.{ root, "provider.sh" });
+    const tool_script = try std.fs.path.join(arena, &.{ root, "handoff.sh" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = provider_script,
+        .data = "#!/bin/sh\n" ++
+            "request=$(cat)\n" ++
+            "if printf '%s' \"$request\" | grep -q 'original prompt'; then\n" ++
+            "  printf '* :calling::handoff,c1\\n  > {}\\n'\n" ++
+            "else\n" ++
+            "  printf '* :robot::\\n  > final handoff reply\\n'\n" ++
+            "fi\n",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tool_script, .data = "#!/bin/sh\nprintf '* :brain:://new\\n'\n" });
+    const provider_config = try std.json.Stringify.valueAlloc(arena, .{ .cmd = &.{ "/bin/sh", provider_script } }, .{});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "scripted.json" }), .data = provider_config });
+    const agent_text = try std.fmt.allocPrint(
+        arena,
+        "* :brain::/scripted/model\n\n* :toolbox::handoff\n  > `/bin/sh` `{s}`\n\n* :toolbox::handoff\n",
+        .{tool_script},
+    );
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent_dir, "agent.md" }), .data = agent_text });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("M8_CALL_ID", "say-answer-empty-handoff-test");
+    try env.put(config.dirs_var, root);
+    try env.put(config.user_root_var, try std.fs.path.join(arena, &.{ root, "user" }));
+    try env.put(config.data_root_var, try std.fs.path.join(arena, &.{ root, "data" }));
+    try env.put("HOME", root);
+    try env.put("XDG_CONFIG_HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("TMPDIR", root);
+    var input: std.Io.Reader = .fixed("");
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const status = try command.run(.{
+        .arena = arena,
+        .io = io,
+        .mode = .md,
+        .env = &env,
+        .self = @import("test_options").launcher,
+        .args = &.{ "--answer", ":demo/agent", "original prompt" },
+        .stdin = &input,
+        .in = "",
+        .out = &out.writer,
+        .err = &err.writer,
+        .stdout_pipe = true,
+        .tty = null,
+    });
+    try t.expectEqual(@as(u8, 0), status);
+    try t.expectEqualStrings("* :robot::\n  > final handoff reply\n", out.written());
+    try t.expectEqualStrings("", err.written());
+}
+
 test "say through Ctx retains piped submissions in every presentation" {
     const t = std.testing;
     var heap: std.heap.ArenaAllocator = .init(t.allocator);

@@ -52,6 +52,38 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
     );
 }
 
+const Tagged = struct {
+    final: []const u8,
+    prior: []const []const u8,
+};
+
+fn tagLineages(arena: std.mem.Allocator, io: std.Io, dirs: config.Dirs, target: address.Address, records: []const doc.Record, moving: address.Moving) !Tagged {
+    var prior: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    var at: usize = 0;
+    var found_boundary = false;
+    while (at + 1 < records.len) : (at += 1) {
+        const control = records[at];
+        const next = records[at + 1];
+        const is_control = control.sigil == .agent and control.content == null and
+            (std.mem.eql(u8, control.value, "//new") or std.mem.eql(u8, control.value, "//parent"));
+        const is_base = next.sigil == .agent and next.content == null and
+            !std.mem.eql(u8, next.value, "//new") and !std.mem.eql(u8, next.value, "//parent");
+        if (!is_control or !is_base) continue;
+        if (at > start) try prior.append(arena, try address.tag(arena, io, dirs, target, records[start..at], .{ .stay = true }));
+        found_boundary = true;
+        // The control is consumed; the base and all following records seed
+        // the fresh continuation. A later control may split it again.
+        start = at + 1;
+        at += 1;
+    }
+    const final = if (found_boundary)
+        try address.tag(arena, io, dirs, target, records[start..], moving)
+    else
+        try address.tag(arena, io, dirs, target, records, moving);
+    return .{ .final = final, .prior = try prior.toOwnedSlice(arena) };
+}
+
 fn run(ctx: Ctx) !u8 {
     var args = ctx.args;
     var moving: address.Moving = .{};
@@ -111,7 +143,84 @@ fn run(ctx: Ctx) !u8 {
         }
     }
 
-    const turn = try address.tag(ctx.arena, ctx.io, dirs, a, records, moving);
-    try doc.write(ctx.out, ctx.mode, .{ .sigil = .agent, .value = turn });
+    const tagged = try tagLineages(ctx.arena, ctx.io, dirs, a, records, moving);
+    try doc.write(ctx.out, ctx.mode, .{ .sigil = .agent, .value = tagged.final });
     return 0;
+}
+test "tag stores streamed context boundary as old turn plus fresh continuation" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var heap: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer heap.deinit();
+    const arena = heap.allocator();
+    const io = threaded.io();
+    const root = try @import("../test_tmp.zig").make(arena, io, "m8-tag-stream-boundary");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const agent_path = try std.fs.path.join(arena, &.{ root, "mobs/demo/agent.md" });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(agent_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agent_path, .data = "* :brain::/toy/echo\\n" });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put(config.dirs_var, root);
+    try env.put("M8_CALL_ID", "tag-stream-boundary-test");
+    try env.put(config.user_root_var, try std.fs.path.join(arena, &.{ root, "user" }));
+    try env.put(config.data_root_var, try std.fs.path.join(arena, &.{ root, "data" }));
+    try env.put("HOME", root);
+    const stream_records = [_]doc.Record{
+        .{ .sigil = .agent, .value = "demo/agent//job" },
+        .{ .sigil = .user, .content = "old history" },
+        .{ .sigil = .agent, .value = "//new" },
+        .{ .sigil = .agent, .value = "demo/agent" },
+        .{ .sigil = .user, .content = "handoff seed" },
+        .{ .sigil = .bot, .value = "fresh reply" },
+    };
+    var input_writer: std.Io.Writer.Allocating = .init(arena);
+    try doc.writeAll(&input_writer.writer, .md, &stream_records);
+    const input = input_writer.written();
+    var diag: doc.Diagnostic = .{};
+    const records = try doc.parse(arena, input, &diag);
+    var address_diag: address.Diagnostic = .{};
+    const dirs = try config.discover(arena, io, &env);
+    const target = try address.resolve(arena, io, dirs, ":demo/agent//job", &address_diag);
+    const tagged = try tagLineages(arena, io, dirs, target, records, .{});
+    try std.testing.expectEqual(@as(usize, 1), tagged.prior.len);
+    const old_src = (try config.read(arena, io, dirs, try config.nameFile(arena, tagged.prior[0]))) orelse return error.MissingOldTurn;
+    const fresh_src = (try config.read(arena, io, dirs, try config.nameFile(arena, tagged.final))) orelse return error.MissingFreshTurn;
+    var old_diag: doc.Diagnostic = .{};
+    const old_records = try doc.parse(arena, old_src, &old_diag);
+    var fresh_diag: doc.Diagnostic = .{};
+    const fresh_records = try doc.parse(arena, fresh_src, &fresh_diag);
+    var old_history = false;
+    var fresh_contains_old = false;
+    var handoff_seed = false;
+    var fresh_reply = false;
+    for (old_records) |record| if (std.mem.eql(u8, record.content orelse "", "old history")) {
+        old_history = true;
+    };
+    for (fresh_records) |record| {
+        if (std.mem.eql(u8, record.content orelse "", "old history")) fresh_contains_old = true;
+        if (std.mem.eql(u8, record.content orelse "", "handoff seed")) handoff_seed = true;
+        if (std.mem.eql(u8, record.value, "fresh reply")) fresh_reply = true;
+        try std.testing.expect(!(record.sigil == .agent and std.mem.eql(u8, record.value, "//new")));
+    }
+    try std.testing.expect(old_history);
+    try std.testing.expect(!fresh_contains_old);
+    try std.testing.expect(handoff_seed);
+    try std.testing.expect(fresh_reply);
+
+    const pointer_before = try session.head(arena, io, dirs, target.name);
+    _ = try tagLineages(arena, io, dirs, target, records, .{ .stay = true });
+    const pointer_after = try session.head(arena, io, dirs, target.name);
+    try std.testing.expectEqualStrings(pointer_before, pointer_after);
+
+    // A failure in the final continuation must not leave the pointer at the
+    // successfully saved prefix. Prior segments are immutable checkpoints.
+    const invalid_records = try arena.dupe(doc.Record, records);
+    invalid_records[invalid_records.len - 1] = .{ .sigil = .agent, .value = "other/agent" };
+    const failed_tag = tagLineages(arena, io, dirs, target, invalid_records, .{}) catch |err| blk: {
+        try std.testing.expectEqual(error.CrossMobReference, err);
+        break :blk null;
+    };
+    try std.testing.expect(failed_tag == null);
+    const pointer_after_failure = try session.head(arena, io, dirs, target.name);
+    try std.testing.expectEqualStrings(pointer_before, pointer_after_failure);
 }

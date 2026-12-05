@@ -12,6 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const doc = @import("m8/doc.zig");
 const ledger = @import("ledger.zig");
+const context_directive = @import("context_directive.zig");
 const config = @import("config.zig");
 const model = @import("m8/model.zig");
 const toolbox = @import("toolbox.zig");
@@ -83,6 +84,7 @@ pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definiti
         // whatever is left is in the model form. The last model wins, as an
         // agent names its own model after one it includes.
         .agent => {
+            if (context_directive.isDirective(r)) continue;
             if (try model.parse(arena, r.value)) |m| {
                 def.provider = m.provider;
                 def.model = m.name;
