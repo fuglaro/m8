@@ -98,18 +98,18 @@ never shrink below 20 columns.
 An address names an agent's chat, and saying something to it moves the chat on:
 
 ```bash
-m8 :demo/mathy -- "Tell me about the Riemann Sphere."
-m8 :demo/mathy -- "Tell me more."
-m8 :demo/mathy//aside -- "And the Möbius strip?"     # a subchat, forked
+m8 :crew/cody -- "Tell me about the Riemann Sphere."
+m8 :crew/cody -- "Tell me more."
+m8 :crew/cody//aside -- "And the Möbius strip?"     # a subchat, forked
 ```
 
 Each turn it keeps is a markdown file:
 
 ```bash
-cat .m8st8/mobs/demo/.chats/mathy/+/tduyxbutjb.md
+cat .m8st8/mobs/crew/.chats/cody/+/tduyxbutjb.md
 ```
 ```
-* :brain::demo/mathy
+* :brain::crew/cody
 
 * :raising_hand::
   > Tell me about the Riemann Sphere.
@@ -121,9 +121,9 @@ cat .m8st8/mobs/demo/.chats/mathy/+/tduyxbutjb.md
 The same thing is a pipeline, and each step can be had on its own:
 
 ```bash
-m8 say --no-send :demo/mathy hi | m8 send | m8 tag :demo/mathy  # what m8 say :demo/mathy hi does
-m8 say --no-send :demo/mathy | m8 encode openai-responses       # the request a model would see
-m8 say --answer --unwrap :demo/critic//job "Review that."       # reply text
+m8 say --no-send :crew/cody hi | m8 send | m8 tag :crew/cody  # what m8 say :crew/cody hi does
+m8 say --no-send :crew/cody | m8 encode openai-responses      # the request a model would see
+m8 say --answer --unwrap :crew/devyn//job "Review that."      # reply text
 ```
 
 An address alone at a terminal opens `riff`, an editor pinned under the

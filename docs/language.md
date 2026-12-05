@@ -105,18 +105,22 @@ A shield activation is `ShieldName [Names...]`. The optional names replace its
 default identity argument and accumulate across activations; the wrapper runs
 once and receives the names as one space-separated argument. See [Shields](shields.md).
 
-Required top-level tool enums are checked before the command runs, using the
-converted argument strings (so `true` and `"true"` match the same enum item).
-Optional enums, nested fields, and enum arrays are not checked.
+* Required top-level tool enums are checked before the command runs,
+  using the converted argument strings (so `true` and `"true"` match the
+  same enum item).
+* Optional enums, nested fields, and enum arrays are not checked.
 
 Query:
 
-A 🧠 naming a turn (`MOB/AGENT/.../+/TURN`) continues lineage only when it
-is the source document's first record, before any other sigil. Later turn
-references are identity anchors: they retain the turn ID without reading or
-expanding that turn. Position is local to each source document, not the expanded
-ledger. Authored-agent inclusions and model references are unchanged; snips
-(`snip-...` files beside turns) remain content inclusions wherever they occur.
+* A 🧠 naming a turn (`MOB/AGENT/.../+/TURN`) continues lineage only when it
+  is the source document's first record, before any other sigil.
+* Later turn
+  references are identity anchors: they retain the turn ID without reading or
+  expanding that turn.
+* Position is local to each source document, not the expanded
+  ledger.
+* Authored-agent inclusions and model references are unchanged; snips
+  (`snip-...` files beside turns) remain content inclusions wherever they occur.
 
 ```m8
 ▐ 🧠:Agent or Model Name

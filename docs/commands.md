@@ -6,29 +6,29 @@ m8 COMMAND [ARGS]
 ```
 
 ```bash
-m8 :demo/mathy -- "Tell me about the Riemann Sphere\nin detail."
-m8 :demo/pagey -- "Tell me more."
-m8 :demo/mathy//aside -- "And what about the Möbius strip?"
+m8 :crew/cody -- "Tell me about the Riemann Sphere\nin detail."
+m8 :crew/devyn -- "Tell me more."
+m8 :crew/cody//aside -- "And what about the Möbius strip?"
 ```
 
 ```bash
-echo "Tell me about the Riemann Sphere\nin detail." | m8 :demo/mathy
+echo "Tell me about the Riemann Sphere\nin detail." | m8 :crew/cody
 ```
 ```
 ▐ 🤖:
 │ The Riemann Sphere is a ...
 
-▐ 🧠:demo/mathy/+/tduyxbutjb
+▐ 🧠:crew/cody/+/tduyxbutjb
 ```
 
-The reply went to a tty, so it is rendered. The turn
-it saved is a file, so it is markdown:
+* The reply went to a tty, so it is rendered.
+* The turn it saved is a file, so it is markdown:
 
 ```bash
-cat ".m8st8/mobs/demo/.chats/mathy/+/tduyxbutjb.md"
+cat ".m8st8/mobs/crew/.chats/cody/+/tduyxbutjb.md"
 ```
 ```
-* :brain::demo/mathy
+* :brain::crew/cody
 
 * :raising_hand::
   > Tell me about the Riemann Sphere
@@ -39,28 +39,28 @@ cat ".m8st8/mobs/demo/.chats/mathy/+/tduyxbutjb.md"
 ```
 
 ```bash
-m8 :demo/mathy/+/tduyxbutjb -- "Tell me more."
+m8 :crew/cody/+/tduyxbutjb -- "Tell me more."
 ```
 ```
 ▐ 🤖:
 │ Additionally,
 │ ...
 
-▐ 🧠:demo/mathy/+/ypfpkuimzg
+▐ 🧠:crew/cody/+/ypfpkuimzg
 ```
 
 * `:MOB/AGENT` sits where a command would as convenience shorthand for `say`.
   The launcher form puts `--` after the address and joins following words as
   the prompt. Explicit `say` takes one quoted prompt argument without a separator:
-  `m8 say :demo/mathy "tell me"`.
+  `m8 say :crew/cody "tell me"`.
 * A bare `m8` shows help. There is no global/default chat and no `@` address.
 * An address explicitly names an agent's chat, a subchat, or an immutable turn:
   ```
-  :demo/mathy                         that agent's own chat
-  :demo/utils/mathy                   a nested authored agent's own chat
-  :demo/mathy//aside                  a subchat
-  :demo/mathy/+/tduyxbutjb             a turn in the agent's own chat
-  :demo/mathy//aside/+/tduyxbutjb      a turn in the subchat
+  :crew/cody                          that agent's own chat
+  :shared/utils/runners               a nested authored agent's own chat
+  :crew/cody//aside                   a subchat
+  :crew/cody/+/tduyxbutjb             a turn in the agent's own chat
+  :crew/cody//aside/+/tduyxbutjb      a turn in the subchat
   ```
 * `:brain:` and 🧠 also mark an address, so a printed reference can be pasted back.
 * `say` keeps completed model and tool output as the run progresses.
@@ -75,13 +75,13 @@ m8 :demo/mathy/+/tduyxbutjb -- "Tell me more."
   separate `--` after the address introduces prompt words. Explicit `say` takes
   one quoted prompt argument directly.
 * Compose the addressed run from filters when needed:
-  `m8 say --no-send :demo/mathy "hi" | m8 send | m8 tag :demo/mathy`.
-* Every agent belongs to one mob: `mobs/demo/mathy.md`. Agent definitions may
-  nest, for example `mobs/demo/utils/mathy.md`, and path components cannot start
-  with a period. `//` separates an authored agent path from a subchat path;
-  `/+/TURN` names an immutable turn within either the main chat or a subchat.
-  Authored definitions may include other mobs and resolve per file across
-  layers. Chats and turns stay mob-local. See
+  `m8 say --no-send :crew/cody "hi" | m8 send | m8 tag :crew/cody`.
+* Every agent belongs to one mob: `mobs/crew/cody.md`. Agent definitions may
+  nest, for example `mobs/shared/utils/runners.md`, and path components cannot
+  start with a period. `//` separates an authored agent path from a subchat
+  path; `/+/TURN` names an immutable turn within either the main chat or a
+  subchat. Authored definitions may include other mobs and resolve per file
+  across layers. Chats and turns stay mob-local. See
   [Compose across layers](configs.md#compose-across-layers).
 * A 🧠 with a leading `/` names a model rather than an agent, for example
   `/local/Bonsai-8B,max_output_tokens:8192`. Put it in an agent definition
@@ -126,9 +126,9 @@ only with `-i`, appending that prose after the prompt; otherwise stdin is
 untouched. It does not infer m8 documents from stdin.
 
 ```bash
-m8 say :demo/pagey "Summarize this:"
-m8 say -i :demo/pagey "Summarize this:" <notes.txt
-m8 say --no-send :demo/mathy | m8 encode openai-responses
+m8 say :crew/devyn "Summarize this:"
+m8 say -i :crew/devyn "Summarize this:" <notes.txt
+m8 say --no-send :crew/cody | m8 encode openai-responses
 ```
 
 With no prompt and no explicit input, an address at a terminal opens the
@@ -139,21 +139,22 @@ configured UI. By default this is riff, which submits each message with
 { "tui": ["m8", "riff", "m8", "say", "-r", "-v", "-i"] }
 ```
 
-`-r` renders and streams even when stdout is not a terminal. A document follows
-an address only when explicitly composed, for example with `say --no-send`
-and `send`.
+* `-r` renders and streams even when stdout is not a terminal.
+* A document follows an address only when explicitly composed, for
+  example with `say --no-send` and `send`.
 
 ## Composing
 
-Commands compose through stdin and stdout. Commands that take an address
-resolve it themselves. `say` combines address resolution, optional prompt and
-stdin prose, model execution, and chat advancement in one operation.
+* Commands compose through stdin and stdout.
+* Commands that take an address resolve it themselves.
+* `say` combines address resolution, optional prompt and stdin prose,
+  model execution, and chat advancement in one operation.
 
 ```bash
-m8 say :demo/mathy "Tell me more."
-m8 say -r -i :demo/mathy "Summarize this:" <notes.txt
-m8 say --no-send :demo/mathy | m8 encode openai-responses
-m8 say --answer --unwrap :demo/critic//job "Review that."
+m8 say :crew/cody "Tell me more."
+m8 say -r -i :crew/cody "Summarize this:" <notes.txt
+m8 say --no-send :crew/cody | m8 encode openai-responses
+m8 say --answer --unwrap :crew/devyn//job "Review that."
 ```
 
 * `--no-send` emits the reference and optional submission without running or
@@ -168,8 +169,8 @@ m8 say --answer --unwrap :demo/critic//job "Review that."
   options are required and cannot be combined with a compact address; the agent
   name is relative to the mob and may be nested.
 * `--chat PATH` appends a relative chat path to an agent or existing chat. Repeat
-  it to append more segments: `--mob demo --agent critic --chat delegated --chat job`
-  targets the same chat as `:demo/critic//delegated/job`.
+  it to append more segments: `--mob crew --agent devyn --chat delegated --chat job`
+  targets the same chat as `:crew/devyn//delegated/job`.
 * Options may precede or follow a compact address, before the prompt. Use `--`
   before a prompt that could be mistaken for an option.
 
@@ -195,8 +196,8 @@ m8 say --answer --unwrap :demo/critic//job "Review that."
 A document follows an address by being written after it:
 
 ```bash
-{ m8 say --no-send :demo/mathy; echo "* :brain::/local/tiny"; } | m8 send
-{ m8 top :demo/tight-docs; m8 say --no-send :demo/mathy "Tidy the README."; } | m8 send
+{ m8 say --no-send :crew/cody; echo "* :brain::/local/Bonsai-8B"; } | m8 send
+{ m8 top :demo/tight-docs; m8 say --no-send :crew/cody "Tidy the README."; } | m8 send
 ```
 
 What `m8 :MOB/AGENT` writes ends on the 🧠 of the turn it kept.
@@ -207,15 +208,16 @@ Only the explicitly addressed chat moves. To resume it, name it again.
 
 ```bash
 m8 riff CMD [ARGS]         an editor pinned under CMD's output
-m8 :demo/mathy                  at a terminal: m8 riff m8 say -r -v -i :demo/mathy
+m8 :crew/cody                   at a terminal: m8 riff m8 say -r -v -i :crew/cody
 m8 riff -c python3 -i -u -q    one Python, a message at a time
 m8 riff -c -s 2 python3 -i -u -q    with its last error above its prompt
 ```
 
-`riff` is a conversation at a terminal, made of the command
-line rather than beside it. The `m8 :MOB/AGENT` shorthand checks the
-address before opening the UI, so an unknown agent or missing
-turn is reported before you write a message.
+* `riff` is a conversation at a terminal, made of the command
+  line rather than beside it.
+* The `m8 :MOB/AGENT` shorthand checks the address before opening
+  the UI, so an unknown agent or missing turn is reported before
+  you write a message.
 
 * Every message sent is a run of CMD.
   * The message is its stdin.
@@ -370,20 +372,19 @@ There are four:
     assistant text between the rounds.
 * `openai-responses` keeps calls and outputs as separate items in ledger order.
 
-`m8 encode --help` is the same list, and any provider may
-name any of them. With no format named, `m8 encode` uses
-`m8`, the lossless format.
-
-`m8` is a format like any other here, so `encode m8` is
-how a chat becomes one flat document.
+* `m8 encode --help` is the same list, and any provider may
+  name any of them.
+* With no format named, `m8 encode` uses `m8`, the lossless format.
+* `m8` is a format like any other here, so `encode m8` is
+  how a chat becomes one flat document.
 
 ```bash
-m8 say --no-send :demo/mathy | m8 encode m8
-m8 say --no-send :demo/mathy | m8 encode m8 >full-ledger-copy.md
+m8 say --no-send :crew/cody | m8 encode m8
+m8 say --no-send :crew/cody | m8 encode m8 >full-ledger-copy.md
 ```
 
 ```bash
-m8 say --no-send :demo/mathy | m8 encode openai-completions
+m8 say --no-send :crew/cody | m8 encode openai-completions
 m8 encode openai-completions <full-ledger-copy.md >openai.json
 ```
 
@@ -392,8 +393,8 @@ rather than expanding it, so what comes out is the ledger
 from there on.
 
 ```bash
-m8 say --no-send :demo/mathy | m8 encode --break mathy/+/tduyxbutjb
-m8 say --no-send :demo/mathy | m8 encode --break mathy     # the chat, without its agent
+m8 say --no-send :crew/cody | m8 encode --break cody/+/tduyxbutjb
+m8 say --no-send :crew/cody | m8 encode --break cody     # the chat, without its agent
 ```
 
 * NAME is what a 🧠 says: a turn, or an agent.
@@ -459,7 +460,7 @@ one. With it, the whole loop is something you can watch
 happen:
 
 ```bash
-m8 say --no-send :demo/mathy "Say hi." \
+m8 say --no-send :crew/cody "Say hi." \
   | m8 encode openai-responses \
   | M8_PROVIDER_url='["echo","http://127.0.0.1:8000/v1/responses"]' m8 url-provider \
   | m8 parse openai-responses
@@ -469,14 +470,14 @@ m8 say --no-send :demo/mathy "Say hi." \
   endpoint is said in its environment.
 * A header goes the same way, as `M8_PROVIDER_header_*`.
   See [Providers](providers.md).
-
-Reading is incremental whether or not the provider streamed.
-A provider that writes everything at once is a stream of one
-chunk, which is what lets streaming be something a provider
-MAY do rather than MUST. Where an api has both a streamed and
-a whole shape — chat completions changes shape, not just
-delivery, when `stream` is set — the one that actually
-arrived is the one that is read.
+* Reading is incremental whether or not the provider streamed.
+  * A provider that writes everything at once is a stream of one
+    chunk, which is what lets streaming be something a provider
+    MAY do rather than MUST.
+  * Where an api has both a streamed and a whole shape — chat
+    completions changes shape, not just delivery, when `stream`
+    is set — the one that actually arrived is the one that is
+    read.
 
 * Parse errors name the failure, such as `InvalidResponseJson`,
   `UnknownOutputItem` or `OutputItemIdMismatch`.

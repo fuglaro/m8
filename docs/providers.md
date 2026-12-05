@@ -273,7 +273,7 @@ stats. When exact usage is present, the shared formatter emits its normalized
 input count as `::usage::input_tokens=...` as well as rendering human stats.
 Providers may omit cached or reasoning token counts.
 
-`local-omlx.json` and `codex.json` inherit Responses; `google.json` inherits
+`local.json` and `codex.json` inherit Responses; `google.json` inherits
 Completions. The shared inline uploader verifies the file's hash before emitting
 base64 data; supported attachment types still depend on the encoder and endpoint.
 The model-list command accepts `id` or `slug` and runs only when `models_url`
