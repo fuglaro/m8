@@ -324,6 +324,20 @@ combined, before the selected codec writes the request. That lets a provider
 translate a model parameter without changing the codec or the model's stored
 parameter spelling.
 
+Parameters in the reserved `m8(...)` namespace configure the m8 runtime and
+are never included in an api request. For example:
+
+```m8
+* :brain::/local/model,m8(parallelwait):10,m8(parallelthreads):3,temperature:0.2
+```
+
+* With neither parallel setting, tool calls run serially.
+* Either setting enables parallel batches.
+* `m8(parallelwait)` sets the quiet period in seconds; it defaults to `0`,
+  which reveals pending calls immediately.
+* `m8(parallelthreads)` caps simultaneously running tools; if omitted, there is
+  no cap. It must be a positive integer.
+* An unknown `m8(...)` setting is an error rather than an api parameter.
 
 ## Streamed Completions
 

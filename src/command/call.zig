@@ -25,6 +25,7 @@ const doc = @import("../m8/doc.zig");
 const width = @import("../m8/width.zig");
 const highlight = @import("../m8/highlight.zig");
 const argline = @import("call/argline.zig");
+const diagnostic_lock = @import("../diagnostics.zig");
 const Ctx = api.Ctx;
 
 pub const command: api.Command = .{
@@ -188,6 +189,8 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
         if (complained.len > 0) {
             complaint.keep(complained);
             if (diagnostics) |err| {
+                diagnostic_lock.lock();
+                defer diagnostic_lock.unlock();
                 try err.writeAll(complained);
                 try err.flush();
             }

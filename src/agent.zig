@@ -19,9 +19,19 @@ const toolbox = @import("toolbox.zig");
 const api = @import("api.zig");
 const shield = @import("shield.zig");
 
-pub const Error = error{ NoModel, NoProvider };
+pub const Error = error{ NoModel, NoProvider, InvalidM8Parameter };
 
 pub const LoadError = Error || ledger.ExpandError || shield.Error;
+
+/// m8-owned execution settings carried beside a model's api parameters.
+pub const M8Params = struct {
+    parallel_wait: ?u64 = null,
+    parallel_threads: ?usize = null,
+
+    pub fn parallelEnabled(self: M8Params) bool {
+        return self.parallel_wait != null or self.parallel_threads != null;
+    }
+};
 
 pub const Definition = struct {
     name: []const u8 = "",
@@ -30,9 +40,10 @@ pub const Definition = struct {
     /// The agent this conversation is with, from the walk that built the
     /// ledger. Empty when the whole chain was generated.
     origin: []const u8 = "",
-    /// The model's parameters, in the api's own vocabulary. m8 translates
-    /// none of them; they go out as written.
+    /// Parameters in the api's vocabulary; m8(...) parameters are projected
+    /// separately and never passed to the provider.
     params: []const model.Param = &.{},
+    m8: M8Params = .{},
     /// Every 🧰 that carried a block, in the order met. A later definition of
     /// a name wins, which is settled in `offer` rather than here.
     tools: []const toolbox.Tool = &.{},
@@ -88,7 +99,27 @@ pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definiti
             if (try model.parse(arena, r.value)) |m| {
                 def.provider = m.provider;
                 def.model = m.name;
-                def.params = m.params;
+                var params: std.ArrayList(model.Param) = .empty;
+                var settings: M8Params = .{};
+                for (m.params) |param| {
+                    if (!std.mem.startsWith(u8, param.key, "m8(")) {
+                        try params.append(arena, param);
+                        continue;
+                    }
+                    if (!std.mem.endsWith(u8, param.key, ")")) return Error.InvalidM8Parameter;
+                    const key = param.key[3 .. param.key.len - 1];
+                    if (std.mem.eql(u8, key, "parallelwait")) {
+                        if (settings.parallel_wait != null) return Error.InvalidM8Parameter;
+                        settings.parallel_wait = std.fmt.parseInt(u64, param.value, 10) catch return Error.InvalidM8Parameter;
+                    } else if (std.mem.eql(u8, key, "parallelthreads")) {
+                        if (settings.parallel_threads != null) return Error.InvalidM8Parameter;
+                        const count = std.fmt.parseInt(usize, param.value, 10) catch return Error.InvalidM8Parameter;
+                        if (count == 0) return Error.InvalidM8Parameter;
+                        settings.parallel_threads = count;
+                    } else return Error.InvalidM8Parameter;
+                }
+                def.params = params.items;
+                def.m8 = settings;
             }
         },
 
@@ -269,6 +300,25 @@ const Fixture = struct {
 fn hasShield(d: Definition, name: []const u8) bool {
     for (d.active) |a| if (std.mem.eql(u8, a.name, name)) return true;
     return false;
+}
+
+test "m8 model parameters configure runtime without reaching api params" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var diag: doc.Diagnostic = .{};
+    const records = try doc.parse(arena, "* :brain::/local/tiny,m8(parallelwait):10,m8(parallelthreads):3,temperature:0.2\n", &diag);
+    const def = try project(arena, records);
+    try testing.expectEqual(@as(?u64, 10), def.m8.parallel_wait);
+    try testing.expectEqual(@as(?usize, 3), def.m8.parallel_threads);
+    try testing.expectEqual(@as(usize, 1), def.params.len);
+    try testing.expectEqualStrings("temperature", def.params[0].key);
+    try testing.expectEqualStrings("0.2", def.params[0].value);
+
+    const bad = try doc.parse(arena, "* :brain::/local/tiny,m8(parallelthreads):0\n", &diag);
+    try testing.expectError(Error.InvalidM8Parameter, project(arena, bad));
+    const unknown = try doc.parse(arena, "* :brain::/local/tiny,m8(future):1\n", &diag);
+    try testing.expectError(Error.InvalidM8Parameter, project(arena, unknown));
 }
 
 test "a definition yields its model, shields and tools" {

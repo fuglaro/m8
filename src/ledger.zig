@@ -50,6 +50,8 @@ pub const Error = error{
     TopMisplaced,
     /// A 🔝 opened a top that nothing closed.
     TopUnclosed,
+    /// An agent-reference parameter overlay had no model to apply to.
+    ModelOverlayWithoutModel,
 };
 
 pub const ExpandError = Error || session.ReadError || toolbox.Error || std.Io.Writer.Error || config.DefinitionError;
@@ -156,6 +158,10 @@ const Frame = struct {
     starts_document: bool = true,
     /// Which half was asked for, which is also which path it is on.
     part: Part = .body,
+    /// Parameters written on the agent reference that entered this frame.
+    overlay: []const model.Param = &.{},
+    /// First expanded record eligible for the overlay.
+    overlay_start: usize = 0,
 };
 
 /// Expand the inherited init files in administrator, user, then
@@ -318,6 +324,7 @@ fn walk(
         // Read to the end of a document: settle what it was with, hand that
         // up, and take it off the path.
         if (top.at == top.records.len) {
+            if (top.overlay.len > 0) try applyModelOverlay(arena, out.items, top.overlay_start, top.overlay);
             // An authored name is its own origin and never inherits one; a
             // generated name takes the origin of whatever it continues. A top
             // is nobody's origin: it says what a file is for, and a
@@ -353,6 +360,11 @@ fn walk(
         if (r.sigil == .agent and r.content == null and
             (std.mem.eql(u8, r.value, "//new") or std.mem.eql(u8, r.value, "//parent"))) continue;
 
+        const reference = if (r.sigil == .agent and !model.is(r.value))
+            try parseAgentReference(arena, r.value)
+        else
+            AgentReference{ .name = r.value };
+
         // Only an opening turn reference continues lineage. Interior ones
         // retain a turn's identity without reading its history again. Snips
         // share the folder but are content inclusions, not turn anchors.
@@ -376,13 +388,14 @@ fn walk(
         // up to decide which, so a name that is not there is a missing agent
         // rather than a model nobody configured.
         if ((r.sigil == .agent or r.sigil == .skill) and !model.is(r.value)) {
-            const state_target = session.isGenerated(r.value) or session.isChat(r.value);
-            if (state_target or top.state_context or (scoped.mob == null and config.authored(r.value))) {
-                scoped = try config.pin(arena, io, scoped, r.value);
+            const target = if (r.sigil == .agent) reference.name else r.value;
+            const state_target = session.isGenerated(target) or session.isChat(target);
+            if (state_target or top.state_context or (scoped.mob == null and config.authored(target))) {
+                scoped = try config.pin(arena, io, scoped, target);
             }
         }
         const want: Part = switch (r.sigil) {
-            .agent => if (model.is(r.value) or breaks.at(r.value)) {
+            .agent => if (model.is(r.value) or breaks.at(reference.name)) {
                 try out.append(arena, try canonical(arena, top.mode, r));
                 continue;
             } else .body,
@@ -393,19 +406,20 @@ fn walk(
             },
         };
 
-        const direct_self = std.mem.eql(u8, r.value, top.name) and top.source_root.len > 0 and want == top.part;
-        const definition = if (config.authored(r.value))
-            try config.definition(arena, io, scoped, r.value, if (direct_self) top.source_root else null)
+        const target = if (r.sigil == .agent) reference.name else r.value;
+        const direct_self = std.mem.eql(u8, target, top.name) and top.source_root.len > 0 and want == top.part;
+        const definition = if (config.authored(target))
+            try config.definition(arena, io, scoped, target, if (direct_self) top.source_root else null)
         else
             null;
-        const src = if (definition) |d| d.bytes else if (config.authored(r.value))
+        const src = if (definition) |d| d.bytes else if (config.authored(target))
             return Error.UnknownAgent
         else
-            (try source(arena, io, scoped, r.value)) orelse return Error.UnknownAgent;
+            (try source(arena, io, scoped, target)) orelse return Error.UnknownAgent;
         const next_root = if (definition) |d| d.root else "";
 
-        const identity = try pathKey(arena, r.value, next_root);
-        if (paths[@backingInt(want)].contains(identity)) return if (session.isGenerated(r.value)) Error.LineageLoops else Error.IncludeLoops;
+        const identity = try pathKey(arena, target, next_root);
+        if (paths[@backingInt(want)].contains(identity)) return if (session.isGenerated(target)) Error.LineageLoops else Error.IncludeLoops;
         var diag: doc.Diagnostic = .{};
         const parsed = try doc.parse(arena, src, &diag);
         const half = (try Split.of(parsed)).half(want);
@@ -413,10 +427,12 @@ fn walk(
             .records = half,
             .starts_document = half.len == parsed.len,
             .mode = doc.detect(src) orelse .md,
-            .name = r.value,
+            .name = target,
             .part = want,
             .source_root = next_root,
-            .state_context = session.isGenerated(r.value) or session.isChat(r.value),
+            .state_context = session.isGenerated(target) or session.isChat(target),
+            .overlay = reference.params,
+            .overlay_start = out.items.len,
         };
 
         // Nothing above is read again after this: appending may move the
@@ -426,6 +442,64 @@ fn walk(
     }
 
     return .{ .records = out.items, .origin = origin };
+}
+
+const AgentReference = struct {
+    name: []const u8,
+    params: []const model.Param = &.{},
+};
+
+/// Agent references share the model form's comma-separated parameter syntax,
+/// without its leading `/` model marker.
+fn parseAgentReference(arena: Allocator, value: []const u8) !AgentReference {
+    const fields = try model.fields(arena, value);
+    const name = std.mem.trim(u8, fields[0], " \t");
+    if (fields.len == 1) return .{ .name = name };
+    var params: std.ArrayList(model.Param) = .empty;
+    for (fields[1..]) |field_raw| {
+        const field = std.mem.trim(u8, field_raw, " \t");
+        if (field.len == 0) continue;
+        const cut = std.mem.indexOfScalar(u8, field, ':') orelse continue;
+        try params.append(arena, .{
+            .key = std.mem.trim(u8, field[0..cut], " \t"),
+            .value = std.mem.trim(u8, field[cut + 1 ..], " \t"),
+        });
+    }
+    return .{ .name = name, .params = params.items };
+}
+
+/// Apply a reference's parameters to the effective model of its expansion.
+fn applyModelOverlay(
+    arena: Allocator,
+    records: []doc.Record,
+    start: usize,
+    overlay: []const model.Param,
+) ExpandError!void {
+    var at: ?usize = null;
+    var parsed: ?model.Model = null;
+    for (records[start..], start..) |record, i| {
+        if (record.sigil != .agent) continue;
+        if (try model.parse(arena, record.value)) |m| {
+            at = i;
+            parsed = m;
+        }
+    }
+    if (at == null or parsed == null) return Error.ModelOverlayWithoutModel;
+
+    var merged: std.ArrayList(model.Param) = .empty;
+    try merged.appendSlice(arena, parsed.?.params);
+    for (overlay) |param| {
+        var replaced = false;
+        for (merged.items) |*old| if (std.mem.eql(u8, old.key, param.key)) {
+            old.* = param;
+            replaced = true;
+            break;
+        };
+        if (!replaced) try merged.append(arena, param);
+    }
+    var result = parsed.?;
+    result.params = merged.items;
+    records[at.?].value = try model.render(arena, result);
 }
 
 fn pathKey(arena: Allocator, name: []const u8, root: []const u8) ![]const u8 {
@@ -630,6 +704,34 @@ test "historical context controls are ignored when a ledger is read" {
     try std.testing.expectEqualStrings("/toy/echo", expanded.records[0].value);
     try std.testing.expectEqualStrings("before", expanded.records[1].content.?);
     try std.testing.expectEqualStrings("after", expanded.records[2].content.?);
+}
+
+test "agent-reference parameters overlay the included effective model" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+
+    const f = try Fixture.init(arena, &threaded, "m8-ledger-model-overlay");
+    defer f.deinit(arena);
+    try f.agent(arena, "test/base.md",
+        \\* :brain::/local/tiny,temperature:0.2,max_tokens:100
+    );
+    try f.agent(arena, "test/outer.md",
+        \\* :brain::test/base,temperature:0.7,m8(parallelwait):10,m8(parallelthreads):3
+    );
+
+    const dirs = [_][]const u8{f.dir};
+    const l = try expand(arena, f.io, config.Dirs{ .roots = &dirs }, "test/outer");
+    try testing.expectEqual(@as(usize, 1), l.records.len);
+    const parsed = (try model.parse(arena, l.records[0].value)).?;
+    try testing.expectEqualStrings("local", parsed.provider);
+    try testing.expectEqualStrings("tiny", parsed.name);
+    try testing.expectEqualStrings("0.7", parsed.get("temperature").?);
+    try testing.expectEqualStrings("100", parsed.get("max_tokens").?);
+    try testing.expectEqualStrings("10", parsed.get("m8(parallelwait)").?);
+    try testing.expectEqualStrings("3", parsed.get("m8(parallelthreads)").?);
 }
 
 test "an inclusion lands where it was written, not at the front" {

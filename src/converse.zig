@@ -11,6 +11,7 @@
 //! not this one's.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent.zig");
 const address = @import("address.zig");
@@ -27,6 +28,7 @@ const doc = @import("m8/doc.zig");
 const sigil = @import("m8/sigil.zig");
 const highlight = @import("m8/highlight.zig");
 const api = @import("api.zig");
+const diagnostic_lock = @import("diagnostics.zig");
 const Ctx = api.Ctx;
 const posix = std.posix;
 
@@ -149,6 +151,351 @@ const BatchControl = struct {
         self.succeeded = self.succeeded and successfulToolAnswer(answers, id) and how == .settled;
     }
 };
+
+/// One independent tool execution. Its arena owns everything returned by
+/// `answer` until the coordinator has copied the records into the ledger.
+const ParallelTool = struct {
+    ctx: Ctx,
+    scratch: []const u8,
+    mob_dir: []const u8,
+    mob_st8_dir: []const u8,
+    shields: shield.Set,
+    tools: []const toolbox.Tool,
+    defined: []const toolbox.Tool,
+    call: codec.Call,
+    said: []const ledger.Answer,
+    arena: ?std.heap.ArenaAllocator = null,
+    captured: std.Io.Writer.Allocating = undefined,
+    capture_ready: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    how: Went = .settled,
+    answers: []const doc.Record = &.{},
+    streamed_displayed: usize = 0,
+    failure: ?anyerror = null,
+    consumed: bool = false,
+
+    fn run(self: *ParallelTool) void {
+        self.ctx.arena = self.arena.?.allocator();
+        self.captured = .init(self.ctx.arena);
+        self.capture_ready.store(true, .release);
+        self.answers = answerWithCapture(self.ctx, self.scratch, self.mob_dir, self.mob_st8_dir, self.shields, self.tools, self.defined, self.call, self.said, &self.how, null, &self.captured) catch |e| {
+            self.failure = e;
+            self.done.store(true, .release);
+            return;
+        };
+        self.done.store(true, .release);
+    }
+};
+
+/// Capture child output normally, but make the growing buffer safe for the
+/// coordinator to inspect while a parallel tool is still running.
+const SynchronizedCapture = struct {
+    captured: *std.Io.Writer,
+    writer: std.Io.Writer = .{ .vtable = &writer_vtable, .buffer = &.{} },
+
+    const writer_vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *SynchronizedCapture = @fieldParentPtr("writer", w);
+        var total: usize = 0;
+        for (data, 0..) |bytes, at| {
+            const repeats = if (at == data.len - 1) splat else 1;
+            for (0..repeats) |_| {
+                diagnostic_lock.lock();
+                defer diagnostic_lock.unlock();
+                try self.captured.writeAll(bytes);
+                total += bytes.len;
+            }
+        }
+        return total;
+    }
+};
+
+fn streamParallelCapture(arena: Allocator, worker: *ParallelTool, live: *LiveTool, offset: *usize) !void {
+    diagnostic_lock.lock();
+    const chunk = blk: {
+        defer diagnostic_lock.unlock();
+        const captured = worker.captured.written();
+        if (captured.len == offset.*) break :blk &.{};
+        const copy = try arena.dupe(u8, captured[offset.*..]);
+        offset.* = captured.len;
+        break :blk copy;
+    };
+    if (chunk.len == 0) return;
+    try live.writer.writeAll(chunk);
+    try live.writer.flush();
+}
+
+const ParallelOutcome = struct { control: BatchControl, stop_for_question: bool };
+
+fn copyRecords(arena: Allocator, source: []const doc.Record) ![]const doc.Record {
+    const records = try arena.alloc(doc.Record, source.len);
+    for (source, records) |record, *copy| {
+        copy.* = record;
+        copy.value = try arena.dupe(u8, record.value);
+        if (record.content) |content| copy.content = try arena.dupe(u8, content);
+    }
+    return records;
+}
+
+fn startParallelTool(worker: *ParallelTool, thread: *?std.Thread) void {
+    worker.arena = .init(std.heap.page_allocator);
+    worker.consumed = false;
+    if (builtin.single_threaded) {
+        worker.run();
+    } else {
+        thread.* = std.Thread.spawn(.{}, ParallelTool.run, .{worker}) catch null;
+        if (thread.* == null) worker.run();
+    }
+}
+
+fn closeUnstarted(
+    arena: Allocator,
+    calls: []const codec.Call,
+    call_records: []const doc.Record,
+    call_shown: []bool,
+    next: *usize,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+    progress: *Progress,
+    control: *BatchControl,
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+) !void {
+    control.succeeded = false;
+    while (next.* < calls.len) : (next.* += 1) {
+        const n = next.*;
+        const closed = (try failure(arena, calls[n].id, "{s}", .{stopped}))[0];
+        if (!call_shown[n]) {
+            try show(arena, out, mode, shown, call_records[n]);
+            call_shown[n] = true;
+        }
+        try show(arena, out, mode, shown, closed);
+        try out.flush();
+        try records.append(arena, closed);
+        try turn.append(arena, closed);
+        try progress.keep(arena, turn.items);
+    }
+}
+
+fn parallelBatch(
+    ctx: Ctx,
+    scratch: []const u8,
+    mob_dir: []const u8,
+    mob_st8_dir: []const u8,
+    shields: shield.Set,
+    offered: []const toolbox.Tool,
+    defined: []const toolbox.Tool,
+    calls: []const codec.Call,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+    progress: *Progress,
+    opts: Options,
+    dirs: config.Dirs,
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+    status: *Status,
+    quiet_seconds: u64,
+    thread_limit: usize,
+) !ParallelOutcome {
+    const arena = ctx.arena;
+    const workers = try arena.alloc(ParallelTool, calls.len);
+    const threads = try arena.alloc(?std.Thread, calls.len);
+    const call_records = try arena.alloc(doc.Record, calls.len);
+    const call_shown = try arena.alloc(bool, calls.len);
+    @memset(threads, null);
+    @memset(call_shown, false);
+    for (calls, workers) |c, *worker| worker.* = .{
+        .ctx = ctx,
+        .scratch = scratch,
+        .mob_dir = mob_dir,
+        .mob_st8_dir = mob_st8_dir,
+        .shields = shields,
+        .tools = offered,
+        .defined = defined,
+        .call = c,
+        .said = &.{},
+        .consumed = true,
+    };
+    defer for (workers, threads) |*worker, *thread| {
+        if (worker.consumed) continue;
+        if (thread.*) |running| running.join();
+        if (worker.arena) |*worker_arena| worker_arena.deinit();
+    };
+    var control_state: BatchControl = .{};
+    var stop_for_question = false;
+    var remaining: usize = 0;
+
+    for (calls, 0..) |c, n| {
+        const asked = try called(arena, c);
+        call_records[n] = asked;
+        try status.call(arena, c);
+        try records.append(arena, asked);
+        try turn.append(arena, asked);
+        var asides: [2]doc.Record = undefined;
+        var aside_count: usize = 0;
+        if (c.aside_value.len > 0) {
+            asides[aside_count] = .{ .sigil = .thought, .value = c.aside_value, .content = c.aside_content };
+            aside_count += 1;
+        }
+        if (c.metadata.len > 0) {
+            asides[aside_count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, c.metadata) };
+            aside_count += 1;
+        }
+        if (aside_count > 0) {
+            const aside_records = asides[0..aside_count];
+            const kept = try keptAsides(arena, ctx.io, dirs, opts.keep, out, mode, shown, aside_records);
+            try records.appendSlice(arena, aside_records);
+            try turn.appendSlice(arena, kept);
+        }
+    }
+    // The entire batch is durable before any member starts. A stop while
+    // dispatching can therefore close every member that never started.
+    try progress.keep(arena, turn.items);
+    var next_to_dispatch: usize = 0;
+    while (next_to_dispatch < calls.len and remaining < thread_limit and !interrupted.load(.monotonic)) : (next_to_dispatch += 1) {
+        startParallelTool(&workers[next_to_dispatch], &threads[next_to_dispatch]);
+        remaining += 1;
+    }
+    if (interrupted.load(.monotonic))
+        try closeUnstarted(arena, calls, call_records, call_shown, &next_to_dispatch, records, turn, progress, &control_state, out, mode, shown);
+
+    // Once dispatched, every sibling runs to its own verdict even if one
+    // asks the person something. The coordinator records all answers/questions
+    // before the outer run stops and waits for the person's turn.
+    var disclosed = quiet_seconds == 0;
+    if (disclosed) {
+        for (call_records, 0..) |r, n| {
+            try show(arena, out, mode, shown, r);
+            call_shown[n] = true;
+        }
+        try shown.separate(out);
+        try out.flush();
+    }
+    var last_output = std.Io.Timestamp.now(ctx.io, .awake);
+    const ActiveStream = struct { index: usize, live: LiveTool, offset: usize = 0 };
+    var active_stream: ?ActiveStream = null;
+    var first_failure: ?anyerror = null;
+    while (remaining > 0) {
+        var made_progress = false;
+        for (calls, 0..) |c, n| {
+            if (workers[n].consumed or !workers[n].done.load(.acquire)) continue;
+            if (threads[n]) |thread| thread.join();
+            var live_remaining: usize = 0;
+            if (active_stream) |*stream| if (stream.index == n) {
+                try streamParallelCapture(arena, &workers[n], &stream.live, &stream.offset);
+                try stream.live.finish();
+                live_remaining = stream.live.displayed;
+                workers[n].streamed_displayed = live_remaining;
+                active_stream = null;
+            };
+            if (workers[n].failure) |e| {
+                if (first_failure == null) first_failure = e;
+            } else {
+                const answers = try copyRecords(arena, workers[n].answers);
+                if (!call_shown[n]) {
+                    try show(arena, out, mode, shown, call_records[n]);
+                    call_shown[n] = true;
+                }
+                control_state.observe(answers, c.id, workers[n].how);
+                var after_control = false;
+                for (answers) |record| {
+                    if (brainControl(record)) |control| {
+                        control_state.requested = control;
+                        after_control = true;
+                        continue;
+                    }
+                    if (after_control and record.sigil != .ok and record.sigil != .failed)
+                        try control_state.handoff.append(arena, record);
+                    if (policy.fromTool(record.sigil) and live_remaining > 0) {
+                        live_remaining -= 1;
+                        try shown.traceRecord(arena, record);
+                    } else try show(arena, out, mode, shown, record);
+                    try records.append(arena, record);
+                    try turn.append(arena, record);
+                }
+                try out.flush();
+                last_output = std.Io.Timestamp.now(ctx.io, .awake);
+                if (workers[n].how != .settled) stop_for_question = true;
+                try progress.keep(arena, turn.items);
+            }
+            workers[n].arena.?.deinit();
+            workers[n].consumed = true;
+            threads[n] = null;
+            remaining -= 1;
+            made_progress = true;
+        }
+        if (!stop_for_question and interrupted.load(.monotonic) and next_to_dispatch < calls.len)
+            try closeUnstarted(arena, calls, call_records, call_shown, &next_to_dispatch, records, turn, progress, &control_state, out, mode, shown);
+        if (!stop_for_question and !interrupted.load(.monotonic)) {
+            while (next_to_dispatch < calls.len and remaining < thread_limit) : (next_to_dispatch += 1) {
+                startParallelTool(&workers[next_to_dispatch], &threads[next_to_dispatch]);
+                remaining += 1;
+                made_progress = true;
+            }
+        }
+        if (remaining == 0) break;
+        if (active_stream) |*stream| {
+            const before = stream.offset;
+            try streamParallelCapture(arena, &workers[stream.index], &stream.live, &stream.offset);
+            if (stream.offset != before) {
+                last_output = std.Io.Timestamp.now(ctx.io, .awake);
+                made_progress = true;
+            }
+        } else if (remaining == 1 and (next_to_dispatch == calls.len or stop_for_question)) {
+            const only = for (workers, 0..) |*worker, n| {
+                if (!worker.consumed and !worker.done.load(.acquire) and worker.capture_ready.load(.acquire)) break n;
+            } else null;
+            if (only) |n| {
+                if (!call_shown[n]) {
+                    try show(arena, out, mode, shown, call_records[n]);
+                    call_shown[n] = true;
+                    try out.flush();
+                }
+                active_stream = .{
+                    .index = n,
+                    .live = .{ .arena = arena, .out = out, .mode = mode, .shown = shown },
+                };
+                const before = active_stream.?.offset;
+                try streamParallelCapture(arena, &workers[n], &active_stream.?.live, &active_stream.?.offset);
+                if (active_stream.?.offset != before) {
+                    last_output = std.Io.Timestamp.now(ctx.io, .awake);
+                    made_progress = true;
+                }
+            }
+        }
+        if (!disclosed and quiet_seconds > 0) {
+            const deadline = last_output.addDuration(.fromSeconds(@intCast(quiet_seconds)));
+            const now = std.Io.Timestamp.now(ctx.io, .awake);
+            if (std.Io.Timestamp.compare(now, .gte, deadline)) {
+                var revealed = false;
+                for (call_records, 0..) |r, n| if (!call_shown[n]) {
+                    try show(arena, out, mode, shown, r);
+                    call_shown[n] = true;
+                    revealed = true;
+                };
+                if (revealed) try shown.separate(out);
+                try out.flush();
+                disclosed = true;
+                last_output = now;
+                made_progress = true;
+            }
+        }
+        if (!made_progress) ctx.io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    var final_reveal = false;
+    for (call_records, 0..) |record, n| if (!call_shown[n]) {
+        try show(arena, out, mode, shown, record);
+        call_shown[n] = true;
+        final_reveal = true;
+    };
+    if (final_reveal) try shown.separate(out);
+    try out.flush();
+    if (first_failure) |e| return e;
+    return .{ .control = control_state, .stop_for_question = stop_for_question };
+}
 
 fn contextNotifications(arena: Allocator, records: []const doc.Record, input_tokens: ?u64) ![]const doc.Record {
     const usage = input_tokens orelse return &.{};
@@ -511,85 +858,92 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             const calls = answered.calls;
             var control_state: BatchControl = .{};
             var stop_for_question = false;
-            for (calls, 0..) |c, n| {
-                const asked = try called(arena, c);
-                // Show the call before running it: on a terminal that is the only
-                // sign anything is happening while a tool takes its time. And
-                // keep it: a call is the truth the moment it is made, and one
-                // left with nothing under it by a run that died is closed as
-                // interrupted by the next, never run again.
-                try show(arena, out, mode, &shown, asked);
-                try out.flush();
-                try status.call(arena, c);
-                try records.append(arena, asked);
-                try turn.append(arena, asked);
-                var asides: [2]doc.Record = undefined;
-                var aside_count: usize = 0;
-                if (c.aside_value.len > 0) {
-                    asides[aside_count] = .{ .sigil = .thought, .value = c.aside_value, .content = c.aside_content };
-                    aside_count += 1;
-                }
-                if (c.metadata.len > 0) {
-                    asides[aside_count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, c.metadata) };
-                    aside_count += 1;
-                }
-                if (aside_count > 0) {
-                    const aside_records = asides[0..aside_count];
-                    const kept = try keptAsides(arena, io, dirs, opts.keep, out, mode, &shown, aside_records);
-                    try records.appendSlice(arena, aside_records);
-                    try turn.appendSlice(arena, kept);
-                }
+            const thread_limit = @min(def.m8.parallel_threads orelse calls.len, calls.len);
+            if (def.m8.parallelEnabled() and calls.len > 1 and thread_limit > 1) {
+                const parallel = try parallelBatch(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, calls, &records, &turn, &progress, opts, dirs, out, mode, &shown, &status, def.m8.parallel_wait orelse 0, thread_limit);
+                control_state = parallel.control;
+                stop_for_question = parallel.stop_for_question;
+            } else {
+                for (calls, 0..) |c, n| {
+                    const asked = try called(arena, c);
+                    // Show the call before running it: on a terminal that is the only
+                    // sign anything is happening while a tool takes its time. And
+                    // keep it: a call is the truth the moment it is made, and one
+                    // left with nothing under it by a run that died is closed as
+                    // interrupted by the next, never run again.
+                    try show(arena, out, mode, &shown, asked);
+                    try out.flush();
+                    try status.call(arena, c);
+                    try records.append(arena, asked);
+                    try turn.append(arena, asked);
+                    var asides: [2]doc.Record = undefined;
+                    var aside_count: usize = 0;
+                    if (c.aside_value.len > 0) {
+                        asides[aside_count] = .{ .sigil = .thought, .value = c.aside_value, .content = c.aside_content };
+                        aside_count += 1;
+                    }
+                    if (c.metadata.len > 0) {
+                        asides[aside_count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, c.metadata) };
+                        aside_count += 1;
+                    }
+                    if (aside_count > 0) {
+                        const aside_records = asides[0..aside_count];
+                        const kept = try keptAsides(arena, io, dirs, opts.keep, out, mode, &shown, aside_records);
+                        try records.appendSlice(arena, aside_records);
+                        try turn.appendSlice(arena, kept);
+                    }
 
-                // Made, and never started.
-                if (interrupted.load(.monotonic)) {
-                    control_state.succeeded = false;
-                    const closed = (try failure(arena, c.id, "{s}", .{stopped}))[0];
-                    try show(arena, out, mode, &shown, closed);
-                    try records.append(arena, closed);
-                    try turn.append(arena, closed);
-                    try progress.keep(arena, turn.items);
-                    continue;
-                }
-                try progress.keep(arena, turn.items);
-
-                // The answer comes from the tool, not the model, and was already
-                // checked against what a tool may say.
-                var how: Went = .settled;
-                var live: LiveTool = .{ .arena = arena, .out = out, .mode = mode, .shown = &shown };
-                const streaming = calls.len == 1;
-                const answers = try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, &.{}, &how, if (streaming) &live else null);
-                // A question stops the run, so the calls behind it are written
-                // down first. They are owed, and whoever picks this up with the
-                // person's answer runs them once the one that asked is through.
-                if (how == .asked) for (calls[n + 1 ..]) |later| {
-                    const waits = try called(arena, later);
-                    try show(arena, out, mode, &shown, waits);
-                    try records.append(arena, waits);
-                    try turn.append(arena, waits);
-                };
-                control_state.observe(answers, c.id, how);
-                var live_remaining = live.displayed;
-                var after_control = false;
-                for (answers) |record| {
-                    if (brainControl(record)) |control| {
-                        control_state.requested = control;
-                        after_control = true;
+                    // Made, and never started.
+                    if (interrupted.load(.monotonic)) {
+                        control_state.succeeded = false;
+                        const closed = (try failure(arena, c.id, "{s}", .{stopped}))[0];
+                        try show(arena, out, mode, &shown, closed);
+                        try records.append(arena, closed);
+                        try turn.append(arena, closed);
+                        try progress.keep(arena, turn.items);
                         continue;
                     }
-                    if (after_control and record.sigil != .ok and record.sigil != .failed)
-                        try control_state.handoff.append(arena, record);
-                    if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
-                        live_remaining -= 1;
-                        try shown.traceRecord(arena, record);
-                    } else try show(arena, out, mode, &shown, record);
-                    try records.append(arena, record);
-                    try turn.append(arena, record);
-                }
-                try out.flush();
-                try progress.keep(arena, turn.items);
-                if (how != .settled) {
-                    stop_for_question = true;
-                    break;
+                    try progress.keep(arena, turn.items);
+
+                    // The answer comes from the tool, not the model, and was already
+                    // checked against what a tool may say.
+                    var how: Went = .settled;
+                    var live: LiveTool = .{ .arena = arena, .out = out, .mode = mode, .shown = &shown };
+                    const streaming = calls.len == 1;
+                    const answers = try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, &.{}, &how, if (streaming) &live else null);
+                    // A question stops the run, so the calls behind it are written
+                    // down first. They are owed, and whoever picks this up with the
+                    // person's answer runs them once the one that asked is through.
+                    if (how == .asked) for (calls[n + 1 ..]) |later| {
+                        const waits = try called(arena, later);
+                        try show(arena, out, mode, &shown, waits);
+                        try records.append(arena, waits);
+                        try turn.append(arena, waits);
+                    };
+                    control_state.observe(answers, c.id, how);
+                    var live_remaining = live.displayed;
+                    var after_control = false;
+                    for (answers) |record| {
+                        if (brainControl(record)) |control| {
+                            control_state.requested = control;
+                            after_control = true;
+                            continue;
+                        }
+                        if (after_control and record.sigil != .ok and record.sigil != .failed)
+                            try control_state.handoff.append(arena, record);
+                        if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
+                            live_remaining -= 1;
+                            try shown.traceRecord(arena, record);
+                        } else try show(arena, out, mode, &shown, record);
+                        try records.append(arena, record);
+                        try turn.append(arena, record);
+                    }
+                    try out.flush();
+                    try progress.keep(arena, turn.items);
+                    if (how != .settled) {
+                        stop_for_question = true;
+                        break;
+                    }
                 }
             }
             // Controls take effect only after every member of the provider's
@@ -735,6 +1089,22 @@ fn answer(
     mob_st8_dir: []const u8,
     shields: shield.Set,
     tools: []const toolbox.Tool,
+    defined: []const toolbox.Tool,
+    c: codec.Call,
+    said: []const ledger.Answer,
+    how: *Went,
+    live: ?*LiveTool,
+) ![]const doc.Record {
+    return answerWithCapture(ctx, scratch, mob_dir, mob_st8_dir, shields, tools, defined, c, said, how, live, null);
+}
+
+fn answerWithCapture(
+    ctx: Ctx,
+    scratch: []const u8,
+    mob_dir: []const u8,
+    mob_st8_dir: []const u8,
+    shields: shield.Set,
+    tools: []const toolbox.Tool,
     /// Every tool with a definition, offered or not, to say which is missing.
     defined: []const toolbox.Tool,
     c: codec.Call,
@@ -742,6 +1112,7 @@ fn answer(
     said: []const ledger.Answer,
     how: *Went,
     live: ?*LiveTool,
+    parallel_capture: ?*std.Io.Writer.Allocating,
 ) ![]const doc.Record {
     const arena = ctx.arena;
     const io = ctx.io;
@@ -835,7 +1206,9 @@ fn answer(
 
     try env.appendSlice(arena, try exclaimed(arena, said));
 
-    var captured: std.Io.Writer.Allocating = .init(arena);
+    var local_captured: std.Io.Writer.Allocating = .init(arena);
+    const captured = parallel_capture orelse &local_captured;
+    var synchronized_capture: SynchronizedCapture = .{ .captured = &captured.writer };
     if (live) |l| l.captured = &captured.writer;
     defer if (live) |l| l.finish() catch {};
     var err_sink: std.Io.Writer.Allocating = .init(arena);
@@ -864,7 +1237,7 @@ fn answer(
         .call_id = c.id,
         .args = &.{},
         .in = "",
-        .out = if (live) |l| &l.writer else &captured.writer,
+        .out = if (live) |l| &l.writer else if (parallel_capture != null) &synchronized_capture.writer else &captured.writer,
         .err = &err_sink.writer,
         .tty = api.openTty(io, &tty_storage),
     }, wrapped, .document, ctx.err) catch |e| {
@@ -987,9 +1360,24 @@ const Shown = struct {
     }
 
     fn traceRecord(self: *Shown, arena: Allocator, r: doc.Record) !void {
+        if (self.trace == null) return;
+        diagnostic_lock.lock();
+        defer diagnostic_lock.unlock();
         const out = try self.traceBegin(r.sigil) orelse return;
         try doc.write(out, .md, try ledger.rendered(arena, .md, r));
         try out.flush();
+    }
+
+    /// A batch reveal is a visual boundary: later results belong to the batch,
+    /// but should not look like the answer to its last displayed call.
+    fn separate(self: *Shown, out: *std.Io.Writer) !void {
+        if (self.written) try out.writeByte('\n');
+        if (self.trace) |trace| if (self.trace_written) {
+            diagnostic_lock.lock();
+            defer diagnostic_lock.unlock();
+            try trace.writeByte('\n');
+            try trace.flush();
+        };
     }
 
     fn begin(self: *Shown, out: *std.Io.Writer, s: sigil.Sigil) !void {
@@ -1086,6 +1474,22 @@ test "trace writes records as markdown independently of display mode" {
     try show(arena, &display.writer, .m8, &shown, .{ .sigil = .bot, .value = "answer", .content = "first\nsecond" });
     try std.testing.expect(std.mem.startsWith(u8, display.written(), "▐ 🤖:answer\n"));
     try std.testing.expectEqualStrings("* :robot::answer\n  > first\n  > second\n", trace.written());
+}
+
+test "a revealed batch is separated from its later results" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var display: std.Io.Writer.Allocating = .init(arena);
+    var trace: std.Io.Writer.Allocating = .init(arena);
+    var shown: Shown = .{ .trace = &trace.writer };
+    try show(arena, &display.writer, .md, &shown, .{ .sigil = .call, .value = "bash,id1" });
+    try show(arena, &display.writer, .md, &shown, .{ .sigil = .call, .value = "bash,id2" });
+    try shown.separate(&display.writer);
+    try show(arena, &display.writer, .md, &shown, .{ .sigil = .ok, .value = "id1" });
+    const expected = "* :calling::bash,id1\n\n* :calling::bash,id2\n\n* :green_circle::id1\n";
+    try std.testing.expectEqualStrings(expected, display.written());
+    try std.testing.expectEqualStrings(expected, trace.written());
 }
 
 test "tool-call agent receipts stay snug against the result" {

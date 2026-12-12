@@ -1,5 +1,5 @@
 * :brain::crew/cody
-* :brain::crew/big-medium
+* :brain::crew/big-medium,m8(parallelwait):10,m8(parallelthreads):3
 
 * :compass::
   > - delegate: give independent tasks to a subagent to save context

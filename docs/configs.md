@@ -323,7 +323,18 @@ references can be composed with `say --no-send`.
 An agent file is the only kind of alias there is, so it also
 composes: put a model after an agent you include and the
 model wins, since the last model named is the one that
-answers — the same rule as a tool's last definition.
+answers — the same rule as a tool's last definition. An
+agent reference can also carry parameters; they overlay the
+included agent's effective model, replacing matching keys
+and adding new ones:
+
+```m8
+▐ 🧠:crew/big-medium,m8(parallelwait):10,m8(parallelthreads):3
+```
+
+The overlay is applied after that agent and its nested inclusions
+resolve. It affects this expanded use only; the included definition
+is left unchanged.
 
 ```m8
 ▐ 🧠:demo/mathy

@@ -196,7 +196,7 @@ test "provider param env defaults preserve names and explicit values override" {
     try invocation.env.put("M8_PROVIDER_params_temperature", "99");
     const ctx = invocation.ctx(&.{}, null);
     var diag: doc.Diagnostic = .{};
-    const records = try doc.parse(ctx.arena, "* :brain::/local/tiny,temperature:0.2,x-y_A:null,max_tokens:10\n", &diag);
+    const records = try doc.parse(ctx.arena, "* :brain::/local/tiny,m8(parallelwait):10,m8(parallelthreads):3,temperature:0.2,x-y_A:null,max_tokens:10\n", &diag);
     const params = (try target(ctx, records)).params;
     try std.testing.expectEqual(@as(usize, 2), params.len);
     try std.testing.expectEqualStrings("temperature", params[0].key);

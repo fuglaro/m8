@@ -125,7 +125,7 @@ fn command(
             .root_source_file = b.path(root),
             .target = target,
             .optimize = optimize,
-            .single_threaded = true,
+            // m8(parallelthreads) dispatches independent tool calls on threads.
             .strip = if (small) true else null,
         }),
     });
