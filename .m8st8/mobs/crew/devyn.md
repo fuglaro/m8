@@ -3,7 +3,7 @@
 
 * :compass::
   > - delegate: give independent tasks to a subagent to save context
-  > - handover: write a handoff file, then refresh your context while keeping the previous chat available for reference
+  > - handover: make a handoff file, then refresh your context while keeping the previous chat available for reference
 
 * :brain::shared/toolbox/delegate
 * :toolbox::delegate mob crew

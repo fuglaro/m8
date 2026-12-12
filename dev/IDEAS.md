@@ -18,6 +18,7 @@
   * Generic MCP wrapper launcher/runner tool (one for local one for remote).
   * Test with Blender. Test with web service.
   * See MCP_RESEARCH.md
+* Options on build for each MCP type - MCP might NOT stand the test of time for a few reasons.
 
 ## Commands and UX
 
@@ -39,27 +40,6 @@
   cross-common-font compatible so constraining to some common standardised ones
   is crucial - if even possible. 2 char wide grid? unsloth/inkling2mini supports 40x40 images - allow ascii-to-px-to-ascii?
 * Mini renderer for depth and id pass drawn in ascii. Also edge line pass?
-
-### Tool loop de-opinion
-
-* Find a way to elegantly express triggering each tool call rather than loop.
-* The loop is hard-wired in converse; make it the default, not the only shape.
-* It should be composable either way.
-* The pieces already exist:
- * a turn can end on an owed 📲 - the ledger carries unanswered calls
- * m8 already picks an owed call up and answers it
-* The loop is just those two steps, repeated.
- * the main command line keeps it as the sensible default
- * anything else composes the steps its own way
-* Where are the ReAct loops? Do we need a react command? That does the tool call loop? Or does send run it all inside? `m8 next`? Error when waiting on user? Does this allow putting a user message onto intercept a tool loop??? Be nice in riff. Riff chaser commands?
-* Separate react from send? Tool call as a component. So another harness can use m8 itself as a provider! It can be a provider for itself. Harness and provider - like the chat tab in omlx.
-
-### Hooks and Orchistration
-
-* MAYBE: Hooks: Auto-action on response - if max_tokens on robot reply, auto compress/etc.
-  - Wrapper command on responses? similar to shields?
-* Enough hooks to support a Herdr setup: https://github.com/herdrdev/herdr
-  * Env vars will do it.
 
 ## Distribution
 
@@ -146,46 +126,16 @@
     * Durability is the appeal, so the promise has to be explicit.
     * Stabalise core layers the most.
 
-### Build and Size
-
-* ReleaseSmall: 569 KB (2026-10-04).
-* Tighten or collapse without losing anything meaningful?
-* Comptime groups: framework, defaults, fun.
-  * Size of framework alone?
-  * Defaults without Zork?
-* List subcommands to build separately.
-* Some commands in the binary, the rest standalone.
-  * `standalones=...`
-  * zmachine spun off the same way.
-* Comptime elimination of OS-specific code.
-* `zig build split` leaves stale binaries in `zig-out/bin`.
-* Build minimal options:
-  * No inbuilt defaults.
-  * No toys.
-* Named default? build for release small.
-* Option for curl / no-curl.
-
 ### Setup
 
 * Fully prepared defaults in repo easily pullable with documented command or setup script.
   * Agents:
     * cody
     * setup - help set up with custom agents etc (needs better name).
-    * Planner - `PLAN.md` or `dev/plans/PLAN_X.md`, and `TODO.md`.
-    * Reviewer.
-    * Compressor/packer, and its tool.
-    * ...
-    * Ones that respect AGENTS.md? What other conventions to exemplify?
   * Skills:
     * Make a skill agents to understand manipulating themselves.
-  * Configs:
-    * Providers:
-      * Setups for Anthropic, OpenAI, Google.
-      * ...
-    * OS specific sandbox helpers.
-* Clean out inbuilt defaults unless they are really really minimal.
-  * Clean out
 * Option to build with any inbuilt-defaults which write out on first run.
   * Internally store compressed.
+* Test steps-to-working from cold start - this should be easy to set up.
 
 

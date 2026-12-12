@@ -1,6 +1,6 @@
 
-* :toolbox::write
-* :toolbox::write
+* :toolbox::edit
+* :toolbox::edit
   > > Edit a file. Either replace matches of an old_string, or
   > > leave old_string empty to append into a new or existing file.
   > > Attempt exact matches to avoid falling below match tolerance.

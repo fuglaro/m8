@@ -182,3 +182,47 @@ model. The chat is the save file, and forking it forks the world.
 ## License
 
 MIT.
+
+---
+
+## Ten haikus, for the warm-up
+
+A megabyte shell,
+one grammar holds every turn —
+nothing else needed.
+
+The ledger remembers;
+projections may choose to forget,
+but the truth stays whole.
+
+Pipes open like doors,
+say and send come apart —
+the pipeline breathes.
+
+Forked chats branch like trees;
+each turn a small immutable
+leaf the refs still name.
+
+Zork dreams in the shell;
+a 1979 save file
+answers as an agent.
+
+Riff opens below,
+the editor and chat
+pinned like twin flames.
+
+Shields cage every tool;
+what it may not widen grows
+quietly smaller.
+
+Markdown all the way —
+wire, transcript, and prompt
+indistinguishable.
+
+Built with only Zig,
+no fetch, no weight to carry —
+thirty years, if kept.
+
+Sugar, just the surface;
+underneath, one honest form
+that holds no opinion.
