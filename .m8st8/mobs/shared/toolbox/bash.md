@@ -8,6 +8,7 @@
   > :shield:secure airgap
   > ```bash
   > set -m
+  > export TMPDIR="${TMPDIR:-/tmp}/"
   > bash -euo pipefail -c "$__command__" > \
   >  >(awk 'BEGIN{n=24000}{l=length+1;if(n>0){print substr($0,1,n);fflush()}n-=l}END{if(n<0)print "[truncated at 24KB]"}') \
   >  & p=$!
