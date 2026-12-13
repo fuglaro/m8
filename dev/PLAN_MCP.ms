@@ -1,0 +1,146 @@
+# MCP implementation plan
+
+Status: planned; no implementation started.
+
+## Authority and scope
+
+[IDEAS_MCP.md](IDEAS_MCP.md) is the design checkpoint. This plan describes how
+to execute it, not a replacement architecture.
+
+* Deliver the whole initial scope, including stdio and Streamable HTTP.
+* Keep MCP out of the harness, agent assembly, ledger grammar, and provider APIs.
+* Tools remain ordinary commands; services remain protocol-blind.
+* No OAuth commands, native resource/template helpers, or URI expander.
+* Include the composed Bash/jq resource example and an offline test.
+* No new fetched or vendored dependencies; concurrency is processes, not threads.
+* Keep credentials out of diagnostics, receipts, and test artifacts.
+
+## Reading and repository seams
+
+* Read README mission, dev/STYLE_GUIDE.md, and the MCP design notes first.
+* The minimum Zig version is in `build.zig.zon` (currently 0.17.1).
+  * Use installed-toolchain APIs, not examples assuming an older Zig release.
+* `src/command.zig` registers command modules.
+* `build.zig` discovers direct `src/command/*.zig` files for split builds.
+  * New command roots are `service.zig` and `mcp.zig`.
+  * Private implementation files belong below command subdirectories.
+* `src/api.zig` supplies command context and child environment handling.
+* `src/config.zig` and `src/provider.zig` establish layered configuration patterns.
+* `src/command/call.zig` establishes child IO and m8 output conventions.
+* `src/command/url-provider.zig` establishes value commands and curl selection.
+  * Reuse useful low-level boundaries, not provider retry or status semantics.
+* `src/m8/` holds record writing and schema representation.
+* `src/tests.zig`, existing process tests, and `tests/` establish test patterns.
+
+## Work plans and ownership
+
+* [Services](PLAN_MCP_SERVICE.md)
+  * Generic service commands, service configuration, Unix sockets and lifecycle.
+* [Protocol and tools](PLAN_MCP_PROTOCOL.md)
+  * Request helper, JSON-RPC session, tool helpers, and m8 projection.
+* [Transports and integration](PLAN_MCP_TRANSPORTS.md)
+  * Upstream stdio/HTTP IO, offline fixtures, full-pipeline acceptance and docs.
+
+These are bounded work packages, not permission to create a plugin framework.
+File boundaries may become smaller when implementation shows a simpler shape.
+
+### Coordinator
+
+* Own `src/command/mcp.zig`, command registry, build/test registration, and final docs.
+* Agree narrow internal interfaces with workers before parallel edits.
+* Keep one owner per shared file; workers report requested integration changes.
+* Review dependency reachability and split sizes, not just functional tests.
+* Maintain progress and verification results in this file during execution.
+* Do not touch unrelated staged or unstaged user changes.
+
+### Delegation
+
+* Service worker owns `src/command/service.zig` and `service/`.
+  * Coordinate any `src/config.zig` edits with the coordinator.
+* Protocol worker owns request/parameter and tool-helper modules under `mcp/`.
+* Transport worker owns broker/upstream transport modules under `mcp/`.
+* Fixtures can be delegated after their wire behaviour is agreed.
+* Coordinator implements shared session routing or assigns it to exactly one worker.
+* Delegation is optional; execute serially when that is cheaper than coordination.
+
+## Execution order
+
+### Establish the contracts
+
+* Run baseline tests and record the toolchain and existing failures.
+* Inspect actual Unix socket, poll/process, and signal APIs on the installed Zig.
+* Check current authoritative MCP transport/session requirements.
+  * Record the supported protocol version(s) in code/help and fixture expectations.
+  * Current Streamable HTTP may use SSE response bodies; that is not the legacy
+    HTTP+SSE transport being excluded.
+* Agree the local one-request/one-response contract and session routing boundary.
+* Build a thin real-socket/process probe before extensive helper code.
+  * Verify write-half EOF, full disconnect, interruption, and duplex backpressure.
+  * A read returning EOF alone must never be interpreted as cancellation.
+  * Prove full-disconnect detection on Linux/macOS rather than assuming it.
+* Choose straightforward config field names and parameter-update semantics.
+  * Document them locally; do not ask the user to settle implementation trivia.
+
+### Build the vertical slice
+
+* Register command roots with useful help.
+* Deliver explicit-command `service connect` and `send`.
+* Deliver `mcp request` independently against a fixture command.
+* Deliver one initialized stdio session and a request through the full pipeline.
+* Test two callers with identical original IDs and out-of-order upstream replies.
+* Confirm failures and interrupts reach the actual CLI caller, not just unit tests.
+
+### Complete independent surfaces
+
+* Complete named service config, listing, stopping, startup races and cleanup.
+* Complete tool listing/details/calling and faithful m8 definitions.
+* Complete session capabilities, roots, ping, unsupported requests and cancellation.
+* Implement Streamable HTTP with session state, headers and streamed responses.
+* Finish both HTTP build branches using the existing `no-curl-dep` convention.
+* Test the resource composition example without adding native resource features.
+
+### Integrate and finish
+
+* Run the acceptance matrix in the work plans.
+* Complete command help, configuration and composition documentation.
+* Review size reports and imports; split commands must not pull in the harness.
+* Record platform checks actually performed and any unverified platform cases.
+* Update progress and non-pivotal assumptions; report completion and remaining caveats.
+
+## Working rules
+
+* Keep moving through ordinary implementation choices.
+* Put non-pivotal assumptions in [CONFIRM_LATER.md](CONFIRM_LATER.md), with their
+  consequence and the selected default; do not make them blocking questionnaires.
+* Stop only for a pivotal uncertainty with no clearly aligned default.
+* Do not silently reduce scope, mask failures, or claim unsupported platforms tested.
+* Avoid policy limits disguised as security; validate framing and release completed
+  state, and use explicit timeouts where the contract requires them.
+* Hold active request/response state, not conversation history or an unbounded cache.
+* Do not automatically replay uncertain side-effecting calls.
+
+## Completion checks
+
+* `zig build test`
+* `zig build test -Dno-curl-dep=true`
+* `zig build -Dsmall=true`
+* `zig build -Dsmall=true -Dsplit=all`
+* `zig build -Dsmall=true -Dsplit=all -Dno-curl-dep=true`
+* Help and real command invocation through monolithic and split launchers.
+* Real Unix-socket lifecycle checks on Linux and macOS where available.
+* Offline protocol/HTTP fixtures; no credentials or public MCP endpoint required.
+* Resource example tested with jq when installed; optional example dependency
+  must not become a prerequisite for the ordinary Zig build/test target.
+* `git diff --check` and documentation/example review.
+* Capture command sizes using the repository's existing reporting workflow.
+  * Explain significant weight rather than inventing arbitrary byte thresholds.
+
+## Progress
+
+* [ ] Baseline and contracts.
+* [ ] Service layer.
+* [ ] Request helper and stdio vertical slice.
+* [ ] Session and tool helpers.
+* [ ] Streamable HTTP, both build branches.
+* [ ] Resource composition example.
+* [ ] Cross-command acceptance, docs, size and platform review.
