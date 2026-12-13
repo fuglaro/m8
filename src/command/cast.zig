@@ -114,9 +114,10 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\  per word; 💭0b shows a block at once; 🙋50c1000 types at 50 ms
         \\  per character after a 1000 ms pause.
         \\
-        \\  Unless set explicitly, 🙋 uses 50c with a 600 ms pause, even
-        \\  when a default pace is given. Other sigils use 30l, pausing
-        \\  200 ms when answering a 🙋 and not pausing otherwise.
+        \\  By default, records arrive at 500 ms per block; 💭 uses 50 ms
+        \\  per word and 🤖 uses 100 ms per word. 🙋 is typed at 50 ms per
+        \\  character with a 600 ms pause. Other sigils pause 200 ms when
+        \\  answering a 🙋 and do not pause otherwise.
         \\
         \\SPEED SIGILS:
         \\
@@ -138,8 +139,15 @@ const Unit = enum { char, word, line, block };
 const Pace = struct { ms: u64, unit: Unit, pause: ?u64 = null };
 
 const Speeds = struct {
-    default: Pace = .{ .ms = 30, .unit = .line },
+    default: Pace = .{ .ms = 500, .unit = .block },
     each: std.EnumArray(doc.Sigil, ?Pace) = .initFill(null),
+
+    fn defaults() Speeds {
+        var s: Speeds = .{};
+        s.each.set(.thought, .{ .ms = 50, .unit = .word });
+        s.each.set(.bot, .{ .ms = 100, .unit = .word });
+        return s;
+    }
 
     /// 🙋 is typed unless it is named, whatever the default says.
     fn of(s: *const Speeds, sig: doc.Sigil) Pace {
@@ -150,7 +158,7 @@ const Speeds = struct {
 const typing: Pace = .{ .ms = 50, .unit = .char };
 
 fn parseSpeeds(text: []const u8) !Speeds {
-    var s: Speeds = .{};
+    var s = Speeds.defaults();
     var it = std.mem.splitScalar(u8, text, ',');
     var first = true;
     while (it.next()) |raw| : (first = false) {
@@ -234,7 +242,7 @@ const heredoc = "^^";
 fn run(ctx: Ctx) !u8 {
     var cols: usize = 80;
     var rows: usize = 24;
-    var speeds: Speeds = .{};
+    var speeds = Speeds.defaults();
     var address: ?[]const u8 = null;
     var snips = true;
     var still = false;
@@ -1278,6 +1286,14 @@ test "right gap proportion tapers linearly to zero" {
     try testing.expectEqual(@as(usize, 0), rightGap(5));
     try testing.expectEqual(@as(usize, 20), rightGap(100));
     try testing.expectEqual(@as(usize, 53), rightGap(160));
+}
+
+test "cast speeds default to block playback with faster bot and thought records" {
+    const s = Speeds.defaults();
+    try testing.expectEqual(Pace{ .ms = 500, .unit = .block }, s.default);
+    try testing.expectEqual(Pace{ .ms = 50, .unit = .word }, s.of(.thought));
+    try testing.expectEqual(Pace{ .ms = 100, .unit = .word }, s.of(.bot));
+    try testing.expectEqual(typing, s.of(.user));
 }
 
 test "a speed is a default and then sigils, by emoji or by name" {
