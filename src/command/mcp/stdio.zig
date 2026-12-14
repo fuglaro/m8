@@ -45,6 +45,8 @@ const TestSock = if (is_darwin)
 else
     extern struct { family: u16, path: [104]u8 };
 extern "c" fn fork() c_int;
+extern "c" fn pipe(*[2]c_int) c_int;
+extern "c" fn setpgid(c_int, c_int) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn socket(c_int, c_int, c_int) c_int;
 extern "c" fn socketpair(c_int, c_int, c_int, *[2]c_int) c_int;
@@ -52,10 +54,53 @@ extern "c" fn connect(c_int, *const anyopaque, u32) c_int;
 extern "c" fn kill(c_int, c_int) c_int;
 extern "c" fn waitpid(c_int, *c_int, c_int) c_int;
 const wait_nohang: c_int = 1;
+const echild: c_int = 10;
+const eintr: c_int = 4;
+const esrch: c_int = 3;
 const eagain: c_int = if (@import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) 35 else 11;
 extern "c" fn usleep(c_uint) c_int;
 var interrupted = std.atomic.Value(bool).init(false);
-fn onInterrupt(_: c_int) callconv(.c) void { interrupted.store(true, .release); }
+fn onInterrupt(_: c_int) callconv(.c) void {
+    interrupted.store(true, .release);
+}
+
+fn processGroupExists(pgid: c_int) bool {
+    if (kill(-pgid, 0) == 0) return true;
+    return errnoPtr().* != esrch;
+}
+
+fn reapChild(pid: c_int, status: *c_int, reaped: *bool) void {
+    if (reaped.*) return;
+    const result = waitpid(pid, status, wait_nohang);
+    if (result == pid or (result < 0 and errnoPtr().* == echild)) reaped.* = true;
+}
+
+fn stopChildGroup(pid: c_int, status: *c_int, reaped: *bool) void {
+    // Signal the whole process group even after its leader has already exited.
+    _ = kill(-pid, 2);
+    for (0..10) |_| {
+        reapChild(pid, status, reaped);
+        if (!processGroupExists(pid)) return;
+        _ = usleep(25_000);
+    }
+    _ = kill(-pid, 15);
+    for (0..10) |_| {
+        reapChild(pid, status, reaped);
+        if (!processGroupExists(pid)) return;
+        _ = usleep(25_000);
+    }
+    _ = kill(-pid, 9);
+    if (!reaped.*) {
+        while (true) {
+            const result = waitpid(pid, status, 0);
+            if (result == pid or (result < 0 and errnoPtr().* == echild)) {
+                reaped.* = true;
+                break;
+            }
+            if (result < 0 and errnoPtr().* != eintr) break;
+        }
+    }
+}
 
 const Client = struct {
     arena: ?std.heap.ArenaAllocator = null,
@@ -71,6 +116,20 @@ const Client = struct {
 
     fn allocator(self: *Client) std.mem.Allocator {
         return if (self.arena) |*a| a.allocator() else std.heap.page_allocator;
+    }
+
+    fn finishResponse(self: *Client, bytes: []const u8) !void {
+        try queueJson(self.allocator(), self, bytes);
+        self.pending = false;
+        self.close_after_output = true;
+    }
+
+    fn finishInput(self: *Client) void {
+        self.eof = true;
+        if (!self.pending and self.output.items.len == self.output_offset) {
+            _ = close(self.fd);
+            releaseClient(self);
+        }
     }
 };
 
@@ -162,14 +221,14 @@ fn rootsResult(ctx: api.Ctx) !std.json.Value {
         var item: std.json.ObjectMap = .empty;
         try item.put(ctx.arena, "name", .{ .string = name });
         try item.put(ctx.arena, "uri", .{ .string = uri });
-        try roots.append( .{ .object = item });
+        try roots.append(.{ .object = item });
     }
     var result: std.json.ObjectMap = .empty;
     try result.put(ctx.arena, "roots", .{ .array = roots });
     return .{ .object = result };
 }
 
-fn frameInit(ctx: api.Ctx, in_fd: c_int, out_fd: c_int, buffer: *std.ArrayList(u8)) !std.json.Value {
+fn frameInit(ctx: api.Ctx, upstream_stdout: c_int, upstream_stdin: c_int, buffer: *std.ArrayList(u8)) !std.json.Value {
     while (true) {
         if (std.mem.indexOfScalar(u8, buffer.items, '\n')) |at| {
             // Parse into owned values before shifting potentially coalesced frames.
@@ -186,11 +245,11 @@ fn frameInit(ctx: api.Ctx, in_fd: c_int, out_fd: c_int, buffer: *std.ArrayList(u
                 if (m == .string) {
                     const sid = try json(ctx.arena, id.?);
                     if (std.mem.eql(u8, m.string, "ping")) {
-                        try sendJson(out_fd, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{sid}));
+                        try sendJson(upstream_stdin, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{sid}));
                     } else if (std.mem.eql(u8, m.string, "roots/list")) {
-                        try sendJson(out_fd, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ sid, try json(ctx.arena, try rootsResult(ctx)) }));
+                        try sendJson(upstream_stdin, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ sid, try json(ctx.arena, try rootsResult(ctx)) }));
                     } else {
-                        try sendJson(out_fd, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"method not supported\"}}}}", .{sid}));
+                        try sendJson(upstream_stdin, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"method not supported\"}}}}", .{sid}));
                     }
                     continue;
                 }
@@ -198,10 +257,27 @@ fn frameInit(ctx: api.Ctx, in_fd: c_int, out_fd: c_int, buffer: *std.ArrayList(u
             return msg.?;
         }
         var chunk: [4096]u8 = undefined;
-        const n = read(in_fd, &chunk, chunk.len);
+        const n = read(upstream_stdout, &chunk, chunk.len);
         if (n <= 0) return error.UpstreamClosedDuringInitialize;
-        try buffer.appendSlice(ctx.arena, chunk[0..@intCast(n)]);
+        try buffer.appendSlice(std.heap.page_allocator, chunk[0..@intCast(n)]);
     }
+}
+
+// The handshake completes before ordinary caller traffic enters the session.
+fn initializeSession(ctx: api.Ctx, upstream_stdout: c_int, upstream_stdin: c_int, buffer: *std.ArrayList(u8)) !std.json.Value {
+    const init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"roots\":{\"listChanged\":false}},\"clientInfo\":{\"name\":\"m8\",\"version\":\"1\"}}}";
+    try writeAll(upstream_stdin, init);
+    try writeAll(upstream_stdin, "\n");
+    const initialized = try frameInit(ctx, upstream_stdout, upstream_stdin, buffer);
+    const version = get(initialized, "jsonrpc") orelse return error.InvalidInitializeResponse;
+    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.InvalidInitializeResponse;
+    const init_id = get(initialized, "id") orelse return error.InvalidInitializeResponse;
+    if (init_id != .integer or init_id.integer != 0 or get(initialized, "error") != null or get(initialized, "result") == null) return error.InitializeFailed;
+    const init_result = get(initialized, "result").?;
+    const negotiated = get(init_result, "protocolVersion") orelse return error.InvalidInitializeResponse;
+    if (negotiated != .string or !std.mem.eql(u8, negotiated.string, "2025-03-26")) return error.UnsupportedProtocolVersion;
+    try writeAll(upstream_stdin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    return init_result;
 }
 
 fn releaseClient(client: *Client) void {
@@ -219,7 +295,9 @@ fn failPending(ctx: api.Ctx, clients: []Client, upstream_fd: c_int, message: []c
 }
 
 pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
-    const sep = for (argv, 0..) |arg, i| { if (std.mem.eql(u8, arg, "--")) break i; } else argv.len;
+    const sep = for (argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) break i;
+    } else argv.len;
     if (sep >= argv.len or sep + 1 >= argv.len) {
         try ctx.err.writeAll("mcp stdio: expected -- SERVER [ARGS...]\n");
         return 2;
@@ -233,14 +311,13 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
     const old_pipe_handler = signal(13, ignore_pipe);
     defer _ = signal(13, old_pipe_handler);
     const endpoint_input = ctx.stdin orelse return error.MissingSocketEndpoint;
-    const endpoint_bytes = try endpoint_input.allocRemaining(ctx.arena, .limited(104));
+    const endpoint_bytes = try endpoint_input.allocRemaining(ctx.arena, .limited(109));
     const endpoint_path = std.mem.trimEnd(u8, endpoint_bytes, "\r\n");
     if (endpoint_path.len == 0 or std.mem.indexOfAny(u8, endpoint_path, "\r\n") != null) return error.InvalidSocketEndpoint;
-    const endpoint_z = try ctx.arena.dupeSentinel(u8, endpoint_path, 0);
-    const listener = try service.bindRestricted(endpoint_path);
-    defer _ = unlink(endpoint_z);
-    defer _ = close(listener);
-    const child = try std.process.spawn(ctx.io, .{
+    const owned_listener = try service.listenRestricted(ctx.arena, endpoint_path);
+    defer owned_listener.deinit();
+    const listener = owned_listener.fd;
+    var child = try std.process.spawn(ctx.io, .{
         .argv = argv[sep + 1 ..],
         .pgid = 0,
         .environ_map = try api.childEnvironment(ctx.arena, ctx, ctx.extra_env),
@@ -251,28 +328,21 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
         .stderr = .inherit,
     });
     defer {
-        // Give transport children both conventional graceful shutdown signals,
-        // then reap rather than using Child.kill (which is an immediate SIGKILL).
+        // Closing both pipe ends gives a cooperative child EOF and releases the
+        // parent's descriptors before stopping any remaining process group.
+        if (child.stdin) |file| {
+            file.close(ctx.io);
+            child.stdin = null;
+        }
+        if (child.stdout) |file| {
+            file.close(ctx.io);
+            child.stdout = null;
+        }
         if (child.id) |pid_u| {
             const pid: c_int = @intCast(pid_u);
             var status: c_int = 0;
-            _ = kill(-pid, 2);
-            var exited = false;
-            for (0..10) |_| {
-                if (waitpid(pid, &status, wait_nohang) == pid) { exited = true; break; }
-                _ = usleep(25_000);
-            }
-            if (!exited) {
-                _ = kill(-pid, 15);
-                for (0..10) |_| {
-                    if (waitpid(pid, &status, wait_nohang) == pid) { exited = true; break; }
-                    _ = usleep(25_000);
-                }
-            }
-            if (!exited) {
-                _ = kill(-pid, 9);
-                _ = waitpid(pid, &status, 0);
-            }
+            var reaped = false;
+            stopChildGroup(pid, &status, &reaped);
         }
     }
     const upstream_in = child.stdin orelse return error.MissingUpstreamPipe;
@@ -282,25 +352,17 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
 
     var upstream_buffer: std.ArrayList(u8) = .empty;
     defer upstream_buffer.deinit(std.heap.page_allocator);
-    const init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"roots\":{\"listChanged\":false}},\"clientInfo\":{\"name\":\"m8\",\"version\":\"1\"}}}";
-    try writeAll(in_fd, init);
-    try writeAll(in_fd, "\n");
-    const initialized = try frameInit(ctx, in_fd, out_fd, &upstream_buffer);
-    const version = get(initialized, "jsonrpc") orelse return error.InvalidInitializeResponse;
-    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.InvalidInitializeResponse;
-    const init_id = get(initialized, "id") orelse return error.InvalidInitializeResponse;
-    if (init_id != .integer or init_id.integer != 0 or get(initialized, "error") != null or get(initialized, "result") == null) return error.InitializeFailed;
-    const init_result = get(initialized, "result").?;
-    const negotiated = get(init_result, "protocolVersion") orelse return error.InvalidInitializeResponse;
-    if (negotiated != .string or !std.mem.eql(u8, negotiated.string, "2025-03-26")) return error.UnsupportedProtocolVersion;
-    try writeAll(in_fd, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    const init_result = try initializeSession(ctx, out_fd, in_fd, &upstream_buffer);
     try setNonblocking(in_fd);
     try setNonblocking(out_fd);
     var upstream_pending: std.ArrayList(u8) = .empty;
     defer upstream_pending.deinit(std.heap.page_allocator);
 
     var clients: std.ArrayList(Client) = .empty;
-    defer { for (clients.items) |*c| releaseClient(c); clients.deinit(std.heap.page_allocator); }
+    defer {
+        for (clients.items) |*c| releaseClient(c);
+        clients.deinit(std.heap.page_allocator);
+    }
     var poll_fds: std.ArrayList(PollFd) = .empty;
     defer poll_fds.deinit(std.heap.page_allocator);
     var next_id: i64 = 1;
@@ -323,16 +385,18 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
         for (clients.items) |*client| {
             if (client.fd < 0 or !client.eof or !client.pending) continue;
             if (!probeDisconnected(client.fd)) continue;
-            const cancel = try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"caller disconnected\"}}}}", .{client.wrapped_id});
+            const cancel = try std.fmt.allocPrint(client.allocator(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"caller disconnected\"}}}}", .{client.wrapped_id});
             try queueBytes(std.heap.page_allocator, &upstream_pending, cancel);
             _ = close(client.fd);
             releaseClient(client);
         }
-        if (polled == 0) continue;
         if ((fds[0].revents & poll_in) != 0) {
             const fd = accept(listener, null, null);
             if (fd >= 0) {
-                setNonblocking(fd) catch { _ = close(fd); continue; };
+                setNonblocking(fd) catch {
+                    _ = close(fd);
+                    continue;
+                };
                 var inserted = false;
                 for (clients.items) |*client| if (client.fd < 0) {
                     client.* = .{ .fd = fd, .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
@@ -356,12 +420,19 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
             }
             try upstream_buffer.appendSlice(std.heap.page_allocator, chunk[0..@intCast(n)]);
         }
+        if ((fds[2].revents & (poll_hup | poll_err)) != 0) {
+            try failPending(ctx, clients.items, in_fd, "upstream input closed");
+            return 1;
+        }
         if ((fds[2].revents & poll_out) != 0 and upstream_pending.items.len > 0) {
             const n = write(in_fd, upstream_pending.items.ptr, upstream_pending.items.len);
             if (n > 0) {
                 const used: usize = @intCast(n);
                 std.mem.copyForwards(u8, upstream_pending.items[0 .. upstream_pending.items.len - used], upstream_pending.items[used..]);
                 upstream_pending.items.len -= used;
+            } else if (n < 0 and errnoPtr().* != eagain and errnoPtr().* != eintr) {
+                try failPending(ctx, clients.items, in_fd, "upstream input failed");
+                return 1;
             }
         }
         for (clients.items[0..polled_client_count], 0..) |*client, i| {
@@ -379,7 +450,11 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
                 if (client.output_offset == client.output.items.len) {
                     client.output.clearRetainingCapacity();
                     client.output_offset = 0;
-                    if (client.close_after_output) { _ = close(client.fd); releaseClient(client); continue; }
+                    if (client.close_after_output) {
+                        _ = close(client.fd);
+                        releaseClient(client);
+                        continue;
+                    }
                 }
             }
             if ((fds[i + 3].revents & (poll_in | poll_hup | poll_err)) == 0) continue;
@@ -397,17 +472,20 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
                     const upstream_queue: *std.ArrayList(u8) = tuple.upstream_queue;
                     const envelope = broker.validEnvelope(ctxv.arena, line) catch {
                         try queueJson(c.allocator(), c, try rpcError(ctxv.arena, .null, -32700, "Parse error"));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     };
                     const method = get(envelope, "method") orelse {
                         const id = get(envelope, "id") orelse .null;
                         try queueJson(c.allocator(), c, try rpcError(ctxv.arena, id, -32600, "Invalid Request"));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     };
                     if (method != .string) {
                         const id = get(envelope, "id") orelse .null;
                         try queueJson(c.allocator(), c, try rpcError(ctxv.arena, id, -32600, "Invalid Request"));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     }
                     const req_id = get(envelope, "id");
                     if (std.mem.eql(u8, method.string, "notifications/cancelled")) {
@@ -427,15 +505,18 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
                     }
                     if (std.mem.eql(u8, method.string, "initialize")) {
                         try queueJson(c.allocator(), c, try response(ctxv.arena, req_id.?, tuple.init_result));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     }
                     if (std.mem.eql(u8, method.string, "ping")) {
                         try queueJson(c.allocator(), c, try response(ctxv.arena, req_id.?, .{ .object = .empty }));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     }
                     if (std.mem.eql(u8, method.string, "roots/list")) {
                         try queueJson(c.allocator(), c, try response(ctxv.arena, req_id.?, try rootsResult(ctxv)));
-                        c.close_after_output = true; return;
+                        c.close_after_output = true;
+                        return;
                     }
                     if (c.pending) {
                         try queueJson(c.allocator(), c, try rpcError(ctxv.arena, req_id.?, -32600, "one request per local connection"));
@@ -455,8 +536,7 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
                 error.PeerEof => {
                     // Write-half EOF is normal completion; retain a pending
                     // request until its response can be delivered.
-                    client.eof = true;
-                    if (!client.pending) { _ = close(client.fd); releaseClient(client); }
+                    client.finishInput();
                 },
                 else => return err,
             };
@@ -477,29 +557,26 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
                     try ctx.err.writeAll("mcp stdio: upstream sent invalid JSON-RPC\n");
                     return 1;
                 };
+                var message_ctx = ctx;
+                message_ctx.arena = line_arena.allocator();
                 if (get(msg, "method")) |method| {
                     if (method == .string and get(msg, "id") != null) {
                         const sid = get(msg, "id").?;
                         if (std.mem.eql(u8, method.string, "ping")) {
-                            try queueBytes(ctx.arena, &upstream_pending, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{try json(ctx.arena, sid)}));
+                            try queueBytes(std.heap.page_allocator, &upstream_pending, try std.fmt.allocPrint(line_arena.allocator(), "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{try json(line_arena.allocator(), sid)}));
                         } else if (std.mem.eql(u8, method.string, "roots/list")) {
-                            try queueBytes(ctx.arena, &upstream_pending, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}\n", .{ try json(ctx.arena, sid), try json(ctx.arena, try rootsResult(ctx)) }));
+                            try queueBytes(std.heap.page_allocator, &upstream_pending, try std.fmt.allocPrint(line_arena.allocator(), "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}\n", .{ try json(line_arena.allocator(), sid), try json(line_arena.allocator(), try rootsResult(message_ctx)) }));
                         } else {
-                            try queueBytes(ctx.arena, &upstream_pending, try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"method not supported\"}}}}\n", .{try json(ctx.arena, sid)}));
+                            try queueBytes(std.heap.page_allocator, &upstream_pending, try std.fmt.allocPrint(line_arena.allocator(), "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"method not supported\"}}}}\n", .{try json(line_arena.allocator(), sid)}));
                         }
                     }
                 } else if (get(msg, "id")) |sid| {
                     if (sid == .integer) for (clients.items) |*client| {
                         if (client.fd < 0 or !client.pending or client.wrapped_id != sid.integer) continue;
                         var restored = msg.object;
-                        try restored.put(ctx.arena, "id", client.original_id.?);
-                        const out = try json(ctx.arena, .{ .object = restored });
-                        queueJson(client.allocator(), client, out) catch {
-                            const cancel = try std.fmt.allocPrint(ctx.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"caller disconnected\"}}}}\n", .{client.wrapped_id});
-                            queueBytes(ctx.arena, &upstream_pending, cancel) catch {};
-                        };
-                        _ = close(client.fd);
-                        releaseClient(client);
+                        try restored.put(line_arena.allocator(), "id", client.original_id.?);
+                        const out = try json(line_arena.allocator(), .{ .object = restored });
+                        try client.finishResponse(out);
                         break;
                     };
                 }
@@ -509,6 +586,47 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
             upstream_buffer.items.len = remaining;
         }
     }
+}
+
+test "child shutdown escalates for surviving process-group descendants" {
+    var ready_pipe: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&ready_pipe));
+    const leader = fork();
+    try std.testing.expect(leader >= 0);
+    if (leader == 0) {
+        _ = close(ready_pipe[0]);
+        if (setpgid(0, 0) != 0) std.process.exit(2);
+        const descendant = fork();
+        if (descendant < 0) std.process.exit(3);
+        if (descendant == 0) {
+            const ignore: *align(1) const fn (c_int) callconv(.c) void = @ptrFromInt(1);
+            _ = signal(2, ignore);
+            _ = signal(15, ignore);
+            var ready: u8 = 1;
+            _ = write(ready_pipe[1], @ptrCast(&ready), 1);
+            _ = close(ready_pipe[1]);
+            while (true) _ = usleep(100_000);
+        }
+        _ = close(ready_pipe[1]);
+        std.process.exit(0);
+    }
+    _ = close(ready_pipe[1]);
+    defer _ = close(ready_pipe[0]);
+    var status: c_int = 0;
+    var reaped = false;
+    defer stopChildGroup(leader, &status, &reaped);
+    var ready: u8 = 0;
+    try std.testing.expectEqual(@as(isize, 1), read(ready_pipe[0], @ptrCast(&ready), 1));
+    try std.testing.expectEqual(@as(u8, 1), ready);
+    try std.testing.expectEqual(leader, waitpid(leader, &status, 0));
+    reaped = true;
+    const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    stopChildGroup(leader, &status, &reaped);
+    const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started;
+    try std.testing.expect(reaped);
+    // Both grace periods must run because the surviving descendant ignores
+    // SIGINT and SIGTERM, even though the group leader was already reaped.
+    try std.testing.expect(elapsed >= 450 * std.time.ns_per_ms);
 }
 
 test "drainLines detaches and removes records before callbacks mutate the buffer" {
@@ -686,4 +804,143 @@ test "stdio broker initializes once and routes concurrent callers by wrapped ID"
     const roots = (try broker.readLine(invocation.arena.allocator(), roots_fd, &br)).?;
     try std.testing.expect(std.mem.indexOf(u8, roots, "file:///tmp/mob%20root") != null);
     try std.testing.expect(std.mem.indexOf(u8, roots, "file:///tmp/tool-temp") != null);
+}
+
+test "queued responses survive write-half EOF until output is drained" {
+    var pair: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), socketpair(1, 1, 0, &pair));
+    defer _ = close(pair[0]);
+    var client: Client = .{ .fd = pair[1], .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .pending = true };
+    defer {
+        if (client.fd >= 0) _ = close(client.fd);
+        releaseClient(&client);
+    }
+    client.finishInput();
+    try client.finishResponse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    try std.testing.expect(client.fd >= 0);
+    try std.testing.expect(!client.pending);
+    try std.testing.expect(client.close_after_output);
+    // A local ping may produce output before EOF is observed, unlike a routed
+    // upstream result; both orderings retain the response direction.
+    client.finishInput();
+    try std.testing.expect(client.fd >= 0);
+    try writeAll(client.fd, client.output.items);
+    var bytes: [128]u8 = undefined;
+    const n = read(pair[0], &bytes, bytes.len);
+    try std.testing.expectEqualStrings(client.output.items, bytes[0..@intCast(n)]);
+    client.output_offset = client.output.items.len;
+    client.finishInput();
+    try std.testing.expectEqual(@as(c_int, -1), client.fd);
+}
+
+test "initialize reads upstream stdout and answers server requests on stdin" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    var incoming: [2]c_int = undefined;
+    var outgoing: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&incoming));
+    defer _ = close(incoming[0]);
+    defer _ = close(incoming[1]);
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&outgoing));
+    defer _ = close(outgoing[0]);
+    defer _ = close(outgoing[1]);
+    try writeAll(incoming[1], "{\"jsonrpc\":\"2.0\",\"id\":\"server\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-03-26\"}}\n");
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(std.heap.page_allocator);
+    const reply = try frameInit(invocation.ctx(&.{}, null), incoming[0], outgoing[1], &buffer);
+    try std.testing.expectEqual(@as(i64, 0), get(reply, "id").?.integer);
+    var bytes: [128]u8 = undefined;
+    const n = read(outgoing[0], &bytes, bytes.len);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":\"server\",\"result\":{}}\n", bytes[0..@intCast(n)]);
+}
+
+test "session handshake handles server requests and retains post-initialize frames" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    try invocation.env.put("M8_MOB_DIR", "/tmp/mob root/#?é");
+    try invocation.env.put("TMPDIR", "/tmp/tool-temp");
+    var incoming: [2]c_int = undefined;
+    var outgoing: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&incoming));
+    defer _ = close(incoming[0]);
+    defer _ = close(incoming[1]);
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&outgoing));
+    defer _ = close(outgoing[0]);
+    defer _ = close(outgoing[1]);
+    // Coalesced frames exercise notifications and requests during negotiation.
+    try writeAll(
+        incoming[1],
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\"}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":\"probe\",\"method\":\"ping\"}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"roots/list\"}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":\"unsupported\",\"method\":\"sampling/createMessage\"}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/after\"}\n",
+    );
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(std.heap.page_allocator);
+    const ctx = invocation.ctx(&.{}, null);
+    const result = try initializeSession(ctx, incoming[0], outgoing[1], &buffer);
+    try std.testing.expectEqualStrings("2025-03-26", get(result, "protocolVersion").?.string);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/after\"}\n", buffer.items);
+
+    var replies: std.ArrayList(u8) = .empty;
+    const a = invocation.arena.allocator();
+    const init = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+    try std.testing.expectEqualStrings("initialize", get(init, "method").?.string);
+    const capabilities = get(get(init, "params").?, "capabilities").?;
+    try std.testing.expectEqual(@as(usize, 1), capabilities.object.count());
+    try std.testing.expect(!get(get(capabilities, "roots").?, "listChanged").?.bool);
+    const ping = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+    try std.testing.expectEqualStrings("probe", get(ping, "id").?.string);
+    try std.testing.expectEqual(@as(usize, 0), get(ping, "result").?.object.count());
+    const roots = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+    try std.testing.expectEqual(@as(i64, 91), get(roots, "id").?.integer);
+    const items = get(get(roots, "result").?, "roots").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqualStrings("file:///tmp/mob%20root/%23%3F%C3%A9", get(items[0], "uri").?.string);
+    try std.testing.expectEqualStrings("file:///tmp/tool-temp", get(items[1], "uri").?.string);
+    const unsupported = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+    try std.testing.expectEqualStrings("unsupported", get(unsupported, "id").?.string);
+    try std.testing.expectEqual(@as(i64, -32601), get(get(unsupported, "error").?, "code").?.integer);
+    const initialized = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+    try std.testing.expectEqualStrings("notifications/initialized", get(initialized, "method").?.string);
+    var ready = [_]PollFd{.{ .fd = outgoing[0], .events = poll_in, .revents = 0 }};
+    try std.testing.expectEqual(@as(c_int, 0), poll(&ready, 1, 0));
+    try std.testing.expectEqual(@as(usize, 0), replies.items.len);
+}
+
+test "session handshake rejects failure without announcing initialization" {
+    const cases = .{
+        .{ "", error.UpstreamClosedDuringInitialize },
+        .{ "not json\n", error.InvalidJson },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32603,\"message\":\"failed\"}}\n", error.InitializeFailed },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"result\":{}}\n", error.InitializeFailed },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n", error.InitializeFailed },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}\n", error.InvalidInitializeResponse },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"unsupported\"}}\n", error.UnsupportedProtocolVersion },
+    };
+    inline for (cases) |case| {
+        var invocation = try @import("../../command_input_test.zig").Invocation.init();
+        defer invocation.deinit();
+        var incoming: [2]c_int = undefined;
+        var outgoing: [2]c_int = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), pipe(&incoming));
+        defer _ = close(incoming[0]);
+        try std.testing.expectEqual(@as(c_int, 0), pipe(&outgoing));
+        defer _ = close(outgoing[0]);
+        defer _ = close(outgoing[1]);
+        try writeAll(incoming[1], case[0]);
+        _ = close(incoming[1]);
+        var buffer: std.ArrayList(u8) = .empty;
+        defer buffer.deinit(std.heap.page_allocator);
+        try std.testing.expectError(case[1], initializeSession(invocation.ctx(&.{}, null), incoming[0], outgoing[1], &buffer));
+        var replies: std.ArrayList(u8) = .empty;
+        const a = invocation.arena.allocator();
+        const init = try broker.validEnvelope(a, (try broker.readLine(a, outgoing[0], &replies)).?);
+        try std.testing.expectEqualStrings("initialize", get(init, "method").?.string);
+        try std.testing.expectEqual(@as(usize, 0), replies.items.len);
+        var ready = [_]PollFd{.{ .fd = outgoing[0], .events = poll_in, .revents = 0 }};
+        try std.testing.expectEqual(@as(c_int, 0), poll(&ready, 1, 0));
+    }
 }

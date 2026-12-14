@@ -10,7 +10,6 @@ pub fn validPath(path: []const u8) bool {
     return true;
 }
 
-
 pub fn setPath(a: std.mem.Allocator, root: *std.json.ObjectMap, path: []const u8, value: std.json.Value) !void {
     if (!validPath(path)) return error.InvalidParameterPath;
     var parts = std.mem.splitScalar(u8, path, '.');
@@ -56,6 +55,19 @@ pub fn parse(a: std.mem.Allocator, base: ?[]const u8, pairs: []const Pair) !std.
 
 pub fn jsonValue(a: std.mem.Allocator, bytes: []const u8) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+}
+
+test "JSON values and recursive base updates retain JSON types" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var value = try parse(a, "{\"object\":{\"keep\":1,\"replace\":2}}", &.{});
+    try mergeObject(a, &value.object, (try jsonValue(a, "{\"object\":{\"replace\":3}}")).object);
+    try std.testing.expectEqual(@as(i64, 1), value.object.get("object").?.object.get("keep").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), value.object.get("object").?.object.get("replace").?.integer);
+    try std.testing.expectEqualStrings("quoted string", (try jsonValue(a, "\"quoted string\"")).string);
+    try std.testing.expect((try jsonValue(a, "null")) == .null);
+    try std.testing.expectError(error.SyntaxError, jsonValue(a, "not-json"));
 }
 
 test "ordered dotted updates replace conflicts and preserve later children" {

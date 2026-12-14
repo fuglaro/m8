@@ -40,6 +40,9 @@ exclude the system layer.
 `command` argv array (or `argv`) and an optional `environment` object whose
 values must all be strings. The nearest `core/services.json` entry for a
 service name wins as a whole; entries for other names merge across core layers.
+An explicit launch command replaces only configured argv, retaining its
+environment. Empty argv arguments are preserved; the executable cannot be empty.
+These entries can launch any [byte-stream service](services.md), not only MCP.
 
 ```json
 {

@@ -5,6 +5,7 @@ const api = @import("../../api.zig");
 extern "c" fn read(c_int, [*]u8, usize) isize;
 extern "c" fn write(c_int, [*]const u8, usize) isize;
 extern "c" fn close(c_int) c_int;
+extern "c" fn open([*:0]const u8, c_int, ...) c_int;
 extern "c" fn pipe(*[2]c_int) c_int;
 extern "c" fn fork() c_int;
 extern "c" fn setpgid(c_int, c_int) c_int;
@@ -86,8 +87,12 @@ fn updateProtocol(a: std.mem.Allocator, protocol_arena: *std.heap.ArenaAllocator
     return true;
 }
 fn workerMain(ctx: api.Ctx, config: anytype, comptime exchange: anytype, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8, fd: c_int) noreturn {
-    _ = close(0);
-    _ = close(1);
+    // Keep standard descriptors occupied: subprocess pipe setup may otherwise
+    // reuse 0/1 and close its own redirected stdin/stdout during spawn.
+    const null_fd = open("/dev/null", @as(c_int, 2)); // O_RDWR on supported hosts.
+    if (null_fd < 0) std.process.exit(1);
+    if (dup2(null_fd, 0) < 0 or dup2(null_fd, 1) < 0) std.process.exit(1);
+    if (null_fd > 1) _ = close(null_fd);
     _ = setpgid(0, 0);
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const a = arena.allocator();
@@ -128,7 +133,175 @@ fn readLine(a: std.mem.Allocator, buf: *std.ArrayList(u8), eof: *bool) !?[]const
     }
 }
 
-/// `exchange` is the transport's synchronous single-POST function.
+fn cleanupWorker(ctx: api.Ctx, config: anytype, comptime exchange: anytype, session: []const u8, protocol: ?[]const u8) void {
+    if (!@hasField(@TypeOf(config), "method")) return;
+    var pipefd: [2]c_int = undefined;
+    if (pipe(&pipefd) != 0) return;
+    const pid = fork();
+    if (pid < 0) { _ = close(pipefd[0]); _ = close(pipefd[1]); return; }
+    if (pid == 0) {
+        _ = close(pipefd[0]);
+        var cleanup_config = config;
+        cleanup_config.method = "DELETE";
+        workerMain(ctx, cleanup_config, exchange, "", session, protocol, pipefd[1]);
+    }
+    _ = close(pipefd[1]);
+    _ = setpgid(pid, pid);
+    const deadline = nowNs(ctx.io) + @as(i96, config.timeout) * std.time.ns_per_s;
+    var done = false;
+    while (!done and !wasInterrupted()) {
+        const remaining = deadline - nowNs(ctx.io);
+        if (remaining <= 0) break;
+        const ms: c_int = @intCast(@max(1, @min(50, @divTrunc(remaining, std.time.ns_per_ms))));
+        var pfd = PollFd{ .fd = pipefd[0], .events = poll_in, .revents = 0 };
+        _ = poll(@ptrCast(&pfd), 1, ms);
+        if (pfd.revents & (poll_in | poll_hup | poll_err) != 0) {
+            var chunk: [4096]u8 = undefined;
+            const n = read(pipefd[0], &chunk, chunk.len);
+            if (n == 0) done = true;
+        }
+    }
+    if (!done) { _ = kill(-pid, sigkill); _ = kill(pid, sigkill); }
+    _ = close(pipefd[0]);
+    var status: c_int = 0;
+    while (waitpid(pid, &status, 0) < 0) {}
+}
+
+const LifecycleInput = struct { allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), eof: *bool };
+
+// A lifecycle exchange is bounded like ordinary jobs, but owned by the driver.
+// Its result stays private during recovery; worker events still reach the broker.
+fn lifecycleExchange(ctx: api.Ctx, config: anytype, comptime exchange: anytype, a: std.mem.Allocator, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8, incoming: ?LifecycleInput) !std.json.Value {
+    var init_pipe: [2]c_int = undefined;
+    if (pipe(&init_pipe) != 0) return error.PipeFailed;
+    const init_pid = fork();
+    if (init_pid < 0) { _ = close(init_pipe[0]); _ = close(init_pipe[1]); return error.ForkFailed; }
+    if (init_pid == 0) { _ = close(init_pipe[0]); workerMain(ctx, config, exchange, payload, session, protocol, init_pipe[1]); }
+    _ = close(init_pipe[1]);
+    _ = setpgid(init_pid, init_pid);
+    var reaped = false;
+    defer {
+        _ = close(init_pipe[0]);
+        if (!reaped) {
+            _ = kill(-init_pid, sigkill); _ = kill(init_pid, sigkill);
+            var status: c_int = 0;
+            while (waitpid(init_pid, &status, 0) < 0) {}
+        }
+    }
+    var init_wire: std.ArrayList(u8) = .empty;
+    var init_final: ?[]const u8 = null;
+    const init_deadline = nowNs(ctx.io) + @as(i96, config.timeout) * std.time.ns_per_s;
+    var init_done = false;
+    while (!init_done and !wasInterrupted()) {
+        const remaining = init_deadline - nowNs(ctx.io);
+        if (remaining <= 0) break;
+        const ms: c_int = @intCast(@max(1, @min(50, @divTrunc(remaining, std.time.ns_per_ms))));
+        var pfds = [_]PollFd{
+            .{ .fd = init_pipe[0], .events = poll_in, .revents = 0 },
+            .{ .fd = if (incoming) |in| (if (in.eof.*) -1 else 0) else -1, .events = poll_in, .revents = 0 },
+        };
+        _ = poll(&pfds, pfds.len, ms);
+        if (pfds[1].revents & (poll_in | poll_hup | poll_err) != 0) {
+            const in = incoming.?;
+            var chunk: [8192]u8 = undefined;
+            const n = read(0, &chunk, chunk.len);
+            if (n == 0) in.eof.* = true else if (n > 0) try in.buffer.appendSlice(in.allocator, chunk[0..@intCast(n)]);
+            // The broker may answer a server ping/roots request during the
+            // lifecycle. Forward responses, but hold new calls until initialized.
+            var held: std.ArrayList(u8) = .empty;
+            while (try nextBuffered(a, in.buffer, false)) |line| {
+                const value = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch .null;
+                if (get(value, "method") == null and get(value, "id") != null) {
+                    _ = lifecycleExchange(ctx, config, exchange, a, line, session, protocol, null) catch {};
+                } else { try held.appendSlice(in.allocator, line); try held.append(in.allocator, '\n'); }
+            }
+            try held.appendSlice(in.allocator, in.buffer.items);
+            in.buffer.* = held;
+        }
+        if (pfds[0].revents & (poll_in | poll_hup | poll_err) != 0) {
+            var chunk: [8192]u8 = undefined;
+            const n = read(init_pipe[0], &chunk, chunk.len);
+            if (n == 0) { init_done = true; try consumeWorker(a, &init_wire, &init_final, "", true); }
+            else if (n > 0) try consumeWorker(a, &init_wire, &init_final, chunk[0..@intCast(n)], false);
+        }
+    }
+    if (!init_done) { _ = kill(-init_pid, sigkill); _ = kill(init_pid, sigkill); }
+    var init_status: c_int = 0;
+    while (waitpid(init_pid, &init_status, 0) < 0) {}
+    reaped = true;
+    if (!init_done) return if (wasInterrupted()) error.Interrupted else error.InitTimeout;
+    const final = init_final orelse return error.InvalidInitReply;
+    const message = try std.json.parseFromSliceLeaky(std.json.Value, a, final, .{});
+    if (get(message, "error")) |failure| {
+        // Worker failures contain only Zig error names, never HTTP bodies or
+        // configuration. Keep the transport cause visible at this boundary.
+        if (failure == .string) {
+            try ctx.err.print("mcp HTTP lifecycle exchange: {s}\n", .{failure.string});
+            try ctx.err.flush();
+        }
+        return error.InitializationFailed;
+    }
+    return message;
+}
+
+fn applyInitialization(a: std.mem.Allocator, message: std.json.Value, session_arena: *std.heap.ArenaAllocator, session: *?[]const u8, protocol_arena: *std.heap.ArenaAllocator, protocol: *?[]const u8) ![]const u8 {
+    if (get(message, "session")) |s| { if (s == .string) try setMetadata(session_arena, session, s.string); }
+    const body = get(message, "body") orelse return error.InvalidInitReply;
+    if (body != .string) return error.InvalidInitReply;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body.string, .{});
+    const id = get(parsed, "id") orelse return error.InvalidInitReply;
+    if (id != .integer or id.integer != 0 or get(parsed, "error") != null) return error.InvalidInitReply;
+    if (!(try updateProtocol(a, protocol_arena, body.string, protocol))) return error.InvalidInitReply;
+    return body.string;
+}
+
+// Capability objects are unordered; recovery must preserve the broker's
+// advertised profile, not the spelling of the server's JSON.
+fn sameValue(lhs: std.json.Value, rhs: std.json.Value) bool {
+    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
+    return switch (lhs) {
+        .null => true,
+        .bool => |v| v == rhs.bool,
+        .integer => |v| v == rhs.integer,
+        .float => |v| v == rhs.float,
+        .number_string => |v| std.mem.eql(u8, v, rhs.number_string),
+        .string => |v| std.mem.eql(u8, v, rhs.string),
+        .array => |v| blk: {
+            if (v.items.len != rhs.array.items.len) break :blk false;
+            for (v.items, rhs.array.items) |x, y| if (!sameValue(x, y)) break :blk false;
+            break :blk true;
+        },
+        .object => |v| blk: {
+            if (v.count() != rhs.object.count()) break :blk false;
+            var it = v.iterator();
+            while (it.next()) |entry| if (!sameValue(entry.value_ptr.*, rhs.object.get(entry.key_ptr.*) orelse break :blk false)) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
+test "recovery profile compares unordered capabilities and ignores server identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try initializationProfile(a, "{\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{\"subscribe\":false}},\"serverInfo\":{\"name\":\"old\"}}}");
+    const reordered = try initializationProfile(a, "{\"result\":{\"serverInfo\":{\"name\":\"new\"},\"capabilities\":{\"resources\":{\"subscribe\":false},\"tools\":{}},\"protocolVersion\":\"2025-03-26\"}}");
+    const changed = try initializationProfile(a, "{\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}");
+    try std.testing.expect(sameProfile(first, reordered));
+    try std.testing.expect(!sameProfile(first, changed));
+}
+
+fn initializationProfile(a: std.mem.Allocator, body: []const u8) !std.json.Value {
+    const message = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    return get(message, "result") orelse error.InvalidInitReply;
+}
+
+fn sameProfile(lhs: std.json.Value, rhs: std.json.Value) bool {
+    return sameValue(get(lhs, "protocolVersion") orelse .null, get(rhs, "protocolVersion") orelse .null) and
+        sameValue(get(lhs, "capabilities") orelse .null, get(rhs, "capabilities") orelse .null);
+}
+
+/// `exchange` handles one HTTP method synchronously; cleanup uses the same exchange with DELETE.
 pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
     const old_int = signal(sigint, onInterrupt);
     const old_term = signal(sigterm, onInterrupt);
@@ -146,45 +319,10 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
     defer session_arena.deinit();
     var protocol_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer protocol_arena.deinit();
-    var init_pipe: [2]c_int = undefined;
-    if (pipe(&init_pipe) != 0) return error.PipeFailed;
-    const init_pid = fork();
-    if (init_pid < 0) { _ = close(init_pipe[0]); _ = close(init_pipe[1]); return error.ForkFailed; }
-    if (init_pid == 0) { _ = close(init_pipe[0]); workerMain(ctx, config, exchange, init_line, null, null, init_pipe[1]); }
-    _ = close(init_pipe[1]);
-    _ = setpgid(init_pid, init_pid);
-    var init_wire: std.ArrayList(u8) = .empty;
-    var init_final: ?[]const u8 = null;
-    const init_deadline = nowNs(ctx.io) + @as(i96, config.timeout) * std.time.ns_per_s;
-    var init_done = false;
-    while (!init_done and !wasInterrupted()) {
-        const remaining = init_deadline - nowNs(ctx.io);
-        if (remaining <= 0) break;
-        const ms: c_int = @intCast(@max(1, @min(50, @divTrunc(remaining, std.time.ns_per_ms))));
-        var pfd = PollFd{ .fd = init_pipe[0], .events = poll_in, .revents = 0 };
-        _ = poll(@ptrCast(&pfd), 1, ms);
-        if (pfd.revents & (poll_in | poll_hup | poll_err) != 0) {
-            var chunk: [8192]u8 = undefined;
-            const n = read(init_pipe[0], &chunk, chunk.len);
-            if (n == 0) { init_done = true; try consumeWorker(a, &init_wire, &init_final, "", true); }
-            else if (n > 0) try consumeWorker(a, &init_wire, &init_final, chunk[0..@intCast(n)], false);
-        }
-    }
-    if (!init_done) { _ = kill(-init_pid, sigkill); _ = kill(init_pid, sigkill); }
-    _ = close(init_pipe[0]);
-    var init_status: c_int = 0;
-    _ = waitpid(init_pid, &init_status, 0);
-    if (!init_done) return if (wasInterrupted()) error.Interrupted else error.InitTimeout;
-    const init_line_result = init_final orelse return error.InvalidInitReply;
-    const init_message = try std.json.parseFromSliceLeaky(std.json.Value, a, init_line_result, .{});
-    if (get(init_message, "error") != null) return error.InitializationFailed;
-    if (get(init_message, "session")) |s| { if (s == .string) try setMetadata(&session_arena, &session, s.string); }
-    if (get(init_message, "protocol")) |p| { if (p == .string) try setMetadata(&protocol_arena, &protocol, p.string); }
-    const init_body_value = get(init_message, "body") orelse return error.InvalidInitReply;
-    if (init_body_value != .string) return error.InvalidInitReply;
-    const init_body = init_body_value.string;
-    if (!(try updateProtocol(a, &protocol_arena, init_body, &protocol))) return error.InvalidInitReply;
-    if (init_body.len != 0) { try writeAll(1, init_body); try writeAll(1, "\n"); }
+    const init_message = try lifecycleExchange(ctx, config, exchange, a, init_line, null, null, .{ .allocator = a, .buffer = &input, .eof = &eof });
+    const init_body = try applyInitialization(a, init_message, &session_arena, &session, &protocol_arena, &protocol);
+    const initial_profile = try initializationProfile(a, init_body);
+    try writeAll(1, init_body); try writeAll(1, "\n");
 
     var jobs: std.ArrayList(Job) = .empty;
     defer {
@@ -197,6 +335,7 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
     var pfds: std.ArrayList(PollFd) = .empty;
     try inbuf.appendSlice(a, input.items);
     input.clearRetainingCapacity();
+    var unavailable = false;
     while (!wasInterrupted()) {
         // An initialized notification is a POST barrier before normal calls.
         while (true) {
@@ -207,6 +346,11 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
             const line = next_line;
             if (line.len == 0) continue;
             const id = idJson(line_arena.allocator(), line);
+            if (unavailable) {
+                if (id) |rid| { try writeAll(1, try rpcFailure(line_arena.allocator(), rid, "session recovery failed")); try writeAll(1, "\n"); }
+                line_arena.deinit(); line_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                continue;
+            }
             var pipefd: [2]c_int = undefined;
             if (pipe(&pipefd) != 0) return error.PipeFailed;
             const pid = fork();
@@ -229,6 +373,7 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
             const n = read(0, &chunk, chunk.len);
             if (n == 0) eof = true else if (n > 0) try inbuf.appendSlice(a, chunk[0..@intCast(n)]);
         }
+        var recover_session = false;
         var i = jobs.items.len;
         while (i > 0) {
             i -= 1;
@@ -250,6 +395,14 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
             _ = close(j.fd);
             var status: c_int = 0;
             while (waitpid(j.pid, &status, 0) < 0) {}
+            if (!j.expired and session != null) {
+                if (j.final) |final_line| {
+                    const wire = std.json.parseFromSliceLeaky(std.json.Value, j.arena.allocator(), final_line, .{}) catch .null;
+                    if (get(wire, "error")) |err| {
+                        recover_session = err == .string and std.mem.eql(u8, err.string, "SessionExpired");
+                    }
+                }
+            }
             if (j.id_json) |rid| {
                 if (j.expired) {
                     try writeAll(1, try rpcFailure(j.arena.allocator(), rid, "timeout")); try writeAll(1, "\n");
@@ -271,18 +424,52 @@ pub fn run(ctx: api.Ctx, config: anytype, comptime exchange: anytype) !u8 {
             } else if (!j.expired) {
                 if (j.final) |final_line| {
                     if (std.json.parseFromSliceLeaky(std.json.Value, j.arena.allocator(), final_line, .{})) |wire| {
-                        if (get(wire, "error")) |_| { if (j.barrier) { j.arena.deinit(); return error.InitializedNotificationFailed; } }
+                        if (get(wire, "error")) |_| { if (j.barrier and !recover_session) { j.arena.deinit(); return error.InitializedNotificationFailed; } }
                         if (get(wire, "session")) |s| { if (s == .string) try setMetadata(&session_arena, &session, s.string); }
                         if (get(wire, "protocol")) |p| { if (p == .string) try setMetadata(&protocol_arena, &protocol, p.string); }
-                    } else |_| { if (j.barrier) { j.arena.deinit(); return error.InitializedNotificationFailed; } }
-                } else if (j.barrier) { j.arena.deinit(); return error.InitializedNotificationFailed; }
-            } else if (j.barrier) { j.arena.deinit(); return error.InitializedNotificationFailed; }
+                    } else |_| { if (j.barrier and !recover_session) { j.arena.deinit(); return error.InitializedNotificationFailed; } }
+                } else if (j.barrier and !recover_session) { j.arena.deinit(); return error.InitializedNotificationFailed; }
+            } else if (j.barrier and !recover_session) { j.arena.deinit(); return error.InitializedNotificationFailed; }
             j.arena.deinit();
+            if (recover_session) break;
+        }
+        if (recover_session) {
+            // All old-generation work is uncertain. Stop and fail it before
+            // changing metadata so neither stale replies nor recovery storms survive.
+            for (jobs.items) |j| { _ = kill(-j.pid, sigkill); _ = kill(j.pid, sigkill); }
+            for (jobs.items) |*j| {
+                var status: c_int = 0; _ = waitpid(j.pid, &status, 0); _ = close(j.fd);
+                if (j.id_json) |rid| { try writeAll(1, try rpcFailure(j.arena.allocator(), rid, "SessionExpired")); try writeAll(1, "\n"); }
+                j.arena.deinit();
+            }
+            jobs.clearRetainingCapacity();
+            session = null;
+            protocol = null;
+            var recovery_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer recovery_arena.deinit();
+            const ra = recovery_arena.allocator();
+            const recovered = recovery: {
+                const message = lifecycleExchange(ctx, config, exchange, ra, init_line, null, null, .{ .allocator = a, .buffer = &inbuf, .eof = &eof }) catch break :recovery false;
+                const body = applyInitialization(ra, message, &session_arena, &session, &protocol_arena, &protocol) catch break :recovery false;
+                const profile = initializationProfile(ra, body) catch break :recovery false;
+                if (!sameProfile(initial_profile, profile)) break :recovery false;
+                _ = lifecycleExchange(ctx, config, exchange, ra, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", session, protocol, .{ .allocator = a, .buffer = &inbuf, .eof = &eof }) catch break :recovery false;
+                break :recovery true;
+            };
+            if (!recovered) {
+                if (session) |sid| cleanupWorker(ctx, config, exchange, sid, protocol);
+                session = null; protocol = null; unavailable = true;
+            }
         }
     }
     for (jobs.items) |j| { _ = kill(-j.pid, sigkill); _ = kill(j.pid, sigkill); }
     for (jobs.items) |*j| { var status: c_int = 0; _ = waitpid(j.pid, &status, 0); _ = close(j.fd); j.arena.deinit(); }
     jobs.clearRetainingCapacity();
+    if (session) |sid| if (eof or wasInterrupted()) {
+        const interrupted_before_cleanup = interrupted.swap(false, .acq_rel);
+        cleanupWorker(ctx, config, exchange, sid, protocol);
+        if (interrupted_before_cleanup) interrupted.store(true, .release);
+    };
     return if (wasInterrupted()) 130 else 0;
 }
 
@@ -301,8 +488,32 @@ fn nextBuffered(a: std.mem.Allocator, buf: *std.ArrayList(u8), eof: bool) !?[]co
 const TestReply = struct { body: []const u8, session: ?[]const u8 = null, protocol: ?[]const u8 = null };
 extern "c" fn dup2(c_int, c_int) c_int;
 extern "c" fn usleep(c_uint) c_int;
-const TestConfig = struct { timeout: u32, event_fd: c_int = -1 };
-fn fakeExchange(_: api.Ctx, config: anytype, payload: []const u8, _: ?[]const u8, _: ?[]const u8) !TestReply {
+const TestConfig = struct { timeout: u32, method: []const u8 = "POST", event_fd: c_int = -1, cleanup_fd: c_int = -1 };
+fn fakeExchange(_: api.Ctx, config: anytype, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8) !TestReply {
+    if (@hasField(@TypeOf(config), "method") and std.mem.eql(u8, config.method, "DELETE")) {
+        if (!std.mem.eql(u8, session orelse "", "test-session") or !std.mem.eql(u8, protocol orelse "", "test-version")) {
+            try writeAll(config.cleanup_fd, "bad-delete-metadata\n");
+            return error.MissingDeleteMetadata;
+        }
+        try writeAll(config.cleanup_fd, "DELETE test-session test-version\n");
+        return .{ .body = "" };
+    }
+    if (std.mem.indexOf(u8, payload, "notifications/cancelled") != null) {
+        try writeAll(config.event_fd, "{\"event\":\"cancelled-forwarded\"}\n");
+        return .{ .body = "" };
+    }
+    if (std.mem.indexOf(u8, payload, "\"id\":5") != null) {
+        try writeAll(config.event_fd, "{\"event\":\"lost-exchange-attempt\"}\n");
+        return error.SimulatedLostResponse;
+    }
+    if (std.mem.indexOf(u8, payload, "\"id\":6") != null) {
+        try writeAll(config.event_fd, "{\"event\":\"auth-failure-attempt\"}\n");
+        return error.AuthFailure;
+    }
+    if (std.mem.indexOf(u8, payload, "\"id\":7") != null) {
+        try writeAll(config.event_fd, "{\"event\":\"session-expiry-attempt\"}\n");
+        return error.SessionExpired;
+    }
     if (std.mem.indexOf(u8, payload, "\"method\":\"initialize\"") != null)
         return .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"test-version\"}}", .session = "test-session" };
     if (std.mem.indexOf(u8, payload, "\"id\":1") != null) { _ = usleep(150_000); return .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}" }; }
@@ -321,8 +532,10 @@ test "run multiplexes workers, honors initialized barrier, and times out a reque
     defer invocation.deinit();
     var input_pipe: [2]c_int = undefined;
     var output_pipe: [2]c_int = undefined;
+    var marker_pipe: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), pipe(&input_pipe));
     try std.testing.expectEqual(@as(c_int, 0), pipe(&output_pipe));
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&marker_pipe));
     const child = fork();
     try std.testing.expect(child >= 0);
     if (child == 0) {
@@ -330,12 +543,17 @@ test "run multiplexes workers, honors initialized barrier, and times out a reque
         _ = dup2(output_pipe[1], 1);
         _ = close(input_pipe[0]); _ = close(input_pipe[1]);
         _ = close(output_pipe[0]); _ = close(output_pipe[1]);
-        const code = run(invocation.ctx(&.{}, null), TestConfig{ .timeout = 1 }, fakeExchange) catch 99;
+        _ = close(marker_pipe[0]);
+        const code = run(invocation.ctx(&.{}, null), TestConfig{ .timeout = 1, .cleanup_fd = marker_pipe[1] }, fakeExchange) catch 99;
         std.process.exit(code);
     }
-    _ = close(input_pipe[0]); _ = close(output_pipe[1]);
+    _ = close(input_pipe[0]); _ = close(output_pipe[1]); _ = close(marker_pipe[1]);
     try writeAll(input_pipe[1], "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"server\",\"result\":{}}\n");
+    try writeAll(input_pipe[1], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":4}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\"}\n");
     _ = usleep(1_200_000);
+    try writeAll(input_pipe[1], "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}\n");
+    _ = usleep(150_000);
+    _ = kill(child, sigint);
     _ = close(input_pipe[1]);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -345,6 +563,11 @@ test "run multiplexes workers, honors initialized barrier, and times out a reque
     _ = close(output_pipe[0]);
     var status: c_int = 0;
     _ = waitpid(child, &status, 0);
+    try std.testing.expectEqual(@as(c_int, 130), status >> 8);
+    var marker: [128]u8 = undefined;
+    const marker_len = read(marker_pipe[0], &marker, marker.len);
+    _ = close(marker_pipe[0]);
+    try std.testing.expectEqualStrings("DELETE test-session test-version\n", marker[0..@intCast(marker_len)]);
     const text = output.items;
     const p1 = std.mem.indexOf(u8, text, "\"id\":1") orelse return error.MissingId1;
     const p2 = std.mem.indexOf(u8, text, "\"id\":2") orelse return error.MissingId2;
@@ -352,6 +575,18 @@ test "run multiplexes workers, honors initialized barrier, and times out a reque
     try std.testing.expect(p2 < p1);
     try std.testing.expect(event_at < p2);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"id\":3,\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"id\":5,\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "cancelled-forwarded") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "lost-exchange-attempt"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"id\":6,\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "HTTP request failed: AuthFailure") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "auth-failure-attempt"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"id\":7,\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "HTTP request failed: SessionExpired") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "session-expiry-attempt"));
     try std.testing.expect(std.mem.indexOf(u8, text, "\"id\":0,\"result\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "SHOULD_NOT_FORWARD") == null);
 }
+
+test { _ = @import("http_recovery_test.zig"); }
+test { _ = @import("http_spawn_test.zig"); }

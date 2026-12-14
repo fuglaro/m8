@@ -47,11 +47,10 @@ where. Symlink `m8-cat` to a binary that holds `cat` and
 it *is* `m8-cat`, the way busybox is: same output, same
 status.
 
-The MCP Streamable HTTP adapter uses the standard-library HTTP client and does
-not require curl in either build. It is separate from `url-provider` below:
-`-Dno-curl-dep` selects that provider's transport and is not needed for MCP.
-The default url-provider uses curl; with `-Dno-curl-dep=true`, that provider
-uses Zig's standard-library HTTP client instead.
+The MCP Streamable HTTP adapter and `url-provider` use curl by default.
+`-Dno-curl-dep=true` selects Zig's standard-library HTTP client for both.
+Built apart, that client and its TLS support belong to `m8-mcp` and
+`m8-url-provider`, not to the protocol-blind `m8-service`.
 
 The service and MCP commands use POSIX socket/process interfaces and are linked
 against the system libc; the monolithic executable also carries those links
@@ -87,8 +86,8 @@ builds the toy provider apart, as below.
 not linked: the default url-provider does not carry the standard-library HTTP
 client, and the self-contained build does not carry the curl launcher. The
 latter is larger because TLS and certificate validation have to live somewhere,
-but only the url command pays for them when built apart. MCP's HTTP adapter is
-separate and uses the standard-library HTTP client in either build.
+but only commands that use it pay for it when built apart. MCP's HTTP adapter
+makes the same transport choice independently inside `m8-mcp`.
 
 The wire formats are a build-time choice too:
 
@@ -181,3 +180,12 @@ zig build \
   * Empty, `.` and `..` components and trailing slashes are rejected.
   * The project directory name must be one component.
 * `M8_ST8_*` environment names do not depend on the configured layout.
+
+
+## MCP runtime acceptance
+
+* [MCP acceptance checks](mcp.md#acceptance-checks) describe the local fixture matrix.
+* `sh tests/mcp_acceptance.sh` checks both HTTP backends and command layouts.
+* Run it on unrestricted Linux and macOS with the supported Zig toolchain.
+* Its socket preflight fails on restricted runners; offline checks remain
+  available separately without claiming live transport coverage.

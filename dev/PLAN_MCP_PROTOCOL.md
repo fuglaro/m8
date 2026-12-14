@@ -80,6 +80,36 @@ Coordinate this module's ownership with the transport worker before editing.
 
 ## Acceptance
 
+### Verification in this review
+
+* `zig build` passed after the protocol/process edits.
+* `python3 tests/mcp_protocol.py "$PWD/zig-out/bin/m8-mcp" -v` passed all 7
+  offline CLI tests against the existing split binary. The same 7 tests passed
+  against `zig-out/bin/m8`.
+* The CLI matrix checks ordered stdin JSON updates, malformed parameters,
+  subprocess failure status/stderr, mismatched IDs, missing/malformed/trailing
+  responses, JSON-RPC errors versus raw `isError` results, malformed and unknown
+  tool content, successful tool verdicts, mixed text/image/resource/structured
+  tool errors, generated-definition execution through `m8 call --no-wrap`, and
+  descendant termination after the process-group leader exits.
+* Media tests checked decoded PNG bytes and used temporary directories. The
+  generated-definition test executes the emitted connection command unchanged.
+* `python3 -m py_compile tests/mcp_protocol.py` passed.
+* `zig fmt`, Python bytecode compilation, and `git diff --check` passed for the
+  owned source, test, and plan files.
+* The focused project test command exited zero but emitted no summary. Standalone
+  testing of `tools.zig` cannot resolve imports outside its module root.
+
+### Remaining verification / acceptance gaps
+
+* Coordinator verification: the full suite passes in both HTTP builds (644/655
+  and 641/655 passed; 11 and 14 environment skips respectively).
+* Additional response stress/EOF cases, broader faithful-schema fixtures, and
+  the full session/broker acceptance matrix remain to be checked.
+* Session, broker routing/cancellation and initialization acceptance are outside
+  this edit scope. Coordinate those checks with the stdio/broker owner; see the
+  session/broker gaps reported separately.
+
 * Ordered params, stdin values, strings/objects/null, conflicts and malformed input.
 * Correct ID/method/envelope; raw result versus error; EOF and subprocess errors.
 * Initialization failure and exactly one initialization across multiple callers.
@@ -90,3 +120,48 @@ Coordinate this module's ownership with the transport worker before editing.
 * Mixed text/structured/media/reference results, tool errors with preserved content,
   malformed result content and unknown content types without false success.
 * No implicit media viewing, installation, prompts, sampling or elicitation support.
+
+### Coordinator session review
+
+* Corrected reversed initialization pipe descriptors and added a pipe-based
+  ping/initialize regression test.
+* Routed responses remain queued until drained; write-half EOF does not discard
+  a queued local response. An unnamed-socket regression covers both orderings.
+* Persistent buffers use consistent allocators; per-message session replies do
+  not accumulate serialized JSON in the service-lifetime arena.
+* The named-socket concurrent-caller test is present but skips on this runner.
+  Duplicate IDs, reversed/late replies and actual cancellation delivery are not
+  runtime-verified here. Do not treat socketpair tests as full broker acceptance.
+
+### Offline acceptance follow-up
+
+* The shared initialization handshake has direct pipe-based success/failure checks.
+  * Success checks advertised capabilities, ignored notifications, numeric/string
+    server IDs, ping, roots URI encoding and unsupported sampling requests.
+  * Frames following the initialization response remain available for routing.
+  * EOF, invalid JSON, initialization errors, mismatched IDs, missing version and
+    unsupported version fail without sending `notifications/initialized`.
+* `tests/mcp_protocol.py` has 9 offline CLI cases.
+  * Flat scalar/enum/constraint/array schemas expand; nested schemas fall back to
+    an arguments object while retaining their original constraints.
+  * The generated flat-schema command executes through `call --no-wrap`.
+  * Large IO sends 1.3 MB of params and validates the echoed params plus a
+    1.05 MB response field while draining 1.97 MB of separate stderr.
+* Current full suites: 646 passed / 11 skipped and 643 passed / 14 skipped
+  (657 total), for default and no-curl respectively.
+* All 9 CLI cases pass through the rebuilt monolithic binary, rebuilt split
+  launcher and rebuilt direct split MCP binary; Python compilation passes.
+* These checks do not establish exactly-once initialization across real callers,
+  post-initialization server-request handling, late-response routing or broker
+  duplex backpressure. The named-socket acceptance gap remains open.
+
+### Prepared live broker acceptance
+
+* `tests/mcp_session.py` and its deterministic stdio peer cover shared startup,
+  duplicate numeric/string IDs with reversed replies, half-close/full disconnect,
+  wrapped cancellation IDs, late-response discard, server requests, visible raw
+  upstream errors/helper failures and a large request/response.
+* The fixture self-check passes; the live suite skips on denied Unix binds here.
+  These assertions are prepared, not runtime-verified broker acceptance.
+* `tests/mcp_acceptance.sh` runs the matrix on unrestricted Linux/macOS across
+  monolithic/split layouts and both HTTP branches; denied binds are fatal there.

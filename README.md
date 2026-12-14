@@ -172,6 +172,7 @@ model. The chat is the save file, and forking it forks the world.
   person.
 * [Shields](docs/shields.md) — what a tool runs inside, and why it cannot widen.
 * [Configs](docs/configs.md) — layers, mobs, chats, models and the environment.
+* [Local services](docs/services.md) — protocol-blind byte streams, startup and process lifetime.
 * [MCP](docs/mcp.md) — one-shot clients, multiplexed stdio and Streamable HTTP
   service adapters, configuration, generated tool wrappers and known limits.
 * [MCP resource example](docs/examples/mcp-resource.md) — compose a resource reader from requests.

@@ -47,23 +47,34 @@ extern "c" fn usleep(c_uint) c_int;
 
 const interrupted_error = error.Interrupted;
 var interrupt_flag: std.atomic.Value(bool) = .init(false);
-fn onInterrupt(_: c_int) callconv(.c) void { interrupt_flag.store(true, .seq_cst); }
+fn onInterrupt(_: c_int) callconv(.c) void {
+    interrupt_flag.store(true, .seq_cst);
+}
 const wait_nohang: c_int = 1;
+fn groupExists(pid: c_int) bool {
+    if (kill(-pid, 0) == 0) return true;
+    return std.c.errno(@as(c_int, -1)) != .SRCH;
+}
 fn stopChildGroup(pid: c_int, status: *c_int) void {
-    _ = kill(-pid, 2);
     var reaped = false;
-    for (0..10) |_| {
-        if (waitpid(pid, status, wait_nohang) == pid) { reaped = true; break; }
-        _ = usleep(25_000);
-    }
-    if (!reaped) {
-        _ = kill(-pid, 15);
+    for ([_]c_int{ 2, 15 }) |sig| {
+        _ = kill(-pid, sig);
         for (0..10) |_| {
-            if (waitpid(pid, status, wait_nohang) == pid) { reaped = true; break; }
+            if (!reaped) {
+                const result = waitpid(pid, status, wait_nohang);
+                if (result == pid or (result < 0 and std.c.errno(@as(c_int, -1)) == .CHILD)) reaped = true;
+            }
+            if (!groupExists(pid)) {
+                if (reaped) return;
+                break;
+            }
             _ = usleep(25_000);
         }
     }
-    if (!reaped) { _ = kill(-pid, 9); _ = waitpid(pid, status, 0); }
+    _ = kill(-pid, 9);
+    if (!reaped) {
+        while (waitpid(pid, status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
+    }
 }
 
 const poll_in: i16 = 1;
@@ -79,12 +90,21 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     const old_int = signal(2, @intFromPtr(&onInterrupt));
     if (old_int == std.math.maxInt(usize)) return error.SignalSetup;
     const old_term = signal(15, @intFromPtr(&onInterrupt));
-    if (old_term == std.math.maxInt(usize)) { _ = signal(2, old_int); return error.SignalSetup; }
+    if (old_term == std.math.maxInt(usize)) {
+        _ = signal(2, old_int);
+        return error.SignalSetup;
+    }
     const old_pipe = signal(13, 1);
     if (old_pipe == std.math.maxInt(usize)) {
-        _ = signal(2, old_int); _ = signal(15, old_term); return error.SignalSetup;
+        _ = signal(2, old_int);
+        _ = signal(15, old_term);
+        return error.SignalSetup;
     }
-    defer { _ = signal(2, old_int); _ = signal(15, old_term); _ = signal(13, old_pipe); }
+    defer {
+        _ = signal(2, old_int);
+        _ = signal(15, old_term);
+        _ = signal(13, old_pipe);
+    }
     var child = try std.process.spawn(ctx.io, .{
         .argv = argv,
         .pgid = 0,
@@ -94,7 +114,11 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
         .stderr = .pipe,
     });
     var reaped = false;
-    defer if (!reaped) child.kill(ctx.io);
+    const pid: c_int = @intCast(child.id orelse return error.MissingChildId);
+    defer if (!reaped) {
+        var wait_status: c_int = 0;
+        stopChildGroup(pid, &wait_status);
+    };
     const input = child.stdin orelse return error.MissingPipe;
     const output_file = child.stdout orelse return error.MissingPipe;
     const error_file = child.stderr orelse return error.MissingPipe;
@@ -112,7 +136,6 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     var buffer: [16 * 1024]u8 = undefined;
     while (input_open or output_open or error_open) {
         if (interrupt_flag.load(.seq_cst)) {
-            const pid: c_int = @intCast(child.id orelse return interrupted_error);
             var wait_status: c_int = 0;
             stopChildGroup(pid, &wait_status);
             reaped = true;
@@ -162,7 +185,10 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     }
     const term = try child.wait(ctx.io);
     reaped = true;
-    const status: u8 = switch (term) { .exited => |code| @intCast(@min(code, 255)), else => 1 };
+    const status: u8 = switch (term) {
+        .exited => |code| @intCast(@min(code, 255)),
+        else => 1,
+    };
     return .{ .response = output.items, .stderr = diagnostics.items, .status = status };
 }
 
@@ -238,7 +264,9 @@ fn jsonOut(ctx: api.Ctx, value: std.json.Value) !void {
     try ctx.out.writeAll(try std.json.Stringify.valueAlloc(ctx.arena, value, .{}));
     try ctx.out.writeByte('\n');
 }
-fn get(v: std.json.Value, key: []const u8) ?std.json.Value { return if (v == .object) v.object.get(key) else null; }
+fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
+    return if (v == .object) v.object.get(key) else null;
+}
 
 const Invocation = struct { ctx: api.Ctx, argv: []const []const u8 };
 fn toolsInvoke(raw: *anyopaque, method: []const u8, p: std.json.Value) anyerror!std.json.Value {
@@ -300,7 +328,7 @@ fn saveEmbedded(ctx: api.Ctx, mime: []const u8, encoded: []const u8) ![]const u8
         try std.fs.path.join(ctx.arena, &.{ dir, filename })
     else
         try std.fs.path.join(ctx.arena, &.{ try std.process.currentPathAlloc(ctx.io, ctx.arena), dir, filename });
-    const file = try std.Io.Dir.createFileAbsolute(ctx.io, path, .{ .exclusive = true, .permissions = @enumFromInt(0o600) });
+    const file = try std.Io.Dir.createFileAbsolute(ctx.io, path, .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(0o600)) });
     defer file.close(ctx.io);
     try file.writeStreamingAll(ctx.io, bytes);
     return path;
@@ -438,8 +466,7 @@ test "tool error projection preserves text and structured data without success v
     defer invocation.deinit();
     var ctx = invocation.ctx(&.{}, null);
     ctx.call_id = "fixture";
-    const result = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena,
-        "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"kept\"}],\"structuredContent\":{\"answer\":42}}", .{});
+    const result = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"kept\"}],\"structuredContent\":{\"answer\":42}}", .{});
     try std.testing.expectEqual(@as(u8, 1), try projectResult(ctx, result));
     const output = invocation.out.written();
     try std.testing.expect(std.mem.indexOf(u8, output, "kept") != null);

@@ -263,11 +263,52 @@ fn buildVersion(b: *std.Build) []const u8 {
         return b.fmt("{s}.{s}", .{ date, revision });
     const short_revision = base62(b, revision_number);
 
-    const diff = b.runAllowFail(&.{ "git", "diff", "HEAD", "--binary" }, &exit_code, .ignore) catch
-        return b.fmt("{s}.{s}", .{ date, short_revision });
-    if (diff.len == 0) return b.fmt("{s}.{s}", .{ date, short_revision });
-    const hash = std.hash.Wyhash.hash(0, diff);
-    return b.fmt("{s}.{s}.{s}", .{ date, short_revision, base62(b, hash) });
+    const hash = dirtyHash(b) catch null;
+    return if (hash) |value|
+        b.fmt("{s}.{s}.{s}", .{ date, short_revision, base62(b, value) })
+    else
+        b.fmt("{s}.{s}", .{ date, short_revision });
+}
+
+/// Source changes can exceed Build.runAllowFail's capture limit. Hash the diff
+/// as it arrives rather than gathering a potentially large patch in memory.
+fn dirtyHash(b: *std.Build) !?u64 {
+    const io = b.graph.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "git", "diff", "HEAD", "--binary" },
+        .environ_map = &b.graph.environ_map,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    var reader = child.stdout.?.readerStreaming(io, &.{});
+    const hash = try hashDiff(&reader.interface);
+    const term = try child.wait(io);
+    return if (term.success()) hash else null;
+}
+
+fn hashDiff(reader: *std.Io.Reader) !?u64 {
+    var hash = std.hash.Wyhash.init(0);
+    var buffer: [16384]u8 = undefined;
+    var dirty = false;
+    while (true) {
+        const n = try reader.readSliceShort(&buffer);
+        if (n == 0) break;
+        dirty = true;
+        hash.update(buffer[0..n]);
+    }
+    return if (dirty) hash.final() else null;
+}
+
+test "build version hashes large diffs without a child-output capture limit" {
+    const bytes = try std.testing.allocator.alloc(u8, 2 * 1024 * 1024 + 17);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*byte, i| byte.* = @truncate(i * 37);
+    var reader = std.Io.Reader.fixed(bytes);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, bytes), (try hashDiff(&reader)).?);
+    var empty = std.Io.Reader.fixed("");
+    try std.testing.expectEqual(@as(?u64, null), try hashDiff(&empty));
 }
 
 fn base62(b: *std.Build, value: u64) []const u8 {

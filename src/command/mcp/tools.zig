@@ -26,7 +26,8 @@ pub fn list(a: std.mem.Allocator, client: Client) !std.json.Array {
         if (entries != .array) return error.InvalidToolsList;
         for (entries.array.items) |item| try tools.append(item);
         const next = field(result, "nextCursor") orelse break;
-        if (next != .string or next.string.len == 0) break;
+        if (next != .string) return error.InvalidToolsList;
+        if (next.string.len == 0) break;
         for (seen.items) |prior| if (std.mem.eql(u8, prior, next.string)) return error.RepeatedCursor;
         try seen.append(a, next.string);
         cursor = next.string;
@@ -121,7 +122,7 @@ fn safeFlatSchema(a: std.mem.Allocator, schema: std.json.Value) !?[]toolbox.Prop
     return try props.toOwnedSlice(a);
 }
 fn scalarType(s: []const u8) bool {
-    inline for (. { "string", "number", "integer", "boolean", "null" }) |t| if (std.mem.eql(u8, s, t)) return true;
+    inline for (.{ "string", "number", "integer", "boolean", "null" }) |t| if (std.mem.eql(u8, s, t)) return true;
     return false;
 }
 
@@ -219,8 +220,7 @@ test "flat schemas expand faithfully and invoke with whole-call JSON" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const advertised = try std.json.parseFromSliceLeaky(std.json.Value, a,
-        "[{\"name\":\"typed\",\"description\":\"Do it\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"words\"},\"choice\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]},\"maybe\":{\"type\":\"null\"},\"nums\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"text\",\"maybe\"]}}]", .{});
+    const advertised = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"typed\",\"description\":\"Do it\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"words\"},\"choice\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]},\"maybe\":{\"type\":\"null\"},\"nums\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"text\",\"maybe\"]}}]", .{});
     const generated = try m8Definitions(a, advertised.array, &.{"server"}, .md);
     try std.testing.expect(std.mem.indexOf(u8, generated, "{{|--arguments}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "* `text` **string**") != null);
@@ -240,6 +240,25 @@ test "flat schemas expand faithfully and invoke with whole-call JSON" {
     try std.testing.expectEqualStrings("string", field(original_props.get("choice").?, "type").?.string);
     try std.testing.expect(field(roundtrip_props.get("choice").?, "enum") != null);
     try std.testing.expectEqualStrings("integer", field(field(roundtrip_props.get("nums").?, "items").?, "type").?.string);
+}
+
+test "tools list rejects malformed and repeated pagination cursors" {
+    const Fixture = struct {
+        response: []const u8,
+        fn call(raw: *anyopaque, method: []const u8, p: std.json.Value) anyerror!std.json.Value {
+            _ = p;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("tools/list", method);
+            return try std.json.parseFromSliceLeaky(std.json.Value, std.heap.page_allocator, self.response, .{});
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var malformed = Fixture{ .response = "{\"tools\":[],\"nextCursor\":42}" };
+    try std.testing.expectError(error.InvalidToolsList, list(a, .{ .context = &malformed, .invoke = Fixture.call }));
+    var repeated = Fixture{ .response = "{\"tools\":[],\"nextCursor\":\"same\"}" };
+    try std.testing.expectError(error.RepeatedCursor, list(a, .{ .context = &repeated, .invoke = Fixture.call }));
 }
 
 test "unsafe tool names use a dynamic fallback with an explicit default" {

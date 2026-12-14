@@ -1,7 +1,7 @@
 # MCP
 
 MCP support is composition, not a service plugin: `m8 service` owns a local
-socket and relays bytes; `m8 mcp` is the optional protocol-aware client or
+socket and relays bytes (see [local services](services.md)); `m8 mcp` is the optional protocol-aware client or
 adapter. [Service configuration](configs.md#mcp-service) selects command argv
 like any other service.
 
@@ -39,7 +39,8 @@ Use `stdio` to keep one MCP stdio server behind a service socket:
 m8 service connect repo 0 -- m8 mcp stdio -- my-mcp-server --root .
 ```
 
-For Streamable HTTP:
+For Streamable HTTP (curl by default; the standard-library HTTP client with
+`-Dno-curl-dep=true`):
 
 ```sh
 m8 service connect remote 0 -- m8 mcp stream
@@ -73,12 +74,19 @@ settings.
 
 Both adapters support MCP `2025-03-26`. Stdio speaks newline-delimited JSON
 to its upstream process. The HTTP adapter uses Streamable HTTP POST, parses
-matching JSON-RPC results incrementally from JSON or SSE without waiting for
-response EOF, and forwards server-initiated requests received mid-response to
-the corresponding local client. Session and protocol-version headers are
+JSON responses and incremental SSE events. An SSE result completes the request
+without waiting for stream EOF; server-initiated requests received mid-response
+are answered by the shared broker, not forwarded to local callers. Session and protocol-version headers are
 retained. HTTP uses a concurrent process-per-POST driver and a timeout in both
 transport branches. Optional idle GET and resumable `Last-Event-ID` are not
-implemented.
+implemented. The supported client profile uses POST response streams for server
+requests; servers that require a standalone idle event stream are not supported.
+This is deliberate: the pinned protocol makes client GET optional, and this
+client neither subscribes to idle notifications nor resumes disconnected streams.
+Shutdown attempts a session DELETE, bounded by the configured
+timeout and the service's process-shutdown grace period; servers may reject it
+with HTTP 405. The curl backend disables user curl configuration and neither
+backend follows redirects, so credentials stay with the configured endpoint.
 
 Both transports use a shared stdio broker: connections have unique IDs and
 are multiplexed to the matching clients; concurrent writes use nonblocking
@@ -89,8 +97,14 @@ only when disconnect is proven by zero-byte send or `EPIPE` (full close, not a
 write-half-close); normal EOF is a write-half-close. The zero-byte-send check
 has been verified with unnamed socketpairs on macOS; named-socket tests are
 skipped where permissions prevent them. Dropped requests are never automatically
-replayed. HTTP session expiry is currently an error; there is no automatic
-reinitialization, so the service may need an explicit restart.
+replayed. A session-bearing HTTP 404 fails the affected call and stops/fails
+other outstanding calls as uncertain. The adapter initializes a fresh session
+without the expired headers, then sends `notifications/initialized` before
+handling later calls. No failed call is resent. The fresh session must retain
+the original protocol and capabilities because local initialization replies are
+a broker-owned snapshot. If recovery fails or changes that profile, later calls
+receive a visible recovery error until the service is explicitly restarted.
+Authentication failures and dropped streams do not trigger this recovery.
 
 Service sockets grant connection authority, not confinement: fixed roots
 specify scope but do not confine the server or its tools. OAuth login and
@@ -105,3 +119,34 @@ For resource composition from ordinary requests and a shell wrapper, see
 
 For syntax and options, run `m8 mcp --help` and `m8 service --help`; help is the
 command reference.
+
+
+## Acceptance checks
+
+On unrestricted Linux and macOS with Zig, Python 3 and curl installed:
+
+```sh
+sh tests/mcp_acceptance.sh 2>&1
+```
+
+* The runner builds monolithic and split layouts with both HTTP backends.
+* It runs service lifecycle, shared-session routing/cancellation, protocol/tool,
+  and real loopback HTTP checks for each layout.
+* Socket bind restrictions fail its preflight rather than producing an
+  apparently successful acceptance result.
+* The resource composition check runs when jq is installed; its omission is
+  reported and does not add a build dependency.
+* Run the matrix on both operating systems; a cross-build is not a runtime check.
+
+Useful checks on a runner that denies socket binds:
+
+```sh
+python3 tests/fixtures/mcp_session.py --self-check
+python3 tests/mcp_http_fixture_test.py -v
+python3 tests/mcp_protocol.py "$PWD/zig-out/bin/m8" -v
+```
+
+* Fixture self-checks validate deterministic test-peer behavior, not networking
+  or the actual HTTP backends.
+* Individual live scripts report skips when binds are denied; those skips are
+  not live acceptance passes.

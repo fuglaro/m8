@@ -14,14 +14,13 @@ pub const command: api.Command = .{
 };
 
 fn run(ctx: api.Ctx) !u8 {
-    if (ctx.args.len == 1 and std.mem.eql(u8, ctx.args[0], "__http-transport")) return http.transport(ctx);
     if (ctx.args.len == 0) {
         try help(ctx, ctx.err);
         return 2;
     }
     if (std.mem.eql(u8, ctx.args[0], "__http-transport")) {
         if (ctx.args.len != 1) return 2;
-        return @import("mcp/http.zig").transport(ctx);
+        return http.transport(ctx);
     }
     if (std.mem.eql(u8, ctx.args[0], "stdio") or std.mem.eql(u8, ctx.args[0], "stream")) {
         return broker.run(ctx, ctx.args) catch |err| {
@@ -46,6 +45,11 @@ fn help(_: api.Ctx, w: *std.Io.Writer) !void {
         \\m8 service connect NAME INSTANCE -- m8 mcp stdio -- SERVER.
         \\Supported protocol: 2025-03-26. Roots are fixed from absolute M8_MOB_DIR
         \\and TMPDIR at startup; roots describe scope, not confinement.
+        \\
+        \\stream reads M8_MCP_url (required), M8_MCP_token (optional Bearer token),
+        \\and M8_MCP_timeout (optional seconds, default 30). Each environment value
+        \\is a JSON argv vector for a command whose stdout supplies that setting.
+        \\HTTP uses curl by default; -Dno-curl-dep=true selects stdlib HTTP.
         \\
         \\request accepts --params JSON and repeated --param KEY.SUBKEY JSON.
         \\tool-call accepts --arguments JSON and --argument KEY.SUBKEY JSON.

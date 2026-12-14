@@ -7,7 +7,7 @@ const build_options = @import("build_options");
 const broker = @import("broker.zig");
 const stdio = @import("stdio.zig");
 
-const Config = struct { url: []const u8, token: ?[]const u8, timeout: u32, event_fd: c_int = -1 };
+const Config = struct { url: []const u8, token: ?[]const u8, timeout: u32, method: []const u8 = "POST", event_fd: c_int = -1 };
 fn valueCommand(ctx: api.Ctx, name: []const u8, required: bool) !?[]const u8 {
     const raw = ctx.env.get(name) orelse return if (required) error.MissingValueCommand else null;
     const parsed = try std.json.parseFromSlice(std.json.Value, ctx.arena, raw, .{});
@@ -56,6 +56,12 @@ pub fn transport(ctx: api.Ctx) !u8 {
 
 fn get(v: std.json.Value, key: []const u8) ?std.json.Value { return if (v == .object) v.object.get(key) else null; }
 
+fn validSessionId(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |byte| if (byte < 0x21 or byte > 0x7e) return false;
+    return true;
+}
+
 fn validContentType(value: ?[]const u8) bool {
     const raw = value orelse return false;
     const media = std.mem.trim(u8, std.mem.sliceTo(raw, ';'), " \t");
@@ -78,21 +84,24 @@ fn configLine(a: std.mem.Allocator, text: *std.ArrayList(u8), key: []const u8, v
 }
 
 fn exchange(ctx: api.Ctx, cfg: Config, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8) !HttpReply {
-    if (std.mem.indexOfAny(u8, session orelse "", "\r\n") != null or std.mem.indexOfAny(u8, protocol orelse "", "\r\n") != null) return error.InvalidSessionHeader;
+    if ((!std.mem.eql(u8, cfg.method, "POST") and !std.mem.eql(u8, cfg.method, "DELETE")) or
+        (session != null and !validSessionId(session.?)) or std.mem.indexOfAny(u8, protocol orelse "", "\r\n") != null) return error.InvalidSessionHeader;
     if (comptime build_options.no_curl_dep) return stdBackend(ctx, cfg, payload, session, protocol);
     // Configuration arrives on a pipe: neither Bearer credentials nor arbitrarily
     // large RPC parameters belong in process arguments or temporary files.
     var text: std.ArrayList(u8) = .empty;
     try configLine(ctx.arena, &text, "url", cfg.url);
-    try configLine(ctx.arena, &text, "request", "POST");
-    try configLine(ctx.arena, &text, "header", "Content-Type: application/json");
-    try configLine(ctx.arena, &text, "header", "Accept: application/json, text/event-stream");
-    try configLine(ctx.arena, &text, "data-binary", payload);
+    try configLine(ctx.arena, &text, "request", cfg.method);
+    if (std.mem.eql(u8, cfg.method, "POST")) {
+        try configLine(ctx.arena, &text, "header", "Content-Type: application/json");
+        try configLine(ctx.arena, &text, "header", "Accept: application/json, text/event-stream");
+        try configLine(ctx.arena, &text, "data-binary", payload);
+    }
     if (cfg.token) |token| try configLine(ctx.arena, &text, "header", try std.fmt.allocPrint(ctx.arena, "Authorization: Bearer {s}", .{token}));
     if (session) |sid| try configLine(ctx.arena, &text, "header", try std.fmt.allocPrint(ctx.arena, "MCP-Session-Id: {s}", .{sid}));
     if (protocol) |version| try configLine(ctx.arena, &text, "header", try std.fmt.allocPrint(ctx.arena, "MCP-Protocol-Version: {s}", .{version}));
     var child = try std.process.spawn(ctx.io, .{
-        .argv = &.{ "curl", "--silent", "--no-buffer", "--include", "--suppress-connect-headers", "--max-time", try std.fmt.allocPrint(ctx.arena, "{d}", .{cfg.timeout}), "--config", "-" },
+        .argv = &.{ "curl", "--disable", "--silent", "--no-buffer", "--include", "--suppress-connect-headers", "--max-time", try std.fmt.allocPrint(ctx.arena, "{d}", .{cfg.timeout}), "--config", "-" },
         .environ_map = try api.childEnvironment(ctx.arena, ctx, ctx.extra_env),
         .stdin = .pipe, .stdout = .pipe, .stderr = .ignore,
     });
@@ -121,8 +130,9 @@ fn exchange(ctx: api.Ctx, cfg: Config, payload: []const u8, session: ?[]const u8
         }
         if (reply.status >= 200) break;
     }
-    try checkStatus(reply.status, reply.content_type, payload, ctx.arena);
-    if (reply.status == 202 or reply.status == 204) return reply;
+    if (reply.session) |sid| if (!validSessionId(sid)) return error.InvalidSessionHeader;
+    try checkStatus(cfg.method, session, reply.status, reply.content_type, payload, ctx.arena);
+    if (std.mem.eql(u8, cfg.method, "DELETE") or reply.status == 202 or reply.status == 204) return reply;
     reply.body = try readResponse(ctx, cfg, r, reply.content_type.?, payload);
     return reply;
 }
@@ -131,23 +141,31 @@ fn stdBackend(ctx: api.Ctx, cfg: Config, payload: []const u8, session: ?[]const 
     var client: std.http.Client = .{ .allocator = ctx.arena, .io = ctx.io };
     defer client.deinit();
     var headers: std.ArrayList(std.http.Header) = .empty;
-    try headers.appendSlice(ctx.arena, &.{
+    if (std.mem.eql(u8, cfg.method, "POST")) try headers.appendSlice(ctx.arena, &.{
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "Accept", .value = "application/json, text/event-stream" },
     });
     if (cfg.token) |token| try headers.append(ctx.arena, .{ .name = "Authorization", .value = try std.fmt.allocPrint(ctx.arena, "Bearer {s}", .{token}) });
     if (session) |sid| try headers.append(ctx.arena, .{ .name = "MCP-Session-Id", .value = sid });
     if (protocol) |version| try headers.append(ctx.arena, .{ .name = "MCP-Protocol-Version", .value = version });
-    var request = try client.request(.POST, try std.Uri.parse(cfg.url), .{ .redirect_behavior = .not_allowed, .extra_headers = headers.items });
+    const method: std.http.Method = if (std.mem.eql(u8, cfg.method, "POST")) .POST else .DELETE;
+    var request = try client.request(method, try std.Uri.parse(cfg.url), .{ .redirect_behavior = .not_allowed, .extra_headers = headers.items });
     defer request.deinit();
-    request.transfer_encoding = .{ .content_length = payload.len };
-    try request.sendBodyComplete(@constCast(payload));
+    if (method == .POST) {
+        request.transfer_encoding = .{ .content_length = payload.len };
+        try request.sendBodyComplete(@constCast(payload));
+    } else {
+        request.transfer_encoding = .{ .content_length = 0 };
+        try request.sendBodyComplete("");
+    }
     var redirect_buffer: [0]u8 = .{};
     var response = try request.receiveHead(&redirect_buffer);
     const status: u16 = @intFromEnum(response.head.status);
-    try checkStatus(status, response.head.content_type, payload, ctx.arena);
     const sid = headerValue(response.head, "MCP-Session-Id");
     var reply: HttpReply = .{ .body = "", .status = status, .session = if (sid) |s| try ctx.arena.dupe(u8, s) else null };
+    if (reply.session) |value| if (!validSessionId(value)) return error.InvalidSessionHeader;
+    try checkStatus(cfg.method, session, status, response.head.content_type, payload, ctx.arena);
+    if (std.mem.eql(u8, cfg.method, "DELETE")) return reply;
     if (status == 202 or status == 204) return reply;
     reply.content_type = try ctx.arena.dupe(u8, response.head.content_type.?);
     var storage: [8192]u8 = undefined;
@@ -155,7 +173,12 @@ fn stdBackend(ctx: api.Ctx, cfg: Config, payload: []const u8, session: ?[]const 
     return reply;
 }
 
-fn checkStatus(status: u16, content_type: ?[]const u8, payload: []const u8, a: std.mem.Allocator) !void {
+fn checkStatus(method: []const u8, session: ?[]const u8, status: u16, content_type: ?[]const u8, payload: []const u8, a: std.mem.Allocator) !void {
+    if (std.mem.eql(u8, method, "DELETE")) {
+        if (status == 200 or status == 202 or status == 204 or status == 405) return;
+        return error.HttpStatusFailure;
+    }
+    if (session != null and status == 404) return error.SessionExpired;
     if (status == 202 or status == 204) {
         const request = try broker.validEnvelope(a, payload);
         if (get(request, "method") != null and get(request, "id") != null) return error.MissingHttpResponse;
@@ -230,6 +253,14 @@ fn readResponse(ctx: api.Ctx, cfg: Config, r: *std.Io.Reader, content_type: []co
     return if (expected != null) error.MissingHttpResponse else "";
 }
 
+test "HTTP session IDs use visible ASCII" {
+    try std.testing.expect(validSessionId("session-123"));
+    try std.testing.expect(!validSessionId(""));
+    try std.testing.expect(!validSessionId("has space"));
+    try std.testing.expect(!validSessionId("bad\rvalue"));
+    try std.testing.expect(!validSessionId("\x7f"));
+}
+
 test "SSE handles CRLF multiline events and stops at its result without EOF" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
@@ -255,10 +286,17 @@ test "SSE failure does not invent a response and HTTP acceptance is notification
     try std.testing.expectError(error.MissingHttpResponse, readResponse(ctx, cfg, &wrong, "text/event-stream", request));
     var broken = std.Io.Reader.fixed("data: not-json\n\n");
     try std.testing.expectError(error.InvalidJson, readResponse(ctx, cfg, &broken, "text/event-stream", request));
-    try std.testing.expectError(error.MissingHttpResponse, checkStatus(202, null, request, ctx.arena));
-    try checkStatus(202, null, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", ctx.arena);
-    try std.testing.expectError(error.HttpStatusFailure, checkStatus(401, null, request, ctx.arena));
-    try std.testing.expectError(error.InvalidContentType, checkStatus(200, "text/html", request, ctx.arena));
+    try std.testing.expectError(error.MissingHttpResponse, checkStatus("POST", null, 202, null, request, ctx.arena));
+    try checkStatus("POST", null, 202, null, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", ctx.arena);
+    try std.testing.expectError(error.HttpStatusFailure, checkStatus("POST", null, 401, null, request, ctx.arena));
+    try std.testing.expectError(error.HttpStatusFailure, checkStatus("POST", null, 404, null, request, ctx.arena));
+    try std.testing.expectError(error.SessionExpired, checkStatus("POST", "old-session", 404, null, request, ctx.arena));
+    for ([_]u16{ 401, 403 }) |status| try std.testing.expectError(error.HttpStatusFailure, checkStatus("POST", "old-session", status, null, request, ctx.arena));
+    try std.testing.expectError(error.InvalidContentType, checkStatus("POST", null, 200, "text/html", request, ctx.arena));
+    try checkStatus("DELETE", null, 200, null, "", ctx.arena);
+    try checkStatus("DELETE", null, 405, "text/plain", "", ctx.arena);
+    try checkStatus("DELETE", null, 204, null, "", ctx.arena);
+    try std.testing.expectError(error.HttpStatusFailure, checkStatus("DELETE", null, 500, null, "", ctx.arena));
 }
 
 test "MCP HTTP config executes argv values and rejects CLI configuration" {

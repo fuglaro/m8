@@ -40,17 +40,23 @@ def main():
         if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
             raise SystemExit("required executable missing or not executable: " + binary)
 
-    with tempfile.TemporaryDirectory(prefix="m8-http-", dir=os.environ.get("TMPDIR")) as base:
+    with tempfile.TemporaryDirectory(prefix="mh-", dir=os.environ.get("TMPDIR")) as base:
         if not probe_binds(base):
             return 0
         base = pathlib.Path(base)
-        mob = base / "mob"
-        mob.mkdir()
+        mob = base
         state = str(base / "fixture")
         server = fixture.start_server(state)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         env = os.environ.copy()
+        for key in ("M8_ST8_DIRS", "M8_ST8_USER_ROOT", "M8_ST8_DATA_ROOT",
+                    "M8_CALL_ID", "M8_CHAT", "M8_MOB_ST8_DIR"):
+            env.pop(key, None)
+        home = base / "home"
+        home.mkdir()
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                   XDG_DATA_HOME=str(base / "data"))
         env.update({
             "M8_MOB_DIR": str(mob),
             "M8_MCP_url": json.dumps(["/bin/echo", "http://127.0.0.1:%d/mcp" % server.server_port]),
@@ -58,9 +64,14 @@ def main():
             "M8_MCP_timeout": json.dumps(["/bin/echo", "1"]),
         })
         started = []
+        launch_log = base / "stream.stderr"
 
         def call(method, timeout=12):
-            argv = [cli, "mcp", "request", method, "--", service, "service", "connect", "remote", "http-test", "--", service, "mcp", "stream"]
+            # The service intentionally detaches launch diagnostics. Capture only
+            # this fixture's stderr so startup failures retain their real cause.
+            argv = [cli, "mcp", "request", method, "--", service, "service", "connect", "remote", "h", "--",
+                    "/bin/sh", "-c", 'log=$1; shift; exec "$@" 2>>"$log"',
+                    "mcp-http-fixture", str(launch_log), service, "mcp", "stream"]
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                     start_new_session=True)
             started.append(proc)
@@ -70,21 +81,48 @@ def main():
                 os.killpg(proc.pid, signal.SIGTERM)
                 out, err = proc.communicate(timeout=3)
                 raise AssertionError("request timed out: " + method)
-            return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+            diagnostics = err.decode(errors="replace")
+            if proc.returncode != 0:
+                launch_diagnostics = (launch_log.read_text(errors="replace")
+                                      if launch_log.exists() else "(no stream stderr captured)")
+                diagnostics += "\nHTTP stream stderr:\n" + launch_diagnostics.replace(TOKEN, "[redacted]")
+            return proc.returncode, out.decode(errors="replace"), diagnostics
 
         def good(method):
             code, out, err = call(method)
             assert code == 0, "request failed (%s): %s" % (method, err)
-            assert json.loads(out)["content"][0]["text"] == "http-ok", out
+            result = json.loads(out)
+            assert result["content"][0]["text"] == "http-ok", out
+            assert result["fixtureMethod"] == method, out
 
         try:
             good("fixture/json")
             good("fixture/sse")
             good("fixture/ping")
+            for key in ("initializes", "initialized-notifications"):
+                count = pathlib.Path(state + "." + key)
+                assert count.exists() and count.read_text() == "1", (
+                    "%s should be sent exactly once per HTTP session" % key)
+            for method, status in (("fixture/unauthorized", "unauthorized"),
+                                   ("fixture/forbidden", "forbidden"),
+                                   ("fixture/expired", "expired")):
+                code, _, _ = call(method)
+                assert code != 0, "%s unexpectedly succeeded" % method
+                observed = pathlib.Path(state + "." + status)
+                assert observed.exists() and observed.read_text() == "1", (
+                    "%s response was not exercised exactly once" % status)
+            # The expired call itself fails, but recovery establishes a fresh
+            # session. A subsequent call waits for the hidden initialized barrier.
+            good("fixture/json")
+            assert pathlib.Path(state + ".initializes").read_text() == "2"
+            assert pathlib.Path(state + ".initialized-notifications").read_text() == "2"
+            assert pathlib.Path(state + ".initializes").read_text() == "2", "recovery call was replayed"
             code, _, _ = call("fixture/http-error")
             assert code != 0, "HTTP error unexpectedly succeeded"
             code, _, _ = call("fixture/malformed-sse")
             assert code != 0, "malformed SSE unexpectedly succeeded"
+            code, _, _ = call("fixture/wrong-id")
+            assert code != 0, "response with an unrelated JSON-RPC id was accepted"
             code, _, _ = call("fixture/timeout", timeout=8)
             assert code != 0, "timeout unexpectedly succeeded"
 
@@ -94,9 +132,11 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 futures = [pool.submit(call, "fixture/delay-0.35"), pool.submit(call, "fixture/delay-0.05")]
                 results = [f.result(timeout=15) for f in futures]
-            for code, out, err in results:
+            for method, (code, out, err) in zip(("fixture/delay-0.35", "fixture/delay-0.05"), results):
                 assert code == 0, err
-                assert json.loads(out)["content"][0]["text"] == "http-ok"
+                result = json.loads(out)
+                assert result["content"][0]["text"] == "http-ok"
+                assert result["fixtureMethod"] == method, out
 
             code, _, _ = call("fixture/drop")
             assert code != 0, "dropped response unexpectedly succeeded"
@@ -107,10 +147,19 @@ def main():
             while not counter.exists() and time.monotonic() < deadline:
                 time.sleep(.02)
             assert counter.exists() and counter.read_text() == "1", "dropped request replayed"
+            # Stop gracefully before checking DELETE; the HTTP session belongs to
+            # the long-lived service, not to each mcp request process.
+            subprocess.run([service, "service", "stop", "remote", "h"], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            deletes = pathlib.Path(state + ".deletes")
+            deadline = time.monotonic() + 3
+            while not deletes.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert deletes.exists(), "session DELETE was not sent during service stop"
         finally:
             # Stop each named service through the supported SIGINT path, then
             # reap any failed CLI process groups. Never expose captured headers.
-            subprocess.run([service, "service", "stop", "remote", "http-test"], env=env,
+            subprocess.run([service, "service", "stop", "remote", "h"], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             for proc in started:
                 if proc.poll() is None:
