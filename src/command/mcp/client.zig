@@ -37,13 +37,9 @@ pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u6
 
 const Exchange = struct { response: []const u8, stderr: []const u8, status: u8 };
 
-const poll_in: i16 = std.c.POLL.IN;
-const poll_out: i16 = std.c.POLL.OUT;
-const poll_hup: i16 = std.c.POLL.HUP;
-const poll_err: i16 = std.c.POLL.ERR;
-
-/// Spawn the supplied argv directly. poll pumps stdin and drains both output
-/// streams in one event loop, avoiding full-duplex pipe stalls.
+/// Spawn the supplied argv directly. A fixed three-operation batch writes
+/// stdin while independently draining stdout and stderr. Timed waits retain
+/// the service signal check without introducing threads or a second pump.
 fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange {
     if (argv.len == 0) return Error.InvalidArguments;
     const signals = process.Signals.init();
@@ -58,69 +54,79 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     });
     var reaped = false;
     const pid: c_int = @intCast(child.id orelse return error.MissingChildId);
-    defer if (!reaped) {
-        process.stopGroup(ctx.io, pid, true);
-    };
+    defer {
+        if (!reaped) process.stopGroup(ctx.io, pid, true);
+        if (child.stdin) |file| file.close(ctx.io);
+        if (child.stdout) |file| file.close(ctx.io);
+        if (child.stderr) |file| file.close(ctx.io);
+    }
     const input = child.stdin orelse return error.MissingPipe;
-    const output_file = child.stdout orelse return error.MissingPipe;
-    const error_file = child.stderr orelse return error.MissingPipe;
-    var input_open = true;
-    var output_open = true;
-    var error_open = true;
+    const outputs = [2]std.Io.File{
+        child.stdout orelse return error.MissingPipe,
+        child.stderr orelse return error.MissingPipe,
+    };
     var input_at: usize = 0;
     var output: std.ArrayList(u8) = .empty;
     var diagnostics: std.ArrayList(u8) = .empty;
-    var fds = [_]std.posix.pollfd{
-        .{ .fd = input.handle, .events = poll_out, .revents = 0 },
-        .{ .fd = output_file.handle, .events = poll_in, .revents = 0 },
-        .{ .fd = error_file.handle, .events = poll_in, .revents = 0 },
-    };
-    var buffer: [16 * 1024]u8 = undefined;
-    while (input_open or output_open or error_open) {
+    var buffers: [2][16 * 1024]u8 = undefined;
+    const read_vectors = [2][1][]u8{ .{&buffers[0]}, .{&buffers[1]} };
+    // Keep the write small: the POSIX Batch backend performs it after writable
+    // readiness, and a large blocking write could stall both output drains.
+    var write_vector = [1][]const u8{bytes[0..@min(bytes.len, 4096)]};
+    var storage: [3]std.Io.Operation.Storage = undefined;
+    var batch = std.Io.Batch.init(&storage);
+    // Cancel before closing pipes or leaving the buffers' lifetime, including
+    // on allocation failure, broken stdin, or service interruption.
+    defer batch.cancel(ctx.io);
+    var active: usize = 2;
+    if (bytes.len != 0) {
+        batch.addAt(0, .{ .file_write_streaming = .{ .file = input, .data = &write_vector } });
+        active += 1;
+    } else {
+        input.close(ctx.io);
+        child.stdin = null;
+    }
+    for (outputs, 0..) |file, i| {
+        batch.addAt(@intCast(i + 1), .{ .file_read_streaming = .{ .file = file, .data = &read_vectors[i] } });
+    }
+    while (active != 0) {
         try process.check();
-        fds[0].fd = if (input_open) input.handle else -1;
-        fds[1].fd = if (output_open) output_file.handle else -1;
-        fds[2].fd = if (error_open) error_file.handle else -1;
-        fds[0].events = if (input_open and input_at < bytes.len) poll_out else 0;
-        fds[1].events = if (output_open) poll_in else 0;
-        fds[2].events = if (error_open) poll_in else 0;
-        const poll_result = std.c.poll(&fds, fds.len, 100);
-        if (poll_result < 0) continue;
-        if (input_open and input_at < bytes.len and (fds[0].revents & (poll_hup | poll_err)) != 0) return error.WriteFailed;
-        if (input_open and (fds[0].revents & (poll_out | poll_hup | poll_err)) != 0) {
-            if (input_at == bytes.len) {
-                _ = std.c.close(input.handle);
-                child.stdin = null;
-                input_open = false;
+        batch.awaitConcurrent(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        while (batch.next()) |completion| {
+            if (completion.index == 0) {
+                const n = completion.result.file_write_streaming catch return error.WriteFailed;
+                if (n == 0) return error.WriteFailed;
+                input_at += n;
+                if (input_at == bytes.len) {
+                    input.close(ctx.io);
+                    child.stdin = null;
+                    active -= 1;
+                } else {
+                    write_vector[0] = bytes[input_at..][0..@min(bytes.len - input_at, 4096)];
+                    batch.addAt(0, .{ .file_write_streaming = .{ .file = input, .data = &write_vector } });
+                }
             } else {
-                const n = std.c.write(input.handle, bytes[input_at..].ptr, @min(bytes.len - input_at, 4096));
-                if (n <= 0) return error.WriteFailed;
-                input_at += @intCast(n);
+                const i = completion.index - 1;
+                const n = completion.result.file_read_streaming catch |err| switch (err) {
+                    error.EndOfStream => {
+                        outputs[i].close(ctx.io);
+                        if (i == 0) child.stdout = null else child.stderr = null;
+                        active -= 1;
+                        continue;
+                    },
+                    else => return error.ReadFailed,
+                };
+                const collected = if (i == 0) &output else &diagnostics;
+                try collected.appendSlice(ctx.arena, buffers[i][0..n]);
+                batch.addAt(completion.index, .{ .file_read_streaming = .{ .file = outputs[i], .data = &read_vectors[i] } });
             }
         }
-        if (output_open and (fds[1].revents & (poll_in | poll_hup | poll_err)) != 0) {
-            const n = std.c.read(output_file.handle, &buffer, buffer.len);
-            if (n == 0) {
-                _ = std.c.close(output_file.handle);
-                child.stdout = null;
-                output_open = false;
-            } else if (n < 0) return error.ReadFailed else try output.appendSlice(ctx.arena, buffer[0..@intCast(n)]);
-        }
-        if (error_open and (fds[2].revents & (poll_in | poll_hup | poll_err)) != 0) {
-            const n = std.c.read(error_file.handle, &buffer, buffer.len);
-            if (n == 0) {
-                _ = std.c.close(error_file.handle);
-                child.stderr = null;
-                error_open = false;
-            } else if (n < 0) return error.ReadFailed else try diagnostics.appendSlice(ctx.arena, buffer[0..@intCast(n)]);
-        }
-        if (input_open and input_at == bytes.len) {
-            _ = std.c.close(input.handle);
-            child.stdin = null;
-            input_open = false;
-        }
     }
-    const term = try child.wait(ctx.io);
+    const term = try process.waitTerm(ctx.io, pid);
+    child.id = null;
     reaped = true;
     const status: u8 = switch (term) {
         .exited => |code| @intCast(@min(code, 255)),
@@ -427,4 +433,60 @@ test "request and response envelope validates ID and method encoding" {
     try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{},\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4));
     try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":\"bad\",\"message\":\"bad\"}}", 4));
     try std.testing.expectError(Error.RpcFailure, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4));
+}
+
+test "exchange closes empty stdin so a child can observe EOF" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const script = "if IFS= read -r line; then exit 4; fi; printf 'stdout-after-eof'; printf 'stderr-after-eof' >&2";
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, "");
+    try std.testing.expectEqual(@as(u8, 0), result.status);
+    try std.testing.expectEqualStrings("stdout-after-eof", result.response);
+    try std.testing.expectEqualStrings("stderr-after-eof", result.stderr);
+}
+
+test "exchange keeps draining stderr after stdout EOF while sending large stdin" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const script = "exec 1>&-; cat >/dev/null || exit 5; head -c 131072 /dev/zero | tr '\\000' e >&2";
+    const input = try invocation.arena.allocator().alloc(u8, 256 * 1024);
+    @memset(input, 'i');
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, input);
+    try std.testing.expectEqual(@as(u8, 0), result.status);
+    try std.testing.expectEqual(@as(usize, 0), result.response.len);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), result.stderr.len);
+    for (result.stderr) |byte| try std.testing.expectEqual(@as(u8, 'e'), byte);
+}
+
+test "exchange keeps draining stdout after stderr EOF while sending large stdin" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const script = "exec 2>&-; cat >/dev/null || exit 5; head -c 131072 /dev/zero | tr '\\000' o";
+    const input = try invocation.arena.allocator().alloc(u8, 256 * 1024);
+    @memset(input, 'i');
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, input);
+    try std.testing.expectEqual(@as(u8, 0), result.status);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), result.response.len);
+    for (result.response) |byte| try std.testing.expectEqual(@as(u8, 'o'), byte);
+    try std.testing.expectEqual(@as(usize, 0), result.stderr.len);
+}
+
+test "exchange retains nonzero exit status and stderr diagnostics" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "printf 'diagnostic' >&2; exit 23" }, "");
+    try std.testing.expectEqual(@as(u8, 23), result.status);
+    try std.testing.expectEqualStrings("diagnostic", result.stderr);
+    const high_exit = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "exit 200" }, "");
+    try std.testing.expectEqual(@as(u8, 200), high_exit.status);
+    const signaled = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "kill -TERM $$" }, "");
+    try std.testing.expectEqual(@as(u8, 1), signaled.status);
+}
+
+test "exchange cleans up when the child closes stdin before a large write" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const input = try invocation.arena.allocator().alloc(u8, 8 * 1024 * 1024);
+    @memset(input, 'x');
+    try std.testing.expectError(error.WriteFailed, exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "exit 0" }, input));
 }

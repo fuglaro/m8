@@ -56,7 +56,7 @@ pub fn defaultPipeSignal() void {
 
 /// Wait without hiding an interrupt behind a blocking child wait. The caller
 /// retains the Child pipes, and relinquishes its pid after this reaps it.
-pub fn wait(io: std.Io, pid: c_int) !u8 {
+pub fn waitTerm(io: std.Io, pid: c_int) !std.process.Child.Term {
     while (true) {
         try check();
         var status: c_int = 0;
@@ -66,9 +66,28 @@ pub fn wait(io: std.Io, pid: c_int) !u8 {
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     }
 }
-fn decodeStatus(status: c_int) u8 {
+
+/// Preserve the POSIX Child.Term mapping used by Threaded.statusToTerm.
+fn decodeStatus(status: c_int) std.process.Child.Term {
     const bits: u32 = @bitCast(status);
-    return if (std.c.W.IFEXITED(bits)) std.c.W.EXITSTATUS(bits) else @intCast(128 + @intFromEnum(std.c.W.TERMSIG(bits)));
+    return if (std.c.W.IFEXITED(bits))
+        .{ .exited = std.c.W.EXITSTATUS(bits) }
+    else if (std.c.W.IFSIGNALED(bits))
+        .{ .signal = std.c.W.TERMSIG(bits) }
+    else if (std.c.W.IFSTOPPED(bits))
+        .{ .stopped = std.c.W.STOPSIG(bits) }
+    else
+        .{ .unknown = bits };
+}
+
+/// Shell status interface used by service send.
+pub fn wait(io: std.Io, pid: c_int) !u8 {
+    return switch (try waitTerm(io, pid)) {
+        .exited => |code| code,
+        .signal => |sig| @intCast(128 + @backingInt(sig)),
+        .stopped => |sig| @intCast(128 + @backingInt(sig)),
+        .unknown => |status| @intCast(128 + @backingInt(std.c.W.TERMSIG(status))),
+    };
 }
 
 /// Stop only the process group we just launched, never a pid read from disk.

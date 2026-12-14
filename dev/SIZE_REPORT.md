@@ -109,3 +109,57 @@ cross-builds pass for both transports. Live acceptance still stops at the
 socket-bind probe with `EPERM`; filesystem lock tests run without that socket
 permission. Cross-compilation is not Linux runtime acceptance. Production
 MCP/service still link libc; this pass does not claim otherwise.
+
+## One-shot client Batch pass
+
+The isolated MCP CLI exchange now uses `std.Io.Batch` with fixed storage for
+three streaming file operations, rather than application-level poll/read/write
+and descriptor-close calls. One stdin write and two independent output reads
+are rearmed on completion. Writes remain at most 4096 bytes; reads have two
+16 KiB buffers. Output/diagnostic collection remains unbounded, as before.
+Timed 100 ms waits preserve the service signal checks; this is not an overall
+request deadline. Batch cancellation precedes pipe closure and buffer teardown
+on every error path, including allocation failure and early stdin closure.
+
+Source inspection and native tests resolved the previous concurrency concern:
+Zig 0.17.1's POSIX Threaded Batch backend multiplexes these file operations
+using poll, even in the single-threaded test build. It needs neither worker
+threads nor a custom fallback event loop. This is backend-specific evidence,
+not a claim that every Io backend supports concurrent file operations.
+
+The client also uses shared `process.waitTerm` after pipe EOF, preserving its
+exit/signal result mapping while remaining interruptible. That helper factors
+the existing service wait loop; waitpid and process-group signal handling remain
+an explicit POSIX boundary. The new closed-pipes interruption test fails with
+an eight-second timeout against the previous checkpoint and passes now.
+
+Native small split bytes (aarch64 macOS / Zig 0.17.1):
+
+| Artifact | curl before | curl after | stdlib before | stdlib after |
+| --- | ---: | ---: | ---: | ---: |
+| `m8` | 274,960 | 274,960 | 275,824 | 275,824 |
+| `m8-mcp` | 351,512 | 351,784 | 660,824 | 661,016 |
+| `m8-service` | 276,088 | 276,088 | 276,472 | 276,472 |
+
+Curl baseline was remeasured before this pass; stdlib baseline is the previous
+checkpoint. The small MCP increases (+272 / +192 bytes) are not a size win,
+but no substantial concurrency runtime or HTTP/TLS implementation was added
+to curl. Transport selection and libc linkage settings are unchanged.
+
+Validation:
+* Both unit-test transports pass, including empty input, independent output
+  EOF during large input, large full-duplex traffic, exit/signal status and
+  early broken stdin.
+* Offline `tests/mcp_protocol.py` passes all 11 tests in native mono/split,
+  curl/stdlib (four configurations). It verifies large concurrent stdout and
+  stderr, interruption after the leader exits with a stubborn descendant
+  retaining pipes, interruption after all pipe EOFs with a still-live child,
+  and group cleanup before test teardown sends any fallback kill.
+* Native small and x86_64-linux-musl mono/split builds pass, both transports.
+  Linux results are cross-compilation only, not runtime acceptance.
+* Full socket/service/HTTP acceptance remains a separate outstanding check in
+  an unrestricted environment; offline process tests do not establish it.
+
+Next architectural candidate: the bounded service pump, using the verified
+Batch backend and explicit cancellation/ownership model. Persistent brokers
+and forked launcher/HTTP worker architecture are still unmigrated.

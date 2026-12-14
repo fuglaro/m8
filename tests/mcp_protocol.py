@@ -35,6 +35,22 @@ def fixture():
             raise SystemExit("stderr writer failed")
         return
     request = json.loads(sys.stdin.readline())
+    if mode == "descendant-exits":
+        # Publish readiness only after handlers are installed AND the leader
+        # has exited. Reparenting proves exit without platform ps permissions.
+        code = """import json,os,pathlib,signal,sys,time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+leader = int(sys.argv[1])
+while os.getppid() == leader: time.sleep(0.01)
+p = pathlib.Path(os.environ["MCP_DESCENDANT_PID"])
+tmp = p.with_suffix(".tmp")
+tmp.write_text(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}))
+tmp.replace(p)
+time.sleep(60)
+"""
+        subprocess.Popen([sys.executable, "-c", code, str(os.getpid())])
+        return
     if mode == "descendant":
         code = "import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
         child = subprocess.Popen([sys.executable, "-c", code])
@@ -42,6 +58,16 @@ def fixture():
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         while True:
             signal.pause()
+    if mode == "closed-descriptors":
+        # The actual group leader remains alive after all pipe EOFs.
+        for fd in (0, 1, 2):
+            os.close(fd)
+        p = pathlib.Path(os.environ["MCP_DESCENDANT_PID"])
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}))
+        tmp.replace(p)
+        time.sleep(60)
+        return
     if mode == "missing":
         return
     if mode == "malformed":
@@ -227,7 +253,10 @@ class ProtocolCliTests(unittest.TestCase):
                 return state != "Z"
             except FileNotFoundError:
                 return False
-        status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        try:
+            status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        except PermissionError:
+            return True  # Conservatively live until kill(pid, 0) reports ESRCH.
         return status.returncode == 0 and not status.stdout.strip().startswith("Z")
 
     @staticmethod
@@ -236,6 +265,64 @@ class ProtocolCliTests(unittest.TestCase):
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+    def run_interrupted_fixture(self, mode):
+        with tempfile.TemporaryDirectory(prefix="mcp-interrupt-") as tmp:
+            pidfile = pathlib.Path(tmp) / "descendant.json"
+            env = self.env.copy()
+            env["MCP_DESCENDANT_PID"] = str(pidfile)
+            prefix = ["mcp"] if pathlib.Path(self.m8).name != "m8-mcp" else []
+            proc = subprocess.Popen([self.m8, *prefix, "request", "fixture/hang", "--",
+                                     *self.direct_fixture(mode)], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                    start_new_session=True)
+            child_group = None
+            fixture_process = None
+            try:
+                proc.stdin.write(b"\n")
+                proc.stdin.close()
+                proc.stdin = None
+                deadline = time.monotonic() + 5
+                while not pidfile.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        self.fail("request exited before fixture child started")
+                    time.sleep(0.01)
+                self.assertTrue(pidfile.exists(), "fixture child did not start")
+                fixture_process = json.loads(pidfile.read_text())
+                child_group = fixture_process["pgid"]
+                os.kill(fixture_process["pid"], 0)  # Ready fixture is still alive.
+                # Allow the CLI to enter the drain/final-wait state before interruption.
+                time.sleep(0.1)
+                self.assertIsNone(proc.poll(), "request exited before interruption")
+                os.kill(proc.pid, signal.SIGINT)
+                stdout, stderr = proc.communicate(timeout=8)
+                self.assertEqual(proc.returncode, 130, stderr.decode(errors="replace"))
+                self.assertEqual(stdout, b"")
+                if fixture_process is not None:
+                    deadline = time.monotonic() + 5
+                    while self.process_is_live(fixture_process["pid"]) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertFalse(self.process_is_live(fixture_process["pid"]), "fixture child survived interruption")
+
+            finally:
+                self.kill_group(proc.pid)
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                if child_group is None and pidfile.exists():
+                    child_group = json.loads(pidfile.read_text()).get("pgid")
+                if child_group is not None:
+                    self.kill_group(child_group)
+
+    def test_interrupt_escalates_with_exited_leader_holding_pipes(self):
+        self.run_interrupted_fixture("descendant-exits")
+
+    def test_interruptible_final_child_wait_when_child_closed_pipes(self):
+        self.run_interrupted_fixture("closed-descriptors")
 
     def test_interrupt_escalates_after_child_group_leader_exits(self):
         with tempfile.TemporaryDirectory(prefix="mcp-process-") as tmp:
