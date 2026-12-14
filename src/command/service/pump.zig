@@ -1,4 +1,4 @@
-//! Bounded, independent byte streams driven together by POSIX poll.
+//! Bounded, independent byte streams driven by a fixed Zig I/O batch.
 const std = @import("std");
 const process = @import("process.zig");
 
@@ -21,25 +21,20 @@ pub const Stream = struct {
         if (self.flags) |flags| _ = std.c.fcntl(self.sink, std.c.F.SETFL, flags);
         self.flags = null;
     }
-    fn finishOutput(self: *Stream) !void {
+    fn finishOutput(self: *Stream, io: std.Io) !void {
         if (self.finish == .half_close and std.c.shutdown(self.sink, std.c.SHUT.WR) != 0) return error.ShutdownFailed;
         if (self.finish == .close) {
             self.restore();
-            _ = std.c.close(self.sink);
+            (std.Io.File{ .handle = self.sink, .flags = .{ .nonblocking = true } }).close(io);
         }
         self.done = true;
     }
 };
 
-fn retryable() bool {
-    const err = std.c.errno(@as(c_int, -1));
-    return err == .AGAIN or err == .INTR;
-}
-
 /// A close-finish sink transfers ownership, including on error. Sources and
 /// leave-open/half-close sinks remain owned by the caller. Read EOF ends only
 /// that stream, never an independent stream in the opposite direction.
-pub fn run(streams: []Stream) !void {
+pub fn run(io: std.Io, streams: []Stream) !void {
     std.debug.assert(streams.len <= 3);
     defer {
         // stdout and stderr may share an open file description (2>&1).
@@ -48,20 +43,37 @@ pub fn run(streams: []Stream) !void {
             i -= 1;
             const stream = &streams[i];
             stream.restore();
-            if (!stream.done and stream.finish == .close) _ = std.c.close(stream.sink);
+            if (!stream.done and stream.finish == .close) (std.Io.File{ .handle = stream.sink, .flags = .{ .nonblocking = true } }).close(io);
         }
     }
+    // Batch performs writev after readiness. Keep sinks nonblocking: readiness
+    // does not guarantee that a full buffer fits in a pipe, socket, or TTY.
+    // There is no File status-flags API; this is the remaining POSIX boundary.
     for (streams) |*stream| {
         const flags = std.c.fcntl(stream.sink, std.c.F.GETFL);
         if (flags < 0 or std.c.fcntl(stream.sink, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
         stream.flags = flags;
     }
-    var fds: [6]std.posix.pollfd = undefined;
+    // One operation per stream: fill its fixed buffer, then drain it before
+    // reading again. Other streams continue independently under backpressure.
+    // Vectors and buffers must not change until their completion is dequeued.
+    var storage: [3]std.Io.Operation.Storage = undefined;
+    var batch = std.Io.Batch.init(&storage);
+    var pending = [3]bool{ false, false, false };
+    var read_vectors: [3][1][]u8 = undefined;
+    var write_vectors: [3][1][]const u8 = undefined;
+    // Cancel before restoring flags, closing owned sinks, or ending buffer lifetime.
+    defer batch.cancel(io);
     while (true) {
         try process.check();
         var active = false;
         for (streams, 0..) |*stream, i| {
-            if (!stream.done and stream.start == stream.end) {
+            if (stream.done) continue;
+            if (pending[i]) {
+                active = true;
+                continue;
+            }
+            if (stream.start == stream.end) {
                 stream.start = 0;
                 stream.end = 0;
                 if (stream.source == .bytes and !stream.eof) {
@@ -72,47 +84,66 @@ pub fn run(streams: []Stream) !void {
                     stream.source = .{ .bytes = bytes[n..] };
                     stream.eof = n == bytes.len;
                 }
-                if (stream.eof and stream.end == 0) try stream.finishOutput();
+                if (stream.eof and stream.end == 0) {
+                    try stream.finishOutput(io);
+                    continue;
+                }
             }
-            active = active or !stream.done;
-            fds[i * 2] = .{
-                .fd = if (!stream.done and !stream.eof and stream.end < stream.buffer.len and stream.source == .fd) stream.source.fd else -1,
-                .events = std.c.POLL.IN,
-                .revents = 0,
-            };
-            fds[i * 2 + 1] = .{
-                .fd = if (!stream.done and stream.start < stream.end) stream.sink else -1,
-                .events = std.c.POLL.OUT,
-                .revents = 0,
-            };
+            if (stream.start < stream.end) {
+                write_vectors[i] = .{stream.buffer[stream.start..stream.end]};
+                batch.addAt(@intCast(i), .{ .file_write_streaming = .{
+                    .file = .{ .handle = stream.sink, .flags = .{ .nonblocking = true } },
+                    .data = &write_vectors[i],
+                } });
+            } else {
+                read_vectors[i] = .{&stream.buffer};
+                batch.addAt(@intCast(i), .{ .file_read_streaming = .{
+                    .file = .{ .handle = stream.source.fd, .flags = .{ .nonblocking = false } },
+                    .data = &read_vectors[i],
+                } });
+            }
+            pending[i] = true;
+            active = true;
         }
         if (!active) return;
-        const count = streams.len * 2;
-        if (std.c.poll(&fds, @intCast(count), 100) < 0) {
-            if (retryable()) continue;
-            return error.PollFailed;
-        }
-        for (streams, 0..) |*stream, i| {
-            if (stream.done) continue;
-            if ((fds[i * 2].revents & (std.c.POLL.IN | std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
-                const n = std.c.read(stream.source.fd, stream.buffer[stream.end..].ptr, stream.buffer.len - stream.end);
-                if (n == 0) stream.eof = true else if (n < 0) {
-                    if (!retryable()) return error.ReadFailed;
-                } else stream.end += @intCast(n);
+        batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        while (batch.next()) |completion| {
+            const stream = &streams[completion.index];
+            pending[completion.index] = false;
+            switch (completion.result) {
+                .file_read_streaming => |result| {
+                    const n = result catch |err| switch (err) {
+                        error.EndOfStream => {
+                            stream.eof = true;
+                            continue;
+                        },
+                        error.WouldBlock => continue,
+                        else => return error.ReadFailed,
+                    };
+                    if (n == 0) stream.eof = true else stream.end = n;
+                },
+                .file_write_streaming => |result| {
+                    const n = result catch |err| switch (err) {
+                        error.WouldBlock => continue,
+                        error.BrokenPipe => {
+                            if (!stream.drain_on_broken_pipe) return error.WriteFailed;
+                            stream.rejected = true;
+                            stream.eof = true;
+                            stream.start = 0;
+                            stream.end = 0;
+                            try stream.finishOutput(io);
+                            continue;
+                        },
+                        else => return error.WriteFailed,
+                    };
+                    if (n == 0) return error.WriteFailed;
+                    stream.start += n;
+                },
+                else => unreachable,
             }
-            if ((fds[i * 2 + 1].revents & (std.c.POLL.OUT | std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
-                const n = std.c.write(stream.sink, stream.buffer[stream.start..].ptr, stream.end - stream.start);
-                if (n < 0) {
-                    if (stream.drain_on_broken_pipe and std.c.errno(@as(c_int, -1)) == .PIPE) {
-                        stream.rejected = true;
-                        stream.eof = true;
-                        stream.start = 0;
-                        stream.end = 0;
-                        try stream.finishOutput();
-                    } else if (!retryable()) return error.WriteFailed;
-                } else if (n == 0) return error.WriteFailed else stream.start += @intCast(n);
-            }
-            if ((fds[i * 2].revents & std.c.POLL.NVAL) != 0 or (fds[i * 2 + 1].revents & std.c.POLL.NVAL) != 0) return error.InvalidDescriptor;
         }
     }
 }

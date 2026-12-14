@@ -23,7 +23,7 @@ fn spawnPump(a: [2]c_int, b: [2]c_int) !c_int {
             .{ .source = .{ .fd = a[1] }, .sink = b[1], .finish = .half_close },
             .{ .source = .{ .fd = b[1] }, .sink = a[1], .finish = .half_close },
         };
-        pump.run(&streams) catch std.process.exit(2);
+        pump.run(std.testing.io, &streams) catch std.process.exit(2);
         std.process.exit(0);
     }
     _ = std.c.close(a[1]);
@@ -44,6 +44,10 @@ fn waitOk(pid: c_int) !void {
 fn nonblocking(fd: c_int) !void {
     const flags = std.c.fcntl(fd, std.c.F.GETFL);
     if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
+}
+fn smallSendBuffer(fd: c_int) !void {
+    const size: c_int = 4096;
+    if (std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &size, @sizeOf(c_int)) != 0) return error.SetsockoptFailed;
 }
 
 // Exchange data over both socketpairs without ever issuing a large blocking
@@ -87,6 +91,12 @@ fn exchangeBoth(a: c_int, b: c_int, outgoing: []const u8, incoming: []u8) !void 
 test "bounded pump carries large simultaneous traffic in both directions" {
     const a = try pair();
     const b = try pair();
+    // Small send queues force the pump to drain its 16 KiB buffers in pieces
+    // while both directions remain active.
+    try smallSendBuffer(a[0]);
+    try smallSendBuffer(a[1]);
+    try smallSendBuffer(b[0]);
+    try smallSendBuffer(b[1]);
     const pid = try spawnPump(a, b);
     defer cleanupChild(pid);
     defer closeParent(a);
@@ -186,7 +196,7 @@ test "pump restores status flags across sinks sharing an OFD" {
         .{ .source = .{ .bytes = "" }, .sink = p[0] },
         .{ .source = .{ .bytes = "" }, .sink = duplicate },
     };
-    try pump.run(&streams);
+    try pump.run(std.testing.io, &streams);
     try std.testing.expectEqual(before, std.c.fcntl(p[0], std.c.F.GETFL));
     try std.testing.expectEqual(before, std.c.fcntl(duplicate, std.c.F.GETFL));
 }
@@ -198,5 +208,140 @@ test "broken pump sink reports a write failure" {
     _ = std.c.close(p[1]);
     defer _ = std.c.close(p[0]);
     var streams = [_]pump.Stream{.{ .source = .{ .bytes = "broken" }, .sink = p[0] }};
-    try std.testing.expectError(error.WriteFailed, pump.run(&streams));
+    try std.testing.expectError(error.WriteFailed, pump.run(std.testing.io, &streams));
+}
+
+fn expectClosed(fd: c_int) !void {
+    try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(fd, std.c.F.GETFD));
+    try std.testing.expectEqual(std.c.E.BADF, std.c.errno(-1));
+}
+fn closeIfOpen(fd: c_int) void {
+    if (std.c.fcntl(fd, std.c.F.GETFD) >= 0) _ = std.c.close(fd);
+}
+
+test "owned close sinks are closed on early initialization failure" {
+    const first = try pair();
+    const after_invalid = try pair();
+    _ = std.c.close(first[1]);
+    _ = std.c.close(after_invalid[0]);
+    defer closeIfOpen(first[0]);
+    defer closeIfOpen(after_invalid[1]);
+    var streams = [_]pump.Stream{
+        .{ .source = .{ .bytes = "" }, .sink = first[0], .finish = .close },
+        .{ .source = .{ .bytes = "" }, .sink = -1 },
+        .{ .source = .{ .bytes = "" }, .sink = after_invalid[1], .finish = .close },
+    };
+    try std.testing.expectError(error.FcntlFailed, pump.run(std.testing.io, &streams));
+    try expectClosed(first[0]);
+    // Initialization failed before this valid owned sink was visited.
+    try expectClosed(after_invalid[1]);
+}
+
+test "owned close sinks are closed when a write fails" {
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    const broken = try pair();
+    _ = std.c.close(broken[1]);
+    defer closeIfOpen(broken[0]);
+    const other = try pair();
+    defer closeIfOpen(other[1]);
+    defer _ = std.c.close(other[0]);
+    var streams = [_]pump.Stream{
+        .{ .source = .{ .bytes = "broken" }, .sink = broken[0], .finish = .close },
+        .{ .source = .{ .bytes = "" }, .sink = other[1], .finish = .close },
+    };
+    try std.testing.expectError(error.WriteFailed, pump.run(std.testing.io, &streams));
+    try expectClosed(broken[0]);
+    try expectClosed(other[1]);
+}
+
+test "rejected EPIPE input does not stop another output stream" {
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    const rejected = try pair();
+    _ = std.c.close(rejected[1]);
+    defer _ = std.c.close(rejected[0]);
+    const accepted = try pair();
+    defer _ = std.c.close(accepted[0]);
+    defer closeIfOpen(accepted[1]);
+    const message = "independent output still delivered";
+    var streams = [_]pump.Stream{
+        .{ .source = .{ .bytes = "peer rejected this" }, .sink = rejected[0], .drain_on_broken_pipe = true },
+        .{ .source = .{ .bytes = message }, .sink = accepted[1], .finish = .close },
+    };
+    try pump.run(std.testing.io, &streams);
+    try std.testing.expect(streams[0].rejected);
+    var received: [message.len]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, message.len), std.c.read(accepted[0], received[0..].ptr, received.len));
+    try std.testing.expectEqualSlices(u8, message, &received);
+    try expectClosed(accepted[1]);
+}
+
+test "interruption cancels pending operations, closes owned sinks, and restores flags" {
+    const source_a = try pair();
+    const source_b = try pair();
+    const sink_owned = try pair();
+    const sink_borrowed = try pair();
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = std.c.alarm(15);
+        _ = std.c.close(source_a[0]);
+        _ = std.c.close(source_b[0]);
+        _ = std.c.close(sink_owned[0]);
+        _ = std.c.close(sink_borrowed[0]);
+        const original_flags = std.c.fcntl(sink_borrowed[1], std.c.F.GETFL);
+        if (original_flags < 0) std.process.exit(2);
+        const signals = process.Signals.init();
+        var streams = [_]pump.Stream{
+            .{ .source = .{ .fd = source_a[1] }, .sink = sink_owned[1], .finish = .close },
+            .{ .source = .{ .fd = source_b[1] }, .sink = sink_borrowed[1] },
+        };
+        if (pump.run(std.testing.io, &streams)) |_| {
+            signals.deinit();
+            std.process.exit(3);
+        } else |err| {
+            if (err != error.Interrupted) {
+                signals.deinit();
+                std.process.exit(4);
+            }
+        }
+        const closed = std.c.fcntl(sink_owned[1], std.c.F.GETFD) < 0 and std.c.errno(-1) == .BADF;
+        const restored = std.c.fcntl(sink_borrowed[1], std.c.F.GETFL) == original_flags;
+        signals.deinit();
+        std.process.exit(if (closed and restored) 0 else 5);
+    }
+    defer cleanupChild(pid);
+    // Parent only needs its signal target; closing child-side descriptors also
+    // ensures the pending reads cannot complete through an inherited writer.
+    _ = std.c.close(source_a[1]);
+    _ = std.c.close(source_b[1]);
+    _ = std.c.close(sink_owned[1]);
+    _ = std.c.close(sink_borrowed[1]);
+    defer _ = std.c.close(source_a[0]);
+    defer _ = std.c.close(source_b[0]);
+    defer _ = std.c.close(sink_owned[0]);
+    defer _ = std.c.close(sink_borrowed[0]);
+    std.Io.sleep(std.testing.io, .fromMilliseconds(150), .awake) catch {};
+    if (std.c.kill(pid, .INT) != 0) return error.SignalFailed;
+    try waitOk(pid);
+}
+
+test "initialization failure restores flags on sinks sharing an OFD" {
+    const p = try pair();
+    defer _ = std.c.close(p[0]);
+    defer _ = std.c.close(p[1]);
+    const duplicate = std.c.dup(p[0]);
+    try std.testing.expect(duplicate >= 0);
+    defer _ = std.c.close(duplicate);
+    const before = std.c.fcntl(p[0], std.c.F.GETFL);
+    try std.testing.expect(before >= 0);
+    var streams = [_]pump.Stream{
+        .{ .source = .{ .bytes = "" }, .sink = p[0] },
+        .{ .source = .{ .bytes = "" }, .sink = duplicate },
+        .{ .source = .{ .bytes = "" }, .sink = -1 },
+    };
+    try std.testing.expectError(error.FcntlFailed, pump.run(std.testing.io, &streams));
+    try std.testing.expectEqual(before, std.c.fcntl(p[0], std.c.F.GETFL));
+    try std.testing.expectEqual(before, std.c.fcntl(duplicate, std.c.F.GETFL));
 }

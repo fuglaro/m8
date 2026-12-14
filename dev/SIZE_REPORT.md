@@ -163,3 +163,54 @@ Validation:
 Next architectural candidate: the bounded service pump, using the verified
 Batch backend and explicit cancellation/ownership model. Persistent brokers
 and forked launcher/HTTP worker architecture are still unmigrated.
+
+## Bounded service Batch pass
+
+`service/pump.zig` now uses fixed `std.Io.Batch` storage for up to three
+independent streaming file operations. Each stream fills its existing 16 KiB
+buffer and drains it before reading again; vectors/buffers remain stable until
+the completion is dequeued. No traffic collection, threads, fallback poll loop,
+or transport changes were added. `ctx.io` reaches the pump and relay callers.
+
+Timed 100 ms waits preserve signal checks. Deferred Batch cancellation runs
+before flag restoration, owned-sink closure, and buffer teardown. Independent
+EOF/half-close and rejected-input draining are preserved. File closure now uses
+`std.Io.File.close`. The pump deliberately retains POSIX `fcntl` and socket
+write-half shutdown: Batch's POSIX backend does readiness polling followed by
+ordinary readv/writev, so sinks must remain nonblocking for full-buffer writes
+to arbitrary sockets/TTYs. Reverse-order flag restoration still handles sinks
+sharing an open file description. This is not a libc-removal pass.
+
+Native small split bytes (aarch64 macOS / Zig 0.17.1), measured before editing:
+
+| Artifact | curl before | curl after | stdlib before | stdlib after |
+| --- | ---: | ---: | ---: | ---: |
+| `m8` | 274,960 | 274,960 | 275,824 | 275,824 |
+| `m8-mcp` | 351,784 | 351,784 | 661,016 | 661,016 |
+| `m8-service` | 276,088 | 276,200 | 276,472 | 276,584 |
+
+The service increase is 112 bytes with either transport, not a size win. A local
+32 MiB `service send -- cat` roundtrip check (five timed runs after warmup,
+Python subprocess input/output collection) had median 0.422 s before and
+0.402 s after. This is only a throughput-regression sanity check, not a general
+benchmark or evidence about live socket latency.
+
+Validation:
+* `zig build test`: 668 passed, 12 skipped; stdlib transport: 665 passed,
+  15 skipped (680 total each). Pump tests run without named socket binds.
+  Large duplex testing constrains send buffers below the pump buffer size;
+  added tests cover owned sinks on initialization/write errors, rejected input
+  while another stream drains, pending-read interruption cleanup, and shared
+  open-file-description flag restoration after partial initialization.
+* Service integration: 29 tests, 20 passed / 9 socket-bind skips, in both native
+  split transports. Includes large concurrent stdout/stderr, continued request
+  after stdout EOF, child status and broken-output cleanup.
+* MCP protocol: all 11 tests pass in native mono/split, both transports.
+* Native small mono/split and x86_64-linux-musl mono/split builds pass, both
+  transports. Linux results are compilation only, not runtime acceptance.
+* `git diff --check` passes. Full `tests/mcp_acceptance.sh` still stops at its
+  initial local socket-bind probe with EPERM; unrestricted macOS/Linux live
+  service/HTTP lifecycle acceptance remains outstanding.
+
+Persistent brokers, connection deadlines, process-group supervision, and
+launcher/HTTP worker architecture are unchanged and retain OS-specific code.

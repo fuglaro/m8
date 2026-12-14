@@ -227,13 +227,13 @@ pub fn connectSocket(path: []const u8) !c_int {
     return fd;
 }
 
-pub fn relayFd(fd: c_int, input_fd: c_int, output_fd: c_int) !void {
-    defer _ = std.c.close(fd);
+pub fn relayFd(io: std.Io, fd: c_int, input_fd: c_int, output_fd: c_int) !void {
+    defer (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(io);
     var streams = [_]pump.Stream{
         .{ .source = .{ .fd = input_fd }, .sink = fd, .finish = .half_close },
         .{ .source = .{ .fd = fd }, .sink = output_fd },
     };
-    try pump.run(&streams);
+    try pump.run(io, &streams);
 }
 
 fn help(ctx: Ctx, w: *std.Io.Writer) !void {
@@ -359,7 +359,7 @@ fn connectCommand(ctx: Ctx, args: []const []const u8) !u8 {
     defer dir.close(ctx.io);
     const fd = try connectOrStart(ctx, dir, path, name, instance, override);
     // Startup lock and launcher are gone before relaying the first request.
-    try relayFd(fd, 0, 1);
+    try relayFd(ctx.io, fd, 0, 1);
     return 0;
 }
 
@@ -546,7 +546,7 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
         .{ .source = .{ .fd = @intCast(child.stdout.?.handle) }, .sink = 1 },
         .{ .source = .{ .fd = @intCast(child.stderr.?.handle) }, .sink = 2 },
     };
-    try pump.run(&streams);
+    try pump.run(ctx.io, &streams);
     const status = try process.wait(ctx.io, pid);
     reaped = true;
     if (status == 0 and streams[0].rejected) return error.WriteFailed;
