@@ -22,19 +22,11 @@ pub fn writeLine(writer: *std.Io.Writer, body: []const u8) !void {
     try writer.flush();
 }
 
-/// Write a complete byte slice to a POSIX descriptor, tolerating short writes.
-pub fn writeFd(fd: c_int, bytes: []const u8) !void {
-    var at: usize = 0;
-    while (at < bytes.len) {
-        const n = posix_write(fd, bytes[at..].ptr, bytes.len - at);
-        if (n <= 0) return error.WriteFailed;
-        at += @intCast(n);
-    }
+/// Write a complete message through Zig's streaming file interface.
+pub fn writeFd(io: std.Io, fd: c_int, bytes: []const u8) !void {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    try file.writeStreamingAll(io, bytes);
 }
-extern "c" fn write(c_int, [*]const u8, usize) isize;
-extern "c" fn pipe([*]c_int) c_int;
-extern "c" fn close(c_int) c_int;
-fn posix_write(fd: c_int, bytes: [*]const u8, len: usize) isize { return write(fd, bytes, len); }
 
 /// Read a newline-terminated JSON message, permitting fragmentation and CRLF.
 pub fn readLine(allocator: std.mem.Allocator, fd: c_int, buffer: *std.ArrayList(u8)) !?[]const u8 {
@@ -46,18 +38,16 @@ pub fn readLine(allocator: std.mem.Allocator, fd: c_int, buffer: *std.ArrayList(
             buffer.items.len -= at + 1;
             return line;
         }
-        const n = read(fd, &chunk, chunk.len);
+        const n = try std.posix.read(fd, &chunk);
         if (n == 0) {
             if (buffer.items.len == 0) return null;
             const line = try allocator.dupe(u8, std.mem.trimEnd(u8, buffer.items, "\r"));
             buffer.items.len = 0;
             return line;
         }
-        if (n < 0) return error.ReadFailed;
         try buffer.appendSlice(allocator, chunk[0..@intCast(n)]);
     }
 }
-extern "c" fn read(c_int, [*]u8, usize) isize;
 
 /// Tests and transports share strict JSON-RPC envelope validation.
 pub fn validEnvelope(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
@@ -93,11 +83,11 @@ test "MCP stdio messages are newline delimited JSON" {
 
 test "newline framing reads multiple messages coalesced in a pipe" {
     var fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&fds));
-    defer _ = close(fds[0]);
-    try writeFd(fds[1], "{\"id\":1}\n{\"id\":2}\n");
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    try writeFd(std.testing.io, fds[1], "{\"id\":1}\n{\"id\":2}\n");
     // EOF makes a framing regression fail rather than block the test runner.
-    _ = close(fds[1]);
+    _ = std.c.close(fds[1]);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var buffered: std.ArrayList(u8) = .empty;
@@ -107,10 +97,10 @@ test "newline framing reads multiple messages coalesced in a pipe" {
 
 test "newline framing returns a final unterminated message at EOF" {
     var fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&fds));
-    defer _ = close(fds[0]);
-    try writeFd(fds[1], "{\"id\":3}");
-    _ = close(fds[1]);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    try writeFd(std.testing.io, fds[1], "{\"id\":3}");
+    _ = std.c.close(fds[1]);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var buffered: std.ArrayList(u8) = .empty;

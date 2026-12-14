@@ -2,12 +2,7 @@
 const std = @import("std");
 const process = @import("process.zig");
 
-extern "c" fn read(c_int, [*]u8, usize) isize;
-extern "c" fn write(c_int, [*]const u8, usize) isize;
-extern "c" fn close(c_int) c_int;
-extern "c" fn shutdown(c_int, c_int) c_int;
-extern "c" fn fcntl(c_int, c_int, ...) c_int;
-const nonblock: c_int = if (@import("builtin").os.tag == .linux) 0x800 else 4;
+const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
 
 pub const Stream = struct {
     source: union(enum) { fd: c_int, bytes: []const u8 },
@@ -23,14 +18,14 @@ pub const Stream = struct {
     rejected: bool = false,
 
     fn restore(self: *Stream) void {
-        if (self.flags) |flags| _ = fcntl(self.sink, @as(c_int, 4), flags);
+        if (self.flags) |flags| _ = std.c.fcntl(self.sink, std.c.F.SETFL, flags);
         self.flags = null;
     }
     fn finishOutput(self: *Stream) !void {
-        if (self.finish == .half_close and shutdown(self.sink, 1) != 0) return error.ShutdownFailed;
+        if (self.finish == .half_close and std.c.shutdown(self.sink, std.c.SHUT.WR) != 0) return error.ShutdownFailed;
         if (self.finish == .close) {
             self.restore();
-            _ = close(self.sink);
+            _ = std.c.close(self.sink);
         }
         self.done = true;
     }
@@ -53,12 +48,12 @@ pub fn run(streams: []Stream) !void {
             i -= 1;
             const stream = &streams[i];
             stream.restore();
-            if (!stream.done and stream.finish == .close) _ = close(stream.sink);
+            if (!stream.done and stream.finish == .close) _ = std.c.close(stream.sink);
         }
     }
     for (streams) |*stream| {
-        const flags = fcntl(stream.sink, @as(c_int, 3));
-        if (flags < 0 or fcntl(stream.sink, @as(c_int, 4), flags | nonblock) < 0) return error.FcntlFailed;
+        const flags = std.c.fcntl(stream.sink, std.c.F.GETFL);
+        if (flags < 0 or std.c.fcntl(stream.sink, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
         stream.flags = flags;
     }
     var fds: [6]std.posix.pollfd = undefined;
@@ -82,12 +77,12 @@ pub fn run(streams: []Stream) !void {
             active = active or !stream.done;
             fds[i * 2] = .{
                 .fd = if (!stream.done and !stream.eof and stream.end < stream.buffer.len and stream.source == .fd) stream.source.fd else -1,
-                .events = 1,
+                .events = std.c.POLL.IN,
                 .revents = 0,
             };
             fds[i * 2 + 1] = .{
                 .fd = if (!stream.done and stream.start < stream.end) stream.sink else -1,
-                .events = 4,
+                .events = std.c.POLL.OUT,
                 .revents = 0,
             };
         }
@@ -99,14 +94,14 @@ pub fn run(streams: []Stream) !void {
         }
         for (streams, 0..) |*stream, i| {
             if (stream.done) continue;
-            if ((fds[i * 2].revents & (1 | 8 | 16)) != 0) {
-                const n = read(stream.source.fd, stream.buffer[stream.end..].ptr, stream.buffer.len - stream.end);
+            if ((fds[i * 2].revents & (std.c.POLL.IN | std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                const n = std.c.read(stream.source.fd, stream.buffer[stream.end..].ptr, stream.buffer.len - stream.end);
                 if (n == 0) stream.eof = true else if (n < 0) {
                     if (!retryable()) return error.ReadFailed;
                 } else stream.end += @intCast(n);
             }
-            if ((fds[i * 2 + 1].revents & (4 | 8 | 16)) != 0) {
-                const n = write(stream.sink, stream.buffer[stream.start..].ptr, stream.end - stream.start);
+            if ((fds[i * 2 + 1].revents & (std.c.POLL.OUT | std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                const n = std.c.write(stream.sink, stream.buffer[stream.start..].ptr, stream.end - stream.start);
                 if (n < 0) {
                     if (stream.drain_on_broken_pipe and std.c.errno(@as(c_int, -1)) == .PIPE) {
                         stream.rejected = true;
@@ -117,7 +112,7 @@ pub fn run(streams: []Stream) !void {
                     } else if (!retryable()) return error.WriteFailed;
                 } else if (n == 0) return error.WriteFailed else stream.start += @intCast(n);
             }
-            if ((fds[i * 2].revents & 32) != 0 or (fds[i * 2 + 1].revents & 32) != 0) return error.InvalidDescriptor;
+            if ((fds[i * 2].revents & std.c.POLL.NVAL) != 0 or (fds[i * 2 + 1].revents & std.c.POLL.NVAL) != 0) return error.InvalidDescriptor;
         }
     }
 }

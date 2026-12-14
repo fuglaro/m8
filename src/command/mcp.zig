@@ -5,8 +5,10 @@ const client = @import("mcp/client.zig");
 const broker = @import("mcp/broker.zig");
 const http = @import("mcp/http.zig");
 
+pub const command_name = "mcp";
+
 pub const command: api.Command = .{
-    .name = "mcp",
+    .name = command_name,
     .summary = "compose MCP sessions, requests, and tools",
     .takes = .nothing,
     .run = run,

@@ -36,7 +36,6 @@ fn config(ctx: api.Ctx, args: []const []const u8) !Config {
     return .{ .url = endpoint, .token = token, .timeout = timeout };
 }
 
-
 const HttpReply = struct { body: []const u8, session: ?[]const u8 = null, protocol: ?[]const u8 = null, content_type: ?[]const u8 = null, status: u16 = 200 };
 
 /// The stdio broker owns the local MCP session and its request routing. Its
@@ -244,8 +243,8 @@ fn readResponse(ctx: api.Ctx, cfg: Config, r: *std.Io.Reader, content_type: []co
         // stream can yield its result. The driver forwards it immediately.
         if (cfg.event_fd >= 0) {
             const event = try std.json.Stringify.valueAlloc(a, .{ .event = encoded }, .{});
-            try broker.writeFd(cfg.event_fd, event);
-            try broker.writeFd(cfg.event_fd, "\n");
+            try broker.writeFd(ctx.io, cfg.event_fd, event);
+            try broker.writeFd(ctx.io, cfg.event_fd, "\n");
         }
         data.clearRetainingCapacity();
     }

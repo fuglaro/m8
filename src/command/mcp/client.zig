@@ -4,6 +4,7 @@ const api = @import("../../api.zig");
 const doc = @import("../../m8/doc.zig");
 const params = @import("params.zig");
 const tools = @import("tools.zig");
+const process = @import("../service/process.zig");
 
 pub const Error = error{ InvalidArguments, InvalidResponse, ResponseIdMismatch, RpcFailure, CommandFailed, MissingStdin, MissingResult, InvalidToolResult };
 var next_id: u64 = 1;
@@ -36,75 +37,17 @@ pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u6
 
 const Exchange = struct { response: []const u8, stderr: []const u8, status: u8 };
 
-extern "c" fn read(c_int, [*]u8, usize) isize;
-extern "c" fn write(c_int, [*]const u8, usize) isize;
-extern "c" fn close(c_int) c_int;
-extern "c" fn signal(c_int, usize) usize;
-extern "c" fn poll([*]std.posix.pollfd, usize, c_int) c_int;
-extern "c" fn kill(c_int, c_int) c_int;
-extern "c" fn waitpid(c_int, *c_int, c_int) c_int;
-extern "c" fn usleep(c_uint) c_int;
-
-const interrupted_error = error.Interrupted;
-var interrupt_flag: std.atomic.Value(bool) = .init(false);
-fn onInterrupt(_: c_int) callconv(.c) void {
-    interrupt_flag.store(true, .seq_cst);
-}
-const wait_nohang: c_int = 1;
-fn groupExists(pid: c_int) bool {
-    if (kill(-pid, 0) == 0) return true;
-    return std.c.errno(@as(c_int, -1)) != .SRCH;
-}
-fn stopChildGroup(pid: c_int, status: *c_int) void {
-    var reaped = false;
-    for ([_]c_int{ 2, 15 }) |sig| {
-        _ = kill(-pid, sig);
-        for (0..10) |_| {
-            if (!reaped) {
-                const result = waitpid(pid, status, wait_nohang);
-                if (result == pid or (result < 0 and std.c.errno(@as(c_int, -1)) == .CHILD)) reaped = true;
-            }
-            if (!groupExists(pid)) {
-                if (reaped) return;
-                break;
-            }
-            _ = usleep(25_000);
-        }
-    }
-    _ = kill(-pid, 9);
-    if (!reaped) {
-        while (waitpid(pid, status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
-    }
-}
-
-const poll_in: i16 = 1;
-const poll_out: i16 = 4;
-const poll_hup: i16 = 16;
-const poll_err: i16 = 8;
+const poll_in: i16 = std.c.POLL.IN;
+const poll_out: i16 = std.c.POLL.OUT;
+const poll_hup: i16 = std.c.POLL.HUP;
+const poll_err: i16 = std.c.POLL.ERR;
 
 /// Spawn the supplied argv directly. poll pumps stdin and drains both output
 /// streams in one event loop, avoiding full-duplex pipe stalls.
 fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange {
     if (argv.len == 0) return Error.InvalidArguments;
-    interrupt_flag.store(false, .seq_cst);
-    const old_int = signal(2, @intFromPtr(&onInterrupt));
-    if (old_int == std.math.maxInt(usize)) return error.SignalSetup;
-    const old_term = signal(15, @intFromPtr(&onInterrupt));
-    if (old_term == std.math.maxInt(usize)) {
-        _ = signal(2, old_int);
-        return error.SignalSetup;
-    }
-    const old_pipe = signal(13, 1);
-    if (old_pipe == std.math.maxInt(usize)) {
-        _ = signal(2, old_int);
-        _ = signal(15, old_term);
-        return error.SignalSetup;
-    }
-    defer {
-        _ = signal(2, old_int);
-        _ = signal(15, old_term);
-        _ = signal(13, old_pipe);
-    }
+    const signals = process.Signals.init();
+    defer signals.deinit();
     var child = try std.process.spawn(ctx.io, .{
         .argv = argv,
         .pgid = 0,
@@ -116,8 +59,7 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     var reaped = false;
     const pid: c_int = @intCast(child.id orelse return error.MissingChildId);
     defer if (!reaped) {
-        var wait_status: c_int = 0;
-        stopChildGroup(pid, &wait_status);
+        process.stopGroup(ctx.io, pid, true);
     };
     const input = child.stdin orelse return error.MissingPipe;
     const output_file = child.stdout orelse return error.MissingPipe;
@@ -135,50 +77,45 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     };
     var buffer: [16 * 1024]u8 = undefined;
     while (input_open or output_open or error_open) {
-        if (interrupt_flag.load(.seq_cst)) {
-            var wait_status: c_int = 0;
-            stopChildGroup(pid, &wait_status);
-            reaped = true;
-            return interrupted_error;
-        }
+        try process.check();
         fds[0].fd = if (input_open) input.handle else -1;
         fds[1].fd = if (output_open) output_file.handle else -1;
         fds[2].fd = if (error_open) error_file.handle else -1;
         fds[0].events = if (input_open and input_at < bytes.len) poll_out else 0;
         fds[1].events = if (output_open) poll_in else 0;
         fds[2].events = if (error_open) poll_in else 0;
-        const poll_result = poll(&fds, fds.len, 100);
+        const poll_result = std.c.poll(&fds, fds.len, 100);
         if (poll_result < 0) continue;
         if (input_open and input_at < bytes.len and (fds[0].revents & (poll_hup | poll_err)) != 0) return error.WriteFailed;
         if (input_open and (fds[0].revents & (poll_out | poll_hup | poll_err)) != 0) {
             if (input_at == bytes.len) {
-                _ = close(input.handle);
+                _ = std.c.close(input.handle);
                 child.stdin = null;
                 input_open = false;
             } else {
-                const n = write(input.handle, bytes[input_at..].ptr, @min(bytes.len - input_at, 4096));
+                const n = std.c.write(input.handle, bytes[input_at..].ptr, @min(bytes.len - input_at, 4096));
                 if (n <= 0) return error.WriteFailed;
                 input_at += @intCast(n);
             }
         }
         if (output_open and (fds[1].revents & (poll_in | poll_hup | poll_err)) != 0) {
-            const n = read(output_file.handle, &buffer, buffer.len);
+            const n = std.c.read(output_file.handle, &buffer, buffer.len);
             if (n == 0) {
-                _ = close(output_file.handle);
+                _ = std.c.close(output_file.handle);
                 child.stdout = null;
                 output_open = false;
             } else if (n < 0) return error.ReadFailed else try output.appendSlice(ctx.arena, buffer[0..@intCast(n)]);
         }
         if (error_open and (fds[2].revents & (poll_in | poll_hup | poll_err)) != 0) {
-            const n = read(error_file.handle, &buffer, buffer.len);
+            const n = std.c.read(error_file.handle, &buffer, buffer.len);
             if (n == 0) {
-                _ = close(error_file.handle);
+                _ = std.c.close(error_file.handle);
                 child.stderr = null;
                 error_open = false;
             } else if (n < 0) return error.ReadFailed else try diagnostics.appendSlice(ctx.arena, buffer[0..@intCast(n)]);
         }
         if (input_open and input_at == bytes.len) {
-            _ = close(input.handle);
+            _ = std.c.close(input.handle);
             child.stdin = null;
             input_open = false;
         }

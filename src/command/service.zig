@@ -12,86 +12,41 @@ const Ctx = api.Ctx;
 const process = @import("service/process.zig");
 const pump = @import("service/pump.zig");
 
+pub const command_name = "service";
+
 pub const command: api.Command = .{
-    .name = "service",
+    .name = command_name,
     .summary = "connect to and manage local byte-stream services",
     .takes = .nothing,
     .run = run,
     .help = help,
 };
 
-// POSIX ABI used only at the OS boundary. AF_UNIX/SOCK_STREAM are stable on
-// Linux and Darwin; sockaddr_un.sun_path uses each platform's native limit.
-const SockAddrUn = if (builtin.os.tag == .macos) extern struct {
-    len: u8,
-    family: u8,
-    path: [104]u8,
-} else extern struct {
-    family: u16,
-    path: [108]u8,
-};
-// libc keeps errno consistent across Linux and Darwin, including nonblocking IO.
-const osSocketRaw = struct {
-    extern "c" fn socket(c_int, c_int, c_int) c_int;
-}.socket;
-const osBind = struct {
-    extern "c" fn bind(c_int, *const anyopaque, u32) c_int;
-}.bind;
-const osListen = struct {
-    extern "c" fn listen(c_int, c_int) c_int;
-}.listen;
-const osAcceptRaw = struct {
-    extern "c" fn accept(c_int, ?*anyopaque, ?*u32) c_int;
-}.accept;
-const osConnect = struct {
-    extern "c" fn connect(c_int, *const anyopaque, u32) c_int;
-}.connect;
-const osChmod = struct {
-    extern "c" fn chmod([*:0]const u8, c_uint) c_int;
-}.chmod;
-const osUnlink = struct {
-    extern "c" fn unlink([*:0]const u8) c_int;
-}.unlink;
-const osClose = struct {
-    extern "c" fn close(c_int) c_int;
-}.close;
-const osKill = struct {
-    extern "c" fn kill(c_int, c_int) c_int;
-}.kill;
-const osGetSockOpt = struct {
-    extern "c" fn getsockopt(c_int, c_int, c_int, *anyopaque, *u32) c_int;
-}.getsockopt;
-const flock = struct {
-    extern "c" fn flock(c_int, c_int) c_int;
-}.flock;
-const nanosleep = struct {
-    extern "c" fn nanosleep(*const Timespec, ?*Timespec) c_int;
-}.nanosleep;
-const Timespec = extern struct { sec: isize, nsec: isize };
+const SockAddrUn = std.c.sockaddr.un;
 
 fn closeOnExec(fd: c_int) !void {
-    if (std.c.fcntl(fd, @as(c_int, 2), @as(c_int, 1)) != 0) return error.FcntlFailed;
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.FcntlFailed;
 }
 fn osSocket(domain: c_int, kind: c_int, protocol: c_int) c_int {
-    const fd = osSocketRaw(domain, kind, protocol);
+    const fd = std.c.socket(@intCast(domain), @intCast(kind), @intCast(protocol));
     if (fd >= 0) closeOnExec(fd) catch {
-        _ = osClose(fd);
+        _ = std.c.close(fd);
         return -1;
     };
     return fd;
 }
 fn osAccept(fd: c_int) c_int {
-    const client = osAcceptRaw(fd, null, null);
+    const client = std.c.accept(fd, null, null);
     if (client >= 0) closeOnExec(client) catch {
-        _ = osClose(client);
+        _ = std.c.close(client);
         return -1;
     };
     return client;
 }
 
-const af_unix = 1;
-const sock_stream = 1;
-const path_capacity: usize = if (builtin.os.tag == .macos) 104 else 108;
+const af_unix = std.c.AF.UNIX;
+const sock_stream = std.c.SOCK.STREAM;
+const path_capacity: usize = @typeInfo(@FieldType(SockAddrUn, "path")).array.len;
 /// Validate a single filesystem component (service name or instance).
 pub fn validComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 128 or (value[0] == '.' or value[0] == '-')) return false;
@@ -122,7 +77,7 @@ fn address(path: []const u8) !SockAddrUn {
     if (path.len == 0 or path.len >= path_capacity) return error.SocketPathTooLong;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidSocketPath;
     var addr: SockAddrUn = undefined;
-    addr.family = af_unix;
+    addr.family = @intCast(af_unix);
     if (builtin.os.tag == .macos) addr.len = @intCast(socketAddressLength(path));
     @memset(&addr.path, 0);
     @memcpy(addr.path[0..path.len], path);
@@ -136,7 +91,7 @@ pub const Listener = struct {
 
     pub fn deinit(self: Listener) void {
         self.endpoint.deinit();
-        _ = osClose(self.fd);
+        _ = std.c.close(self.fd);
     }
 };
 
@@ -149,9 +104,9 @@ pub fn listenRestricted(allocator: std.mem.Allocator, path: []const u8) !Listene
     errdefer allocator.free(z);
     const fd = osSocket(af_unix, sock_stream, 0);
     if (fd < 0) return error.SocketFailed;
-    errdefer _ = osClose(fd);
+    errdefer _ = std.c.close(fd);
     const old_mask = std.c.umask(0o077);
-    const bound = osBind(fd, &addr, socketAddressLength(path));
+    const bound = std.c.bind(fd, @ptrCast(&addr), socketAddressLength(path));
     const bind_error = std.c.errno(bound);
     _ = std.c.umask(old_mask);
     if (bound != 0) {
@@ -165,8 +120,8 @@ pub fn listenRestricted(allocator: std.mem.Allocator, path: []const u8) !Listene
     if (stat.mode & 0o170000 != 0o140000 or stat.uid != std.c.geteuid()) return error.InvalidSocketEndpoint;
     const endpoint: Endpoint = .{ .path = z, .allocator = allocator, .stat = stat };
     errdefer endpoint.remove();
-    if (osChmod(z, 0o600) != 0) return error.PermissionFailed;
-    if (osListen(fd, 64) != 0) return error.ListenFailed;
+    if (std.c.chmod(z, 0o600) != 0) return error.PermissionFailed;
+    if (std.c.listen(fd, 64) != 0) return error.ListenFailed;
     return .{ .fd = fd, .endpoint = endpoint };
 }
 
@@ -221,7 +176,7 @@ pub const Endpoint = struct {
     fn remove(self: Endpoint) void {
         const current = metadata(std.c.AT.FDCWD, self.path.ptr) catch return;
         if (current.dev == self.stat.dev and current.ino == self.stat.ino and current.mode & 0o170000 == 0o140000) {
-            _ = osUnlink(self.path);
+            _ = std.c.unlink(self.path);
         }
     }
 };
@@ -242,18 +197,18 @@ pub fn connectSocket(path: []const u8) !c_int {
     const addr = try address(path);
     const fd = osSocket(af_unix, sock_stream, 0);
     if (fd < 0) return error.SocketFailed;
-    errdefer _ = osClose(fd);
-    const flags = std.c.fcntl(fd, @as(c_int, 3));
-    const nonblock: c_int = if (builtin.os.tag == .linux) 0x800 else 4;
-    if (flags < 0 or std.c.fcntl(fd, @as(c_int, 4), flags | nonblock) != 0) return error.FcntlFailed;
-    defer _ = std.c.fcntl(fd, @as(c_int, 4), flags);
-    if (osConnect(fd, &addr, socketAddressLength(path)) != 0) {
+    errdefer _ = std.c.close(fd);
+    const flags = std.c.fcntl(fd, std.c.F.GETFL);
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) != 0) return error.FcntlFailed;
+    defer _ = std.c.fcntl(fd, std.c.F.SETFL, flags);
+    if (std.c.connect(fd, @ptrCast(&addr), socketAddressLength(path)) != 0) {
         switch (std.c.errno(@as(c_int, -1))) {
             .NOENT, .CONNREFUSED => return error.ConnectFailed,
             .ACCES, .PERM => return error.PermissionDenied,
             .AGAIN => return error.ServiceBusy,
             .INPROGRESS => {
-                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = 4, .revents = 0 }};
+                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
                 for (0..10) |_| {
                     try process.check();
                     const result = std.c.poll(&fds, 1, 100);
@@ -261,9 +216,9 @@ pub fn connectSocket(path: []const u8) !c_int {
                     if (result <= 0) continue;
                     var socket_error: c_int = 0;
                     var len: u32 = @sizeOf(c_int);
-                    const level: c_int = if (builtin.os.tag == .linux) 1 else 0xffff;
-                    const option: c_int = if (builtin.os.tag == .linux) 4 else 0x1007;
-                    if (osGetSockOpt(fd, level, option, &socket_error, &len) != 0) return error.ConnectProbeFailed;
+                    const level = std.c.SOL.SOCKET;
+                    const option = std.c.SO.ERROR;
+                    if (std.c.getsockopt(fd, level, option, &socket_error, &len) != 0) return error.ConnectProbeFailed;
                     if (socket_error == 0) return fd;
                     if (socket_error == @backingInt(std.c.E.CONNREFUSED) or socket_error == @backingInt(std.c.E.NOENT)) return error.ConnectFailed;
                     return error.ConnectProbeFailed;
@@ -277,7 +232,7 @@ pub fn connectSocket(path: []const u8) !c_int {
 }
 
 pub fn relayFd(fd: c_int, input_fd: c_int, output_fd: c_int) !void {
-    defer _ = osClose(fd);
+    defer _ = std.c.close(fd);
     var streams = [_]pump.Stream{
         .{ .source = .{ .fd = input_fd }, .sink = fd, .finish = .half_close },
         .{ .source = .{ .fd = fd }, .sink = output_fd },
@@ -291,7 +246,7 @@ pub fn acceptLoop(listener: c_int, comptime handler: anytype, context: anytype) 
     while (true) {
         const client = osAccept(listener);
         if (client < 0) return error.AcceptFailed;
-        defer _ = osClose(client);
+        defer _ = std.c.close(client);
         try handler(context, client);
     }
 }
@@ -347,7 +302,7 @@ pub fn main(ctx: Ctx) !u8 {
 }
 
 fn run(ctx: Ctx) !u8 {
-    const signals = try process.Signals.init();
+    const signals = process.Signals.init();
     defer signals.deinit();
     return main(ctx) catch |err| {
         if (err == error.Interrupted) return process.interruptStatus();
@@ -445,22 +400,22 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
     var locks = try privateChild(ctx, dir, ".locks", true, false);
     defer locks.close(ctx.io);
     const lock_name = try ctx.arena.dupeSentinel(u8, instance, 0);
-    const lock_flags: c_int = if (builtin.os.tag == .linux) 0x40 | 0x20000 | 2 else 0x200 | 0x100 | 2;
+    const lock_flags: std.c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true };
     const lock_fd = lock_open: for (0..10) |attempt| {
         try process.check();
-        const fd = std.c.openat(locks.handle, lock_name.ptr, @bitCast(@as(u32, @intCast(lock_flags))), @as(std.c.mode_t, 0o600));
+        const fd = std.c.openat(locks.handle, lock_name.ptr, lock_flags, @as(std.c.mode_t, 0o600));
         if (fd >= 0) break :lock_open fd;
         const err = std.c.errno(fd);
         // Concurrent first creators can observe a transient ENOENT on Darwin.
         // Retry the same no-follow open; never replace or unlink the lock inode.
         if ((err == .NOENT or err == .INTR) and attempt < 9) {
-            sleepMs(20);
+            try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
             continue;
         }
         try ctx.err.print("m8 service: startup lock open failed: {s}\n", .{@tagName(err)});
         return error.ServiceLockFailed;
     } else return error.ServiceLockFailed;
-    defer _ = osClose(lock_fd);
+    defer _ = std.c.close(lock_fd);
     const lock_stat = try metadata(lock_fd, null);
     if (lock_stat.uid != std.c.geteuid() or lock_stat.mode & 0o170000 != 0o100000 or lock_stat.nlink != 1) {
         try ctx.err.print("m8 service: unsafe startup lock: uid={d} mode={o} links={d}\n", .{ lock_stat.uid, lock_stat.mode, lock_stat.nlink });
@@ -472,23 +427,19 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
         return error.ServiceLockFailed;
     }
     try closeOnExec(lock_fd);
+    const lock_file: std.Io.File = .{ .handle = lock_fd, .flags = .{ .nonblocking = false } };
     var owns_lock = false;
     for (0..500) |_| {
         try process.check();
-        if (flock(lock_fd, 2 | 4) == 0) {
+        if (try lock_file.tryLock(ctx.io, .exclusive)) {
             owns_lock = true;
             break;
         }
-        const err = std.c.errno(@as(c_int, -1));
-        if (err != .AGAIN and err != .INTR) {
-            try ctx.err.print("m8 service: startup flock failed: {s}\n", .{@tagName(err)});
-            return error.ServiceLockFailed;
-        }
         if (try endpointSocket(ctx, dir, instance, path)) |fd| return fd;
-        sleepMs(20);
+        try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
     }
     if (!owns_lock) return error.ServiceStartupTimedOut;
-    defer _ = flock(lock_fd, 8);
+    defer lock_file.unlock(ctx.io);
     if (try endpointSocket(ctx, dir, instance, path)) |fd| return fd;
     const configured = try configuredService(ctx, name);
     const argv = override orelse if (configured) |entry| entry.argv else {
@@ -525,12 +476,12 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
         if (connected) |fd| {
             finished = true;
             if (!startup.finish(true)) {
-                _ = osClose(fd);
+                _ = std.c.close(fd);
                 return error.ServiceLaunchFailed;
             }
             return fd;
         }
-        sleepMs(20);
+        try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
     }
     try ctx.err.print("m8 service: service did not create its socket at {s}\n", .{path});
     return error.ServiceStartupTimedOut;
@@ -543,7 +494,7 @@ fn removeStale(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const u8
     };
     if (before.kind != .unix_domain_socket) return error.EndpointIsNotSocket;
     if (try existingSocket(path)) |fd| {
-        _ = osClose(fd);
+        _ = std.c.close(fd);
         return error.ServiceAlreadyRunning;
     }
     const after = try dir.statFile(ctx.io, instance, .{ .follow_symlinks = false });
@@ -575,7 +526,7 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
     const pid: c_int = @intCast(child.id.?);
     var reaped = false;
     defer {
-        if (!reaped) process.stopGroup(pid, true);
+        if (!reaped) process.stopGroup(ctx.io, pid, true);
         child.id = null;
         if (child.stdin) |input| input.close(ctx.io);
         if (child.stdout) |output| output.close(ctx.io);
@@ -591,7 +542,7 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
         .{ .source = .{ .fd = @intCast(child.stderr.?.handle) }, .sink = 2 },
     };
     try pump.run(&streams);
-    const status = try process.wait(pid);
+    const status = try process.wait(ctx.io, pid);
     reaped = true;
     if (status == 0 and streams[0].rejected) return error.WriteFailed;
     return status;
@@ -731,7 +682,7 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
             if (positional.items.len > 1 and !std.mem.eql(u8, entry.name, positional.items[1])) continue;
             const path = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
             if (try peerPid(path)) |pid| {
-                if (osKill(pid, 2) != 0) return error.ServiceSignalFailed;
+                if (std.c.kill(pid, .INT) != 0) return error.ServiceSignalFailed;
                 stopped += 1;
             }
         }
@@ -745,17 +696,18 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
 
 fn peerPid(path: []const u8) !?c_int {
     const fd = (try existingSocket(path)) orelse return null;
-    defer _ = osClose(fd);
+    defer _ = std.c.close(fd);
     var pid: c_int = -1;
     var length: u32 = @sizeOf(c_int);
     if (builtin.os.tag == .linux) {
+        // Zig 0.17 exposes SO_PEERCRED but not its Linux ucred payload.
         const Cred = extern struct { pid: c_int, uid: u32, gid: u32 };
         var cred: Cred = undefined;
         length = @sizeOf(Cred);
-        if (osGetSockOpt(fd, 1, 17, &cred, &length) != 0 or cred.pid <= 0) return error.PeerIdentityUnavailable;
+        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &length) != 0 or cred.pid <= 0) return error.PeerIdentityUnavailable;
         pid = cred.pid;
     } else if (builtin.os.tag == .macos) {
-        if (osGetSockOpt(fd, 0, 2, &pid, &length) != 0 or pid <= 0) return error.PeerIdentityUnavailable;
+        if (std.c.getsockopt(fd, 0, 2, &pid, &length) != 0 or pid <= 0) return error.PeerIdentityUnavailable;
     } else return null;
     return pid;
 }
@@ -766,10 +718,6 @@ fn usage(ctx: Ctx, text: []const u8) !u8 {
 }
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
-}
-fn sleepMs(ms: u64) void {
-    const ts = Timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    _ = nanosleep(&ts, null);
 }
 
 test "Unix socket address matches the native sockaddr_un layout" {

@@ -50,10 +50,16 @@ fn kept(comptime ms: anytype) []const type {
         @setEvalBranchQuota(100_000);
         var out: []const type = &.{};
         for (ms) |m| {
-            if (!apart(m.command.name)) out = out ++ &[_]type{m};
+            if (!apart(moduleName(m))) out = out ++ &[_]type{m};
         }
         return out;
     }
+}
+
+/// Dependency-bearing commands can expose their name without resolving the
+/// command value (and hence its runtime function pointers) in unrelated builds.
+fn moduleName(comptime m: type) []const u8 {
+    return if (@hasDecl(m, "command_name")) m.command_name else m.command.name;
 }
 
 fn apart(name: []const u8) bool {
@@ -91,7 +97,7 @@ pub const prefix = "m8-";
 /// not among the ones the launcher holds.
 pub fn commandAt(comptime name: []const u8) ?Command {
     comptime {
-        for (every) |m| if (std.mem.eql(u8, m.command.name, name)) return m.command;
+        for (every) |m| if (std.mem.eql(u8, moduleName(m), name)) return m.command;
         return null;
     }
 }
@@ -201,4 +207,11 @@ test "the commands are exactly the files in src/command" {
         }
     }
     try testing.expectEqual(all.len, count);
+}
+
+test "command metadata does not resolve runtime implementations" {
+    try testing.expectEqualStrings("metadata-only", moduleName(struct {
+        pub const command_name = "metadata-only";
+    }));
+    inline for (every) |m| try testing.expectEqualStrings(m.command.name, moduleName(m));
 }
