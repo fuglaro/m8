@@ -35,14 +35,6 @@ fn osSocket(domain: c_int, kind: c_int, protocol: c_int) c_int {
     };
     return fd;
 }
-fn osAccept(fd: c_int) c_int {
-    const client = std.c.accept(fd, null, null);
-    if (client >= 0) closeOnExec(client) catch {
-        _ = std.c.close(client);
-        return -1;
-    };
-    return client;
-}
 
 const af_unix = std.c.AF.UNIX;
 const sock_stream = std.c.SOCK.STREAM;
@@ -73,9 +65,13 @@ fn socketAddressLength(path: []const u8) u32 {
     return @intCast(@offsetOf(SockAddrUn, "path") + path.len + terminator);
 }
 
-fn address(path: []const u8) !SockAddrUn {
+fn validateSocketPath(path: []const u8) !void {
     if (path.len == 0 or path.len >= path_capacity) return error.SocketPathTooLong;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidSocketPath;
+}
+
+fn address(path: []const u8) !SockAddrUn {
+    try validateSocketPath(path);
     var addr: SockAddrUn = undefined;
     addr.family = @intCast(af_unix);
     if (builtin.os.tag == .macos) addr.len = @intCast(socketAddressLength(path));
@@ -86,34 +82,35 @@ fn address(path: []const u8) !SockAddrUn {
 
 /// A listener keeps its filesystem identity alive until guarded cleanup runs.
 pub const Listener = struct {
-    fd: c_int,
+    server: std.Io.net.Server,
     endpoint: Endpoint,
 
-    pub fn deinit(self: Listener) void {
+    pub fn deinit(self: *Listener, io: std.Io) void {
         self.endpoint.deinit();
-        _ = std.c.close(self.fd);
+        self.server.deinit(io);
     }
 };
 
 /// Bind a user-only Unix listener with ownership-aware cleanup. Existing
 /// endpoints are never unlinked: the launcher must first prove staleness.
-pub fn listenRestricted(allocator: std.mem.Allocator, path: []const u8) !Listener {
-    const addr = try address(path);
+pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Listener {
+    // UnixAddress.init uses a platform-independent maximum. Keep the native
+    // pathname/NUL checks before passing it to the backend (Darwin is shorter).
+    try validateSocketPath(path);
+    const addr = try std.Io.net.UnixAddress.init(path);
     // Allocate before bind, so allocation failure cannot leave an endpoint.
     const z = try allocator.dupeSentinel(u8, path, 0);
     errdefer allocator.free(z);
-    const fd = osSocket(af_unix, sock_stream, 0);
-    if (fd < 0) return error.SocketFailed;
-    errdefer _ = std.c.close(fd);
+    // Io has no per-listener filesystem permissions option. Restrict creation
+    // itself, not just the later chmod, so there is no world-accessible window.
     const old_mask = std.c.umask(0o077);
-    const bound = std.c.bind(fd, @ptrCast(&addr), socketAddressLength(path));
-    const bind_error = std.c.errno(bound);
+    var server = addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
+        _ = std.c.umask(old_mask);
+        if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
+        return err;
+    };
     _ = std.c.umask(old_mask);
-    if (bound != 0) {
-        const err = bind_error;
-        if (err == .PERM or err == .ACCES) return error.SocketsUnavailable;
-        return error.BindFailed;
-    }
+    errdefer server.deinit(io);
     // If metadata cannot be established, leave the pathname alone rather than
     // guessing which endpoint to delete. A later launcher can recover staleness.
     const stat = try metadata(std.c.AT.FDCWD, z.ptr);
@@ -121,16 +118,15 @@ pub fn listenRestricted(allocator: std.mem.Allocator, path: []const u8) !Listene
     const endpoint: Endpoint = .{ .path = z, .allocator = allocator, .stat = stat };
     errdefer endpoint.remove();
     if (std.c.chmod(z, 0o600) != 0) return error.PermissionFailed;
-    if (std.c.listen(fd, 64) != 0) return error.ListenFailed;
-    return .{ .fd = fd, .endpoint = endpoint };
+    return .{ .server = server, .endpoint = endpoint };
 }
 
 /// Raw-fd variant for callers that manage their own endpoint lifecycle. Prefer
 /// listenRestricted when the server needs automatic ownership-aware cleanup.
-pub fn bindRestricted(path: []const u8) !c_int {
-    const listener = try listenRestricted(std.heap.page_allocator, path);
+pub fn bindRestricted(io: std.Io, path: []const u8) !c_int {
+    const listener = try listenRestricted(io, std.heap.page_allocator, path);
     listener.endpoint.allocator.free(listener.endpoint.path);
-    return listener.fd;
+    return listener.server.socket.handle;
 }
 
 const Metadata = struct { dev: u64, ino: u64, mode: u32, uid: u32, nlink: u64 };
@@ -184,11 +180,11 @@ pub const Endpoint = struct {
 /// Read the one-shot endpoint supplied by the launcher on stdin, then bind it.
 /// The launcher closes stdin after writing the path; an optional final newline
 /// is accepted for shell-friendly implementations of the contract.
-pub fn bindFromStdin(reader: *std.Io.Reader, allocator: std.mem.Allocator) !c_int {
+pub fn bindFromStdin(io: std.Io, reader: *std.Io.Reader, allocator: std.mem.Allocator) !c_int {
     const bytes = try reader.allocRemaining(allocator, .limited(path_capacity));
     const path = std.mem.trimEnd(u8, bytes, "\r\n");
     if (path.len == 0 or std.mem.indexOfAny(u8, path, "\r\n") != null) return error.InvalidSocketPath;
-    return bindRestricted(path);
+    return bindRestricted(io, path);
 }
 
 /// Connect to a service and carry arbitrary bytes in both directions using
@@ -238,17 +234,6 @@ pub fn relayFd(fd: c_int, input_fd: c_int, output_fd: c_int) !void {
         .{ .source = .{ .fd = fd }, .sink = output_fd },
     };
     try pump.run(&streams);
-}
-
-/// Accept and dispatch connections sequentially. Protocol adapters can use
-/// this primitive and own their per-connection/session semantics.
-pub fn acceptLoop(listener: c_int, comptime handler: anytype, context: anytype) !void {
-    while (true) {
-        const client = osAccept(listener);
-        if (client < 0) return error.AcceptFailed;
-        defer _ = std.c.close(client);
-        try handler(context, client);
-    }
 }
 
 fn help(ctx: Ctx, w: *std.Io.Writer) !void {
@@ -340,7 +325,8 @@ fn privateChild(ctx: Ctx, parent: std.Io.Dir, name: []const u8, create: bool, it
     if (stat.uid != std.c.geteuid()) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o700 != 0o700) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o7777 != 0o700) {
-        if (!create or std.c.fchmod(dir.handle, 0o700) != 0) return error.UnsafeServiceDirectory;
+        if (!create) return error.UnsafeServiceDirectory;
+        dir.setPermissions(ctx.io, .fromMode(0o700)) catch return error.UnsafeServiceDirectory;
     }
     return dir;
 }
@@ -399,35 +385,54 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
     // legitimate instance name (for example an instance named "0.starting").
     var locks = try privateChild(ctx, dir, ".locks", true, false);
     defer locks.close(ctx.io);
-    const lock_name = try ctx.arena.dupeSentinel(u8, instance, 0);
-    const lock_flags: std.c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true };
-    const lock_fd = lock_open: for (0..10) |attempt| {
+    const lock_file = lock_open: for (0..10) |attempt| {
         try process.check();
-        const fd = std.c.openat(locks.handle, lock_name.ptr, lock_flags, @as(std.c.mode_t, 0o600));
-        if (fd >= 0) break :lock_open fd;
-        const err = std.c.errno(fd);
-        // Concurrent first creators can observe a transient ENOENT on Darwin.
-        // Retry the same no-follow open; never replace or unlink the lock inode.
-        if ((err == .NOENT or err == .INTR) and attempt < 9) {
-            try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
-            continue;
-        }
-        try ctx.err.print("m8 service: startup lock open failed: {s}\n", .{@tagName(err)});
-        return error.ServiceLockFailed;
+        // Exclusive creation is non-truncating and cannot replace/follow an
+        // existing symlink. If the name already exists, open that inode with
+        // symlink following explicitly disabled.
+        const file = locks.createFile(ctx.io, instance, .{
+            .read = true,
+            .truncate = false,
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        }) catch |create_err| switch (create_err) {
+            error.PathAlreadyExists => locks.openFile(ctx.io, instance, .{
+                .mode = .read_write,
+                .follow_symlinks = false,
+            }) catch |open_err| {
+                if (open_err == error.FileNotFound and attempt < 9) {
+                    try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
+                    continue;
+                }
+                try ctx.err.print("m8 service: startup lock open failed: {s}\n", .{@errorName(open_err)});
+                return error.ServiceLockFailed;
+            },
+            error.FileNotFound => {
+                if (attempt < 9) {
+                    try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
+                    continue;
+                }
+                try ctx.err.print("m8 service: startup lock open failed: {s}\n", .{@errorName(create_err)});
+                return error.ServiceLockFailed;
+            },
+            else => {
+                try ctx.err.print("m8 service: startup lock open failed: {s}\n", .{@errorName(create_err)});
+                return error.ServiceLockFailed;
+            },
+        };
+        break :lock_open file;
     } else return error.ServiceLockFailed;
-    defer _ = std.c.close(lock_fd);
+    defer lock_file.close(ctx.io);
+    const lock_fd = lock_file.handle;
     const lock_stat = try metadata(lock_fd, null);
     if (lock_stat.uid != std.c.geteuid() or lock_stat.mode & 0o170000 != 0o100000 or lock_stat.nlink != 1) {
         try ctx.err.print("m8 service: unsafe startup lock: uid={d} mode={o} links={d}\n", .{ lock_stat.uid, lock_stat.mode, lock_stat.nlink });
         return error.ServiceLockFailed;
     }
-    if (std.c.fchmod(lock_fd, 0o600) != 0) {
-        const err = std.c.errno(@as(c_int, -1));
-        try ctx.err.print("m8 service: startup lock chmod failed: {s}\n", .{@tagName(err)});
+    lock_file.setPermissions(ctx.io, .fromMode(0o600)) catch |err| {
+        try ctx.err.print("m8 service: startup lock chmod failed: {s}\n", .{@errorName(err)});
         return error.ServiceLockFailed;
-    }
-    try closeOnExec(lock_fd);
-    const lock_file: std.Io.File = .{ .handle = lock_fd, .flags = .{ .nonblocking = false } };
+    };
     var owns_lock = false;
     for (0..500) |_| {
         try process.check();
@@ -758,4 +763,86 @@ test "socket path is bounded and joins expected endpoint" {
 test {
     _ = @import("service/pump_test.zig");
     _ = @import("service/process_test.zig");
+}
+
+test "startup lock reuses its inode without truncation and closes on failure" {
+    var invocation = try @import("../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const ctx = invocation.ctx(&.{}, null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var locks = try privateChild(ctx, tmp.dir, ".locks", true, false);
+    defer locks.close(ctx.io);
+    const file = try locks.createFile(ctx.io, "0", .{ .read = true });
+    defer file.close(ctx.io);
+    try file.writeStreamingAll(ctx.io, "keep this lock inode");
+    const before = try file.stat(ctx.io);
+    for (0..2) |_| {
+        // No endpoint and no configured command: acquire/release the lock,
+        // but never reach process launch or require local socket permission.
+        try std.testing.expectError(error.MissingServiceCommand, connectOrStart(ctx, tmp.dir, "/unused", "demo", "0", null));
+        const after = try locks.statFile(ctx.io, "0", .{ .follow_symlinks = false });
+        try std.testing.expectEqual(before.inode, after.inode);
+        try std.testing.expectEqual(before.size, after.size);
+        try std.testing.expect(try file.tryLock(ctx.io, .exclusive));
+        file.unlock(ctx.io);
+    }
+}
+
+test "startup lock rejects symlinks and multiply linked files without modifying them" {
+    var invocation = try @import("../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const ctx = invocation.ctx(&.{}, null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var locks = try privateChild(ctx, tmp.dir, ".locks", true, false);
+    defer locks.close(ctx.io);
+    const file = try locks.createFile(ctx.io, "target", .{ .read = true });
+    defer file.close(ctx.io);
+    try file.writeStreamingAll(ctx.io, "untouched");
+    const before = try file.stat(ctx.io);
+    try locks.symLink(ctx.io, "target", "symlink", .{});
+    try locks.hardLink("target", locks, "hardlink", ctx.io, .{});
+    for ([_][]const u8{ "symlink", "hardlink" }) |name| {
+        try std.testing.expectError(error.ServiceLockFailed, connectOrStart(ctx, tmp.dir, "/unused", "demo", name, null));
+    }
+    const after = try file.stat(ctx.io);
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(before.size, after.size);
+    try std.testing.expectEqual(before.permissions, after.permissions);
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try locks.statFile(ctx.io, "symlink", .{ .follow_symlinks = false })).kind);
+    try std.testing.expectEqual(@as(std.Io.File.NLink, 2), after.nlink);
+}
+
+test "typed Unix listener restricts access, accepts CLOEXEC streams, and preserves a replacement" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "socket" });
+    defer a.free(path);
+    var listener = listenRestricted(io, a, path) catch |err| switch (err) {
+        error.SocketsUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    var closed = false;
+    defer if (!closed) listener.deinit(io);
+    const stat = try metadata(std.c.AT.FDCWD, listener.endpoint.path.ptr);
+    try std.testing.expectEqual(@as(u32, 0o600), stat.mode & 0o7777);
+    try std.testing.expect(std.c.fcntl(listener.server.socket.handle, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const addr = try std.Io.net.UnixAddress.init(path);
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try listener.server.accept(io);
+    defer accepted.close(io);
+    try std.testing.expect(std.c.fcntl(accepted.socket.handle, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    // Cleanup owns the bound inode, not any later replacement at its pathname.
+    try tmp.dir.rename("socket", tmp.dir, "old-socket", io);
+    const replacement = try tmp.dir.createFile(io, "socket", .{});
+    replacement.close(io);
+    listener.deinit(io);
+    closed = true;
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, "socket", .{})).kind);
 }

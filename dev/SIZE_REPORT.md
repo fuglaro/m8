@@ -62,3 +62,50 @@ x86_64-linux-musl without adding libc linkage to the launcher.
 Both native unit-test configurations pass. Native mono/split builds and both
 Linux split cross-builds compile. The full live acceptance matrix cannot run
 in this environment: its initial socket-bind probe fails with `EPERM`.
+
+## Typed listener / startup-lock pass
+
+Zig 0.17.1, aarch64 macOS, `-Dsmall=true -Dsplit=all`, temporary install
+prefixes under `$TMPDIR`. Curl baseline was remeasured before editing; the
+stdlib baseline is the previous checkpoint above.
+
+| Artifact | curl before | curl after | stdlib before | stdlib after |
+| --- | ---: | ---: | ---: | ---: |
+| `m8` | 274,960 | 274,960 | 275,824 | 275,824 |
+| `m8-mcp` | 351,704 | 351,512 | 660,984 | 660,824 |
+| `m8-service` | 275,816 | 276,088 | 276,392 | 276,472 |
+
+Again effectively unchanged, not a size win. No HTTP/provider selection or
+libc linkage settings changed.
+
+* Restricted listeners now use `std.Io.net.UnixAddress.listen` and own a
+  `std.Io.net.Server`; `ctx.io` reaches creation and destruction. Native path
+  validation, restrictive creation umask, permission checks and inode-guarded
+  endpoint cleanup remain. The umask and ownership/device metadata boundary
+  remains OS-specific: stdlib does not expose all the needed information.
+* Startup lock files use exclusive `Dir.createFile`, falling back to
+  `Dir.openFile` with `follow_symlinks = false`, plus `File.close` and
+  `File.setPermissions`. No truncation, unlinking or replacement. Existing
+  owner/type/link-count validation remains. Directory permission narrowing
+  uses `Dir.setPermissions`. The unused raw sequential accept helper is gone.
+* Regression tests exercise lock inode reuse/non-truncation, lock release on
+  failure, symlink rejection, and hard-link rejection without modifying the
+  target. A socket lifecycle test checks permissions, CLOEXEC on listener and
+  stdlib-accepted streams, and preservation of a replaced pathname; it skips
+  when socket binds are forbidden.
+
+Deliberately not migrated: production broker accept, connect and the poll
+pumps. `Threaded`'s Unix connect is blocking and has no deadline option;
+accept retries EINTR using Io cancellation, not the service's interruption
+flag. A mechanical substitution would weaken bounded connection/shutdown
+behavior. `File.MultiReader` handles output drains, not simultaneous stdin
+writes. `Io.Batch.awaitConcurrent` requires concurrency support (the test
+module is single-threaded); `awaitAsync` does not guarantee simultaneous
+progress for blocked pipes. These need an explicit cancellation/backend/size
+plan, not another wrapper or a silent behavioral change.
+
+Both unit-test transports pass. Native small mono/split builds and Linux musl
+cross-builds pass for both transports. Live acceptance still stops at the
+socket-bind probe with `EPERM`; filesystem lock tests run without that socket
+permission. Cross-compilation is not Linux runtime acceptance. Production
+MCP/service still link libc; this pass does not claim otherwise.

@@ -228,9 +228,9 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
     const endpoint_bytes = try endpoint_input.allocRemaining(ctx.arena, .limited(109));
     const endpoint_path = std.mem.trimEnd(u8, endpoint_bytes, "\r\n");
     if (endpoint_path.len == 0 or std.mem.indexOfAny(u8, endpoint_path, "\r\n") != null) return error.InvalidSocketEndpoint;
-    const owned_listener = try service.listenRestricted(ctx.arena, endpoint_path);
-    defer owned_listener.deinit();
-    const listener = owned_listener.fd;
+    var owned_listener = try service.listenRestricted(ctx.io, ctx.arena, endpoint_path);
+    defer owned_listener.deinit(ctx.io);
+    const listener = owned_listener.server.socket.handle;
     var child = try std.process.spawn(ctx.io, .{
         .argv = argv[sep + 1 ..],
         .pgid = 0,
@@ -303,6 +303,9 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
             releaseClient(client);
         }
         if ((fds[0].revents & poll_in) != 0) {
+            // Keep this readiness-driven accept until interruption is wired to
+            // Io cancellation: Threaded's blocking Server.accept retries EINTR
+            // without observing process.isInterrupted().
             const fd = std.c.accept(listener, null, null);
             if (fd >= 0) {
                 setNonblocking(fd) catch {
@@ -603,7 +606,7 @@ test "stdio broker initializes once and routes concurrent callers by wrapped ID"
     try invocation.env.put("TMPDIR", "/tmp/tool-temp");
     const endpoint = try std.fmt.allocPrint(invocation.arena.allocator(), "/tmp/mcp-stdio-test-{d}.sock", .{std.c.getpid()});
     const endpoint_line = try std.fmt.allocPrint(invocation.arena.allocator(), "{s}\n", .{endpoint});
-    const probe = service.bindRestricted(endpoint) catch |err| {
+    const probe = service.bindRestricted(std.testing.io, endpoint) catch |err| {
         if (err == error.SocketsUnavailable) return error.SkipZigTest;
         return err;
     };
