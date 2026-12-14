@@ -34,6 +34,43 @@ exclude the system layer.
 * A missing chat pointer follows its parent.
   * A file-read failure is an error, not a missing pointer or a reset.
 
+## MCP service
+
+`core/services.json` selects service launch argv by name. An entry has a
+`command` argv array (or `argv`) and an optional `environment` object whose
+values must all be strings. The nearest `core/services.json` entry for a
+service name wins as a whole; entries for other names merge across core layers.
+
+```json
+{
+  "repo": {
+    "command": ["m8", "mcp", "stdio", "--", "my-mcp-server", "--root", "."]
+  },
+  "remote": {
+    "command": ["m8", "mcp", "stream"],
+    "environment": {
+      "M8_MCP_url": "[\"printenv\",\"MCP_ENDPOINT\"]",
+      "M8_MCP_token": "[\"my-secret-command\",\"token\"]",
+      "M8_MCP_timeout": "[\"printf\",\"30\\n\"]"
+    }
+  }
+}
+```
+
+Connect with `m8 service connect repo 0`; this starts the service on demand
+and relays bytes over its private Unix socket. For HTTP, each `M8_MCP_*`
+setting above is a string containing JSON argv; each command runs once per
+adapter launch, directly without a shell, and stdout supplies the setting.
+The URL is required, token optional, and timeout is seconds (default 30).
+Do not put credentials in command arguments. See [MCP](mcp.md) for transport
+behavior, one-shot requests and tool wrappers.
+
+`m8 service list` lists configured names without requiring `M8_MOB_DIR`.
+Connecting, listing active endpoints, and stopping services require an absolute
+`M8_MOB_DIR`; endpoints live under its `.services/` directory. `m8 service`
+relays bytes and does not parse MCP. Its Unix socket controls who may connect;
+it does not confine a service process or its tools.
+
 ## Core resources
 
 `core/` resolves **per file**, nearest first. A selected file is taken whole;

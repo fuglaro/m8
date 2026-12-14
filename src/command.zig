@@ -35,6 +35,8 @@ const every = .{
     @import("command/models.zig"),
     @import("command/riff.zig"),
     @import("command/register.zig"),
+    @import("command/service.zig"),
+    @import("command/mcp.zig"),
 };
 
 /// The commands this binary holds. `-Dsplit` names the ones built as programs

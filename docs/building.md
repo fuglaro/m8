@@ -47,6 +47,20 @@ where. Symlink `m8-cat` to a binary that holds `cat` and
 it *is* `m8-cat`, the way busybox is: same output, same
 status.
 
+The MCP Streamable HTTP adapter uses the standard-library HTTP client and does
+not require curl in either build. It is separate from `url-provider` below:
+`-Dno-curl-dep` selects that provider's transport and is not needed for MCP.
+The default url-provider uses curl; with `-Dno-curl-dep=true`, that provider
+uses Zig's standard-library HTTP client instead.
+
+The service and MCP commands use POSIX socket/process interfaces and are linked
+against the system libc; the monolithic executable also carries those links
+when it includes them. This requires the platform toolchain's libc, but the
+build fetches no dependencies. Platform checks can reject Unix sockets or
+loopback networking in a sandbox; that is an environment restriction, not a
+claim that those operations work in every sandbox. Some tests additionally use
+Python and `jq` when available.
+
 The url transport is another build-time choice:
 
 ```bash
@@ -69,12 +83,12 @@ the local symbols Mach-O retains after linking. Neither choice changes the
 command line or stored data. `small` does narrow the wire formats and
 builds the toy provider apart, as below.
 
-`no-curl-dep` is comptime-selected in `url-provider`. The
-unused transport is not linked, so the default does not carry
-`std.http` and the self-contained build does not carry the curl
-launcher. The latter is larger because TLS and certificate
-validation have to live somewhere, but only the url command
-pays for them when it is built apart.
+`no-curl-dep` is comptime-selected in `url-provider`. Its unused transport is
+not linked: the default url-provider does not carry the standard-library HTTP
+client, and the self-contained build does not carry the curl launcher. The
+latter is larger because TLS and certificate validation have to live somewhere,
+but only the url command pays for them when built apart. MCP's HTTP adapter is
+separate and uses the standard-library HTTP client in either build.
 
 The wire formats are a build-time choice too:
 

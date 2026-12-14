@@ -63,7 +63,8 @@ that are easy to write, generate and share.
 
 ## Getting started
 
-Zig is the only thing a build needs, and nothing is fetched.
+The Zig toolchain builds the project without fetching dependencies. The service
+and MCP commands also link against the platform's system libc.
 
 ```bash
 zig build -Dsmall=true
@@ -171,6 +172,9 @@ model. The chat is the save file, and forking it forks the world.
   person.
 * [Shields](docs/shields.md) — what a tool runs inside, and why it cannot widen.
 * [Configs](docs/configs.md) — layers, mobs, chats, models and the environment.
+* [MCP](docs/mcp.md) — one-shot clients, multiplexed stdio and Streamable HTTP
+  service adapters, configuration, generated tool wrappers and known limits.
+* [MCP resource example](docs/examples/mcp-resource.md) — compose a resource reader from requests.
 * [Providers](docs/providers.md) — what a provider is, uploads, stats, and
   setting up real models.
 * [Building](docs/building.md) — split commands, wire formats and the url
