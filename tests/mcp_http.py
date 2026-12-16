@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline end-to-end test of mcp request -> service connect -> mcp stream."""
 import concurrent.futures
+import hashlib
 import importlib.util
 import json
 import os
@@ -66,17 +67,23 @@ def main():
         started = []
         launch_log = base / "stream.stderr"
 
-        def call(method, timeout=12):
+        def call(method, timeout=12, params=None):
             # The service intentionally detaches launch diagnostics. Capture only
             # this fixture's stderr so startup failures retain their real cause.
-            argv = [cli, "mcp", "request", method, "--", service, "service", "connect", "remote", "h", "--",
-                    "/bin/sh", "-c", 'log=$1; shift; exec "$@" 2>>"$log"',
-                    "mcp-http-fixture", str(launch_log), service, "mcp", "stream"]
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            argv = [cli, "mcp", "request", method]
+            request_input = None
+            if params is not None:
+                argv.extend(("--params", "-"))
+                request_input = json.dumps(params, ensure_ascii=False).encode("utf-8")
+            argv.extend(("--", service, "service", "connect", "remote", "h", "--",
+                         "/bin/sh", "-c", 'log=$1; shift; exec "$@" 2>>"$log"',
+                         "mcp-http-fixture", str(launch_log), service, "mcp", "stream"))
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE if request_input is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                     start_new_session=True)
             started.append(proc)
             try:
-                out, err = proc.communicate(timeout=timeout)
+                out, err = proc.communicate(input=request_input, timeout=timeout)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGTERM)
                 out, err = proc.communicate(timeout=3)
@@ -97,6 +104,19 @@ def main():
 
         try:
             good("fixture/json")
+            # Keep the request body off argv: exercise --params - with a payload
+            # larger than a typical command-line argument limit, including JSON
+            # escaping and multi-byte UTF-8 characters.
+            unit = 'line one\nquote: "snowman ☃ and emoji 😀"\n'
+            payload = unit * (262144 // len(unit.encode("utf-8")) + 1)
+            payload_bytes = payload.encode("utf-8")
+            assert len(payload_bytes) >= 256 * 1024
+            code, out, err = call("fixture/large", params={"payload": payload})
+            assert code == 0, "large request failed: %s" % err
+            large_result = json.loads(out)
+            assert large_result["fixtureMethod"] == "fixture/large", out
+            assert large_result["payloadBytes"] == len(payload_bytes), out
+            assert large_result["payloadSha256"] == hashlib.sha256(payload_bytes).hexdigest(), out
             good("fixture/sse")
             good("fixture/ping")
             for key in ("initializes", "initialized-notifications"):

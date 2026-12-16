@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Forked HTTP workers for the offline Streamable HTTP integration test."""
+import hashlib
 import json
 import os
 import time
@@ -167,7 +168,17 @@ def handler_class(state):
                 return
             if mode.startswith("delay-"):
                 time.sleep(float(mode[6:]))
-            if mode == "json":
+            if mode == "large":
+                payload = request.get("params", {}).get("payload")
+                if not isinstance(payload, str):
+                    self.send_error(400)
+                    return
+                encoded = payload.encode("utf-8")
+                body = self.result(ident)
+                body["result"]["payloadBytes"] = len(encoded)
+                body["result"]["payloadSha256"] = hashlib.sha256(encoded).hexdigest()
+                self.reply_json(body)
+            elif mode == "json":
                 self.reply_json(self.result(ident))
             else:
                 wrong = b'{"jsonrpc":"2.0","id":999,"result":{}}'

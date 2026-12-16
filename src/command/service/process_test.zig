@@ -44,8 +44,9 @@ test "Startup.finish(true) hands off a detached service without pipeline descrip
         if (std.c.dup2(output[1], 1) < 0 or std.c.dup2(output[1], 2) < 0) std.c._exit(20);
         _ = std.c.close(output[1]);
         var invocation = Invocation.init() catch std.c._exit(21);
-        const ctx = invocation.ctx(&.{}, null);
-        const startup = process.launch(ctx, &.{ "/bin/sh", "-c", script, "service-test", marker }, &invocation.env, "/no-named-socket-test") catch std.c._exit(22);
+        var ctx = invocation.ctx(&.{}, null);
+        ctx.self = @import("test_options").launcher;
+        var startup = process.launch(ctx, &.{ "/bin/sh", "-c", script, "service-test", marker }, &invocation.env, "/no-named-socket-test") catch std.c._exit(22);
         startup.checkAlive() catch std.c._exit(23);
         if (!startup.finish(true)) std.c._exit(24);
         invocation.deinit();
@@ -89,14 +90,61 @@ test "Startup.finish(true) hands off a detached service without pipeline descrip
     try std.testing.expect(getsid(pid) > 0);
     try std.testing.expect(getsid(pid) != getsid(0));
     try std.testing.expect(getsid(pid) != pid); // Not a session leader able to acquire a terminal.
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @enumFromInt(0)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @fromBackingInt(@intCast(0))));
 
     // EOF proves no surviving launcher/service retained the initiating pipe.
     var fds = [_]std.posix.pollfd{.{ .fd = output[0], .events = 1, .revents = 0 }};
     try std.testing.expect(std.c.poll(&fds, 1, 3000) > 0);
     var byte: [1]u8 = undefined;
     try std.testing.expectEqual(@as(isize, 0), std.c.read(output[0], &byte, 1));
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @enumFromInt(0)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "startup release returns failure when the supervisor closes its control pipe" {
+    const io = std.testing.io;
+    var startup: process.Startup = .{ .io = io, .child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec 0<&-; printf x" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) };
+    defer _ = startup.finish(false);
+    var buffer: [8]u8 = undefined;
+    var report = startup.child.stdout.?.readerStreaming(io, &buffer);
+    try std.testing.expectEqual(@as(u8, 'x'), try report.interface.takeByte());
+    // Exercise finish without an enclosing signal scope. Its failed write must
+    // report failure, not terminate the connector with SIGPIPE.
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, &previous);
+    defer std.posix.sigaction(.PIPE, &previous, null);
+    try std.testing.expect(!startup.finish(true));
+    try std.testing.expect(startup.child.id == null);
+    try std.testing.expect(startup.child.stdin == null);
+    try std.testing.expect(startup.child.stdout == null);
+}
+
+test "nested signal scopes share a nonblocking close-on-exec wake pipe" {
+    const posix = std.posix;
+    const outer = process.Signals.init();
+    defer outer.deinit();
+    const fd = process.wakeFd();
+    try std.testing.expect(fd >= 0);
+    const descriptor_flags = std.c.fcntl(fd, std.c.F.GETFD);
+    const status_flags = std.c.fcntl(fd, std.c.F.GETFL);
+    try std.testing.expect((descriptor_flags & @as(c_int, std.c.FD_CLOEXEC)) != 0);
+    try std.testing.expect((status_flags & @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0);
+    {
+        const inner = process.Signals.init();
+        defer inner.deinit();
+        try std.testing.expectEqual(fd, process.wakeFd());
+    }
+    try std.testing.expectEqual(fd, process.wakeFd());
+    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(std.c.getpid(), .CHLD));
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 1000));
+    process.drainWake();
+    fds[0].revents = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&fds, 1, 0));
 }
 
 test "signal scope restores the complete previous action" {
@@ -124,4 +172,67 @@ test "signal scope restores the complete previous action" {
     try std.testing.expectEqual(expected.handler.handler, restored.handler.handler);
     try std.testing.expectEqual(expected.flags, restored.flags);
     try std.testing.expect(posix.sigismember(&restored.mask, .USR1));
+}
+
+test "forked signal scope resets through afterForkChild and cleans up boundedly" {
+    const posix = std.posix;
+    var expected_int: posix.Sigaction = undefined;
+    posix.sigaction(.INT, null, &expected_int);
+
+    const parent_scope = process.Signals.init();
+    defer parent_scope.deinit();
+    try std.testing.expect(process.wakeFd() >= 0);
+
+    var child: c_int = -1;
+    var reaped = false;
+    defer {
+        if (child > 0 and !reaped) {
+            _ = std.c.kill(child, .KILL);
+            var status: c_int = 0;
+            while (std.c.waitpid(child, &status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
+        }
+    }
+
+    child = std.c.fork();
+    try std.testing.expect(child >= 0);
+    if (child == 0) {
+        process.afterForkChild();
+        if (process.wakeFd() != -1) std.c._exit(10);
+
+        var restored: posix.Sigaction = undefined;
+        posix.sigaction(.INT, null, &restored);
+        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) std.c._exit(11);
+
+        const child_scope = process.Signals.init();
+        if (process.wakeFd() < 0) std.c._exit(12);
+        child_scope.deinit();
+        if (process.wakeFd() != -1) std.c._exit(13);
+        posix.sigaction(.INT, null, &restored);
+        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) std.c._exit(14);
+        std.c._exit(0);
+    }
+
+    var status: c_int = 0;
+    var exited = false;
+    // A wedged child must not hang the test suite. The defer above kills and
+    // reaps it on timeout or any assertion failure.
+    for (0..200) |_| {
+        const result = std.c.waitpid(child, &status, std.c.W.NOHANG);
+        if (result == child) {
+            reaped = true;
+            exited = true;
+            break;
+        }
+        if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.ChildWaitFailed;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(exited);
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
+    try std.testing.expect(process.wakeFd() >= 0);
+    process.drainWake();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(std.c.getpid(), .CHLD));
+    var ready = posix.pollfd{ .fd = process.wakeFd(), .events = posix.POLL.IN, .revents = 0 };
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(@ptrCast(&ready), 1, 1000));
+    process.drainWake();
 }

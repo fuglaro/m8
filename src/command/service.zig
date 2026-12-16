@@ -24,18 +24,6 @@ pub const command: api.Command = .{
 
 const SockAddrUn = std.c.sockaddr.un;
 
-fn closeOnExec(fd: c_int) !void {
-    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.FcntlFailed;
-}
-fn osSocket(domain: c_int, kind: c_int, protocol: c_int) c_int {
-    const fd = std.c.socket(@intCast(domain), @intCast(kind), @intCast(protocol));
-    if (fd >= 0) closeOnExec(fd) catch {
-        _ = std.c.close(fd);
-        return -1;
-    };
-    return fd;
-}
-
 const af_unix = std.c.AF.UNIX;
 const sock_stream = std.c.SOCK.STREAM;
 const path_capacity: usize = @typeInfo(@FieldType(SockAddrUn, "path")).array.len;
@@ -103,13 +91,14 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
     errdefer allocator.free(z);
     // Io has no per-listener filesystem permissions option. Restrict creation
     // itself, not just the later chmod, so there is no world-accessible window.
-    const old_mask = std.c.umask(0o077);
-    var server = addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
-        _ = std.c.umask(old_mask);
-        if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
-        return err;
+    var server = blk: {
+        const old_mask = std.c.umask(0o077);
+        defer _ = std.c.umask(old_mask);
+        break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
+            if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
+            return err;
+        };
     };
-    _ = std.c.umask(old_mask);
     errdefer server.deinit(io);
     // If metadata cannot be established, leave the pathname alone rather than
     // guessing which endpoint to delete. A later launcher can recover staleness.
@@ -119,14 +108,6 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
     errdefer endpoint.remove();
     if (std.c.chmod(z, 0o600) != 0) return error.PermissionFailed;
     return .{ .server = server, .endpoint = endpoint };
-}
-
-/// Raw-fd variant for callers that manage their own endpoint lifecycle. Prefer
-/// listenRestricted when the server needs automatic ownership-aware cleanup.
-pub fn bindRestricted(io: std.Io, path: []const u8) !c_int {
-    const listener = try listenRestricted(io, std.heap.page_allocator, path);
-    listener.endpoint.allocator.free(listener.endpoint.path);
-    return listener.server.socket.handle;
 }
 
 const Metadata = struct { dev: u64, ino: u64, mode: u32, uid: u32, nlink: u64 };
@@ -156,14 +137,6 @@ pub const Endpoint = struct {
     allocator: std.mem.Allocator,
     stat: Metadata,
 
-    pub fn init(allocator: std.mem.Allocator, path: []const u8) !Endpoint {
-        const z = try allocator.dupeSentinel(u8, path, 0);
-        errdefer allocator.free(z);
-        const stat = try metadata(std.c.AT.FDCWD, z.ptr);
-        if (stat.mode & 0o170000 != 0o140000 or stat.uid != std.c.geteuid()) return error.InvalidSocketEndpoint;
-        return .{ .path = z, .allocator = allocator, .stat = stat };
-    }
-
     pub fn deinit(self: Endpoint) void {
         defer self.allocator.free(self.path);
         self.remove();
@@ -177,23 +150,14 @@ pub const Endpoint = struct {
     }
 };
 
-/// Read the one-shot endpoint supplied by the launcher on stdin, then bind it.
-/// The launcher closes stdin after writing the path; an optional final newline
-/// is accepted for shell-friendly implementations of the contract.
-pub fn bindFromStdin(io: std.Io, reader: *std.Io.Reader, allocator: std.mem.Allocator) !c_int {
-    const bytes = try reader.allocRemaining(allocator, .limited(path_capacity));
-    const path = std.mem.trimEnd(u8, bytes, "\r\n");
-    if (path.len == 0 or std.mem.indexOfAny(u8, path, "\r\n") != null) return error.InvalidSocketPath;
-    return bindRestricted(io, path);
-}
-
-/// Connect to a service and carry arbitrary bytes in both directions using
-/// bounded buffers. EOF on stdin half-closes only the socket's write side.
-pub fn connectSocket(path: []const u8) !c_int {
+/// Connect with a bounded, interruptible readiness wait. The returned socket
+/// is blocking and close-on-exec; the caller owns it until relay or close.
+pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
     const addr = try address(path);
-    const fd = osSocket(af_unix, sock_stream, 0);
+    const fd = std.c.socket(af_unix, sock_stream, 0);
     if (fd < 0) return error.SocketFailed;
     errdefer _ = std.c.close(fd);
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.SocketFailed;
     const flags = std.c.fcntl(fd, std.c.F.GETFL);
     const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
     if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) != 0) return error.FcntlFailed;
@@ -204,12 +168,28 @@ pub fn connectSocket(path: []const u8) !c_int {
             .ACCES, .PERM => return error.PermissionDenied,
             .AGAIN => return error.ServiceBusy,
             .INPROGRESS => {
-                var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
-                for (0..10) |_| {
+                const signals = process.Signals.init();
+                defer signals.deinit();
+                if (process.wakeFd() < 0) return error.WakeUnavailable;
+                const deadline = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
+                var fds = [_]std.posix.pollfd{
+                    .{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 },
+                    .{ .fd = process.wakeFd(), .events = std.c.POLL.IN, .revents = 0 },
+                };
+                while (true) {
                     try process.check();
-                    const result = std.c.poll(&fds, 1, 100);
-                    if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.PollFailed;
-                    if (result <= 0) continue;
+                    const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
+                    if (remaining <= 0) return error.ServiceBusy;
+                    const timeout: c_int = @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+                    const result = std.c.poll(&fds, fds.len, timeout);
+                    if (result < 0) {
+                        if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+                        return error.PollFailed;
+                    }
+                    if (fds[1].revents != 0) try process.consumeWake();
+                    try process.check();
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.ServiceBusy;
+                    if (fds[0].revents == 0) continue;
                     var socket_error: c_int = 0;
                     var len: u32 = @sizeOf(c_int);
                     const level = std.c.SOL.SOCKET;
@@ -219,7 +199,6 @@ pub fn connectSocket(path: []const u8) !c_int {
                     if (socket_error == @backingInt(std.c.E.CONNREFUSED) or socket_error == @backingInt(std.c.E.NOENT)) return error.ConnectFailed;
                     return error.ConnectProbeFailed;
                 }
-                return error.ServiceBusy;
             },
             else => return error.ConnectProbeFailed,
         }
@@ -278,6 +257,12 @@ pub fn main(ctx: Ctx) !u8 {
         return 0;
     }
     const op = ctx.args[0];
+    if (std.mem.eql(u8, op, "--supervise")) {
+        if (ctx.args.len < 3) return error.InvalidServiceLaunch;
+        try validateSocketPath(ctx.args[1]);
+        if (std.mem.indexOfAny(u8, ctx.args[1], "\r\n") != null) return error.InvalidSocketPath;
+        return process.supervise(ctx, ctx.args[2..], ctx.args[1]);
+    }
     if (std.mem.eql(u8, op, "connect")) return connectCommand(ctx, ctx.args[1..]);
     if (std.mem.eql(u8, op, "send")) return sendCommand(ctx, ctx.args[1..]);
     if (std.mem.eql(u8, op, "list")) return listCommand(ctx, ctx.args[1..]);
@@ -363,8 +348,8 @@ fn connectCommand(ctx: Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
-fn existingSocket(path: []const u8) !?c_int {
-    return connectSocket(path) catch |err| {
+fn existingSocket(io: std.Io, path: []const u8) !?c_int {
+    return connectSocket(io, path) catch |err| {
         if (err == error.ConnectFailed) return null;
         return err;
     };
@@ -376,7 +361,7 @@ fn endpointSocket(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const
         else => return err,
     };
     if (stat.kind != .unix_domain_socket) return error.EndpointIsNotSocket;
-    return existingSocket(path);
+    return existingSocket(ctx.io, path);
 }
 
 fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8, instance: []const u8, override: ?[]const []const u8) !c_int {
@@ -433,17 +418,12 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
         try ctx.err.print("m8 service: startup lock chmod failed: {s}\n", .{@errorName(err)});
         return error.ServiceLockFailed;
     };
-    var owns_lock = false;
     for (0..500) |_| {
         try process.check();
-        if (try lock_file.tryLock(ctx.io, .exclusive)) {
-            owns_lock = true;
-            break;
-        }
+        if (try lock_file.tryLock(ctx.io, .exclusive)) break;
         if (try endpointSocket(ctx, dir, instance, path)) |fd| return fd;
         try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
-    }
-    if (!owns_lock) return error.ServiceStartupTimedOut;
+    } else return error.ServiceStartupTimedOut;
     defer lock_file.unlock(ctx.io);
     if (try endpointSocket(ctx, dir, instance, path)) |fd| return fd;
     const configured = try configuredService(ctx, name);
@@ -462,34 +442,27 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
     };
     try overlays.append(ctx.arena, .{ .key = "M8_SERVICE_SOCKET", .value = path });
     const env = try api.childEnvironment(ctx.arena, ctx, overlays.items);
-    const startup = try process.launch(ctx, argv, env, path);
-    var finished = false;
-    defer if (!finished) {
-        _ = startup.finish(false);
-    };
-    for (0..250) |_| {
+    var startup = try process.launch(ctx, argv, env, path);
+    defer _ = startup.finish(false);
+    const fd: ?c_int = ready: for (0..250) |_| {
         try startup.checkAlive();
         const connected = endpointSocket(ctx, dir, instance, path) catch |err| {
-            // A full backlog is a live listener, not a failed launch. Other
-            // first callers may already be using it: never stop their owner.
-            if (err == error.ServiceBusy) {
-                finished = true;
-                if (!startup.finish(true)) return error.ServiceLaunchFailed;
-            }
+            // A full backlog is a live listener. Release its supervisor rather
+            // than stopping a service that other callers are already using.
+            if (err == error.ServiceBusy) break :ready null;
             return err;
         };
-        if (connected) |fd| {
-            finished = true;
-            if (!startup.finish(true)) {
-                _ = std.c.close(fd);
-                return error.ServiceLaunchFailed;
-            }
-            return fd;
-        }
+        if (connected) |socket| break :ready socket;
         try std.Io.sleep(ctx.io, .fromMilliseconds(20), .awake);
+    } else {
+        try ctx.err.print("m8 service: service did not create its socket at {s}\n", .{path});
+        return error.ServiceStartupTimedOut;
+    };
+    if (!startup.finish(true)) {
+        if (fd) |socket| (std.Io.File{ .handle = socket, .flags = .{ .nonblocking = false } }).close(ctx.io);
+        return error.ServiceLaunchFailed;
     }
-    try ctx.err.print("m8 service: service did not create its socket at {s}\n", .{path});
-    return error.ServiceStartupTimedOut;
+    return fd orelse error.ServiceBusy;
 }
 
 fn removeStale(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const u8) !void {
@@ -498,7 +471,7 @@ fn removeStale(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const u8
         else => return err,
     };
     if (before.kind != .unix_domain_socket) return error.EndpointIsNotSocket;
-    if (try existingSocket(path)) |fd| {
+    if (try existingSocket(ctx.io, path)) |fd| {
         _ = std.c.close(fd);
         return error.ServiceAlreadyRunning;
     }
@@ -529,10 +502,8 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
     // Reinstall SIGPIPE protection after the child has inherited the default.
     process.ignorePipeSignal();
     const pid: c_int = @intCast(child.id.?);
-    var reaped = false;
     defer {
-        if (!reaped) process.stopGroup(ctx.io, pid, true);
-        child.id = null;
+        if (child.id != null) process.stopGroup(ctx.io, pid, true);
         if (child.stdin) |input| input.close(ctx.io);
         if (child.stdout) |output| output.close(ctx.io);
         if (child.stderr) |diagnostics| diagnostics.close(ctx.io);
@@ -542,13 +513,13 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
     const input = child.stdin.?;
     child.stdin = null; // pump owns and closes this pipe, including on error.
     var streams = [_]pump.Stream{
-        .{ .source = if (sep == 1) .{ .bytes = args[0] } else .{ .fd = 0 }, .sink = @intCast(input.handle), .finish = .close, .drain_on_broken_pipe = true },
+        .{ .source = if (sep == 1) .{ .bytes = args[0] } else .{ .fd = 0 }, .sink = @intCast(input.handle), .pipe_sink = true, .finish = .close, .drain_on_broken_pipe = true },
         .{ .source = .{ .fd = @intCast(child.stdout.?.handle) }, .sink = 1 },
         .{ .source = .{ .fd = @intCast(child.stderr.?.handle) }, .sink = 2 },
     };
     try pump.run(ctx.io, &streams);
-    const status = try process.wait(ctx.io, pid);
-    reaped = true;
+    const status = try process.wait(pid);
+    child.id = null;
     if (status == 0 and streams[0].rejected) return error.WriteFailed;
     return status;
 }
@@ -638,7 +609,7 @@ fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
         while (try si.next(ctx.io)) |entry| {
             if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
             const endpoint = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
-            if ((try peerPid(endpoint)) != null) try active.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ name, entry.name }));
+            if ((try peerPid(ctx.io, endpoint)) != null) try active.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ name, entry.name }));
         }
     }
     std.mem.sort([]const u8, active.items, {}, lessThan);
@@ -686,7 +657,7 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
             if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
             if (positional.items.len > 1 and !std.mem.eql(u8, entry.name, positional.items[1])) continue;
             const path = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
-            if (try peerPid(path)) |pid| {
+            if (try peerPid(ctx.io, path)) |pid| {
                 if (std.c.kill(pid, .INT) != 0) return error.ServiceSignalFailed;
                 stopped += 1;
             }
@@ -699,8 +670,8 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
-fn peerPid(path: []const u8) !?c_int {
-    const fd = (try existingSocket(path)) orelse return null;
+fn peerPid(io: std.Io, path: []const u8) !?c_int {
+    const fd = (try existingSocket(io, path)) orelse return null;
     defer _ = std.c.close(fd);
     var pid: c_int = -1;
     var length: u32 = @sizeOf(c_int);
@@ -838,6 +809,17 @@ test "typed Unix listener restricts access, accepts CLOEXEC streams, and preserv
     const accepted = try listener.server.accept(io);
     defer accepted.close(io);
     try std.testing.expect(std.c.fcntl(accepted.socket.handle, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const connected = try connectSocket(io, path);
+    defer (std.Io.File{ .handle = connected, .flags = .{ .nonblocking = false } }).close(io);
+    const native_accepted = try listener.server.accept(io);
+    defer native_accepted.close(io);
+    const connected_flags = std.c.fcntl(connected, std.c.F.GETFL);
+    try std.testing.expect(connected_flags >= 0);
+    try std.testing.expect(connected_flags & @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })) == 0);
+    try std.testing.expect(std.c.fcntl(connected, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const absent = try std.fs.path.join(a, &.{ root, "absent" });
+    defer a.free(absent);
+    try std.testing.expectError(error.ConnectFailed, connectSocket(io, absent));
     // Cleanup owns the bound inode, not any later replacement at its pathname.
     try tmp.dir.rename("socket", tmp.dir, "old-socket", io);
     const replacement = try tmp.dir.createFile(io, "socket", .{});

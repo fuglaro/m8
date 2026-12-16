@@ -21,18 +21,15 @@ def fixture():
         pathlib.Path(os.environ["MCP_DUPLEX_PIDFILE"]).write_text(str(os.getpid()))
         marker = b"fixture-stderr:"
         repeats = 131072
-        writer = subprocess.Popen([sys.executable, "-c",
-                                   "import os,sys; b=sys.argv[1].encode(); n=int(sys.argv[2]);\n"
-                                   "v=b*n; view=memoryview(v);\n"
-                                   "while view: view=view[os.write(2, view):]",
-                                   marker.decode(), str(repeats)], stderr=sys.stderr,
-                                  stdout=subprocess.DEVNULL)
+        # Fill stderr before reading any request bytes. An oversized blocking
+        # stdin write in the parent would deadlock against this write.
+        view = memoryview(marker * repeats)
+        while view:
+            view = view[os.write(2, view):]
         request = json.loads(sys.stdin.readline())
         response = {"method": request["method"], "params": request["params"],
                     "largeResponse": "response-data:" * 75000}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}), flush=True)
-        if writer.wait(timeout=20) != 0:
-            raise SystemExit("stderr writer failed")
         return
     request = json.loads(sys.stdin.readline())
     if mode == "descendant-exits":
@@ -158,44 +155,54 @@ class ProtocolCliTests(unittest.TestCase):
 
     def test_large_duplex_request_response_and_stderr_are_drained_without_mixing(self):
         request_payload = "request-data:" * 100000
-        input_bytes = json.dumps({"payload": request_payload}, separators=(",", ":")).encode() + b"\n"
-        with tempfile.TemporaryDirectory(prefix="mcp-duplex-") as tmp:
-            pidfile = pathlib.Path(tmp) / "fixture.pid"
-            env = self.env.copy()
-            env["MCP_DUPLEX_PIDFILE"] = str(pidfile)
-            command = [self.m8, *( ["mcp"] if pathlib.Path(self.m8).name != "m8-mcp" else []),
-                       "request", "fixture/duplex", "--params", "-", "--", *self.direct_fixture("duplex")]
-            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=env, start_new_session=True)
-            try:
-                stdout, stderr = proc.communicate(input=input_bytes, timeout=30)
-            except subprocess.TimeoutExpired:
-                if pidfile.exists():
-                    try:
-                        os.killpg(int(pidfile.read_text()), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+        params = {"payload": request_payload}
+        for transport in ("mcp", "service"):
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory(prefix="mcp-duplex-") as tmp:
+                pidfile = pathlib.Path(tmp) / "fixture.pid"
+                env = self.env.copy()
+                env["MCP_DUPLEX_PIDFILE"] = str(pidfile)
+                if transport == "mcp":
+                    command = [self.m8, *(["mcp"] if pathlib.Path(self.m8).name != "m8-mcp" else []),
+                               "request", "fixture/duplex", "--params", "-", "--", *self.direct_fixture("duplex")]
+                    request = params
+                else:
+                    command = [self.call_bin, "service", "send", "--", *self.direct_fixture("duplex")]
+                    request = {"jsonrpc": "2.0", "id": 47, "method": "fixture/duplex", "params": params}
+                input_bytes = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, env=env, start_new_session=True)
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                stdout, stderr = proc.communicate(timeout=5)
-                self.fail("large duplex MCP request timed out; launcher did not drain all pipes")
-            finally:
-                if proc.poll() is None:
+                    stdout, stderr = proc.communicate(input=input_bytes, timeout=30)
+                except subprocess.TimeoutExpired:
+                    if pidfile.exists():
+                        try:
+                            os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    proc.wait(timeout=5)
-        self.assertEqual(proc.returncode, 0, stderr[-1000:].decode(errors="replace"))
-        result = json.loads(stdout)
-        self.assertEqual(result["method"], "fixture/duplex")
-        self.assertEqual(result["params"], {"payload": request_payload})
-        self.assertEqual(result["largeResponse"], "response-data:" * 75000)
-        expected_stderr = b"fixture-stderr:" * 131072 + b"\n"
-        self.assertEqual(stderr, expected_stderr)
-        self.assertNotIn(b"fixture-stderr:", stdout)
+                    stdout, stderr = proc.communicate(timeout=5)
+                    self.fail("large duplex exchange timed out; child output must drain while sending input")
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, 0, stderr[-1000:].decode(errors="replace"))
+                result = json.loads(stdout)
+                if transport == "service":
+                    self.assertEqual(result["id"], 47)
+                    result = result["result"]
+                self.assertEqual(result["method"], "fixture/duplex")
+                self.assertEqual(result["params"], params)
+                self.assertEqual(result["largeResponse"], "response-data:" * 75000)
+                expected_stderr = b"fixture-stderr:" * 131072 + (b"\n" if transport == "mcp" else b"")
+                self.assertEqual(stderr, expected_stderr)
+                self.assertNotIn(b"fixture-stderr:", stdout)
 
     def test_request_response_envelope_errors_and_raw_tool_error_are_distinct(self):
         for mode, expected in (("mismatch", b"ResponseIdMismatch"), ("missing", b"InvalidResponse"),

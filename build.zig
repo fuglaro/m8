@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
         }),
     });
-    tests.root_module.link_libc = true;
+    if (!std.os.targetRequiresLibC(&target.result)) tests.root_module.link_libc = true;
     // The tests are of the sources, so they are handed every command.
     tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin));
     const test_launcher = command(b, target, optimize, small, output_margin, "m8-test-launcher", "src/main.zig", "", every, no_curl_dep, formats, "", layout, version);
@@ -88,6 +88,17 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("launcher", test_launcher.getEmittedBin());
     tests.root_module.addOptions("test_options", test_options);
     b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
+
+    // Compile the native HTTP regression client; this step never runs it.
+    const native_probe = b.addExecutable(.{ .name = "mcp-http-native-probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcp_http_native_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    }) });
+    if (!std.os.targetRequiresLibC(&target.result)) native_probe.root_module.link_libc = true;
+    native_probe.root_module.addOptions("build_options", options(b, "mcp", every, true, formats, split, layout, version, output_margin));
+    b.step("mcp-http-native-probe", "Build native HTTP adapter regression (do not run)").dependOn(install(b, native_probe));
 
     // A story file run straight through the machine, for working on the
     // machine itself rather than on m8 around it.
@@ -130,9 +141,10 @@ fn command(
             .strip = if (small) true else null,
         }),
     });
-    // POSIX descriptors underpin service relays and MCP transport polling.
-    if (std.mem.eql(u8, which, "mcp") or std.mem.eql(u8, which, "service") or
-        (which.len == 0 and (!among(split, "mcp") or !among(split, "service"))))
+    // Darwin already requires libSystem. Other targets need explicit libc for
+    // the remaining native service/MCP boundaries.
+    if (!std.os.targetRequiresLibC(&target.result) and (std.mem.eql(u8, which, "mcp") or std.mem.eql(u8, which, "service") or
+        (which.len == 0 and (!among(split, "mcp") or !among(split, "service")))))
         exe.root_module.link_libc = true;
     exe.root_module.addOptions("build_options", options(b, which, every, no_curl_dep, formats, split, layout, version, output_margin));
     return exe;

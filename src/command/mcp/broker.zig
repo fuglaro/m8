@@ -49,6 +49,35 @@ pub fn readLine(allocator: std.mem.Allocator, fd: c_int, buffer: *std.ArrayList(
     }
 }
 
+/// Construct a JSON-RPC result independently of the transport.
+pub fn response(a: std.mem.Allocator, id: std.json.Value, result: std.json.Value) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = result }, .{});
+}
+
+/// Construct a JSON-RPC error independently of the transport.
+pub fn rpcError(a: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } }, .{});
+}
+
+/// The same local roots are advertised by both persistent transports.
+pub fn roots(ctx: api.Ctx) !std.json.Value {
+    var list: std.json.Array = .init(ctx.arena);
+    const paths = [_]?[]const u8{ ctx.env.get("M8_MOB_DIR"), ctx.env.get("TMPDIR") };
+    const names = [_][]const u8{ "m8-mob", "temporary" };
+    for (paths, names) |maybe_path, name| {
+        const path = maybe_path orelse continue;
+        if (!std.fs.path.isAbsolute(path)) continue;
+        const uri: std.Uri = .{ .scheme = "file", .host = .{ .raw = "" }, .path = .{ .raw = path } };
+        var item: std.json.ObjectMap = .empty;
+        try item.put(ctx.arena, "name", .{ .string = name });
+        try item.put(ctx.arena, "uri", .{ .string = try std.fmt.allocPrint(ctx.arena, "{f}", .{uri}) });
+        try list.append(.{ .object = item });
+    }
+    var result: std.json.ObjectMap = .empty;
+    try result.put(ctx.arena, "roots", .{ .array = list });
+    return .{ .object = result };
+}
+
 /// Tests and transports share strict JSON-RPC envelope validation.
 pub fn validEnvelope(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
     const v = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidJson;
@@ -113,4 +142,53 @@ test "JSON-RPC envelope rejects non objects and wrong versions" {
     defer arena_state.deinit();
     try std.testing.expectError(error.InvalidEnvelope, validEnvelope(arena_state.allocator(), "[]"));
     try std.testing.expectError(error.InvalidEnvelope, validEnvelope(arena_state.allocator(), "{\"jsonrpc\":\"1.0\"}"));
+}
+
+test "persistent roots use file URI escaping and omit relative paths" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const path = "/tmp/mob root/café#?%";
+    try invocation.env.put("M8_MOB_DIR", path);
+    try invocation.env.put("TMPDIR", "relative/path");
+    const ctx = invocation.ctx(&.{}, null);
+    const result = try roots(ctx);
+    const items = result.object.get("roots").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqualStrings("m8-mob", items[0].object.get("name").?.string);
+    const encoded = items[0].object.get("uri").?.string;
+    try std.testing.expectEqualStrings("file:///tmp/mob%20root/caf%C3%A9%23%3F%25", encoded);
+    const uri = try std.Uri.parse(encoded);
+    try std.testing.expectEqualStrings(path, try uri.path.toRawMaybeAlloc(ctx.arena));
+
+    try invocation.env.put("M8_MOB_DIR", "//double/root");
+    const doubled = (try roots(ctx)).object.get("roots").?.array.items[0].object.get("uri").?.string;
+    try std.testing.expectEqualStrings("file:////double/root", doubled);
+    const double_uri = try std.Uri.parse(doubled);
+    try std.testing.expectEqualStrings("//double/root", try double_uri.path.toRawMaybeAlloc(ctx.arena));
+
+    try invocation.env.put("M8_MOB_DIR", "relative");
+    try invocation.env.put("TMPDIR", "/tmp/tool-temp");
+    const temporary = (try roots(ctx)).object.get("roots").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), temporary.len);
+    try std.testing.expectEqualStrings("temporary", temporary[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("file:///tmp/tool-temp", temporary[0].object.get("uri").?.string);
+}
+
+test "shared result and error replies preserve local JSON-RPC IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ids = [_]std.json.Value{ .{ .integer = 7 }, .{ .string = "quote\" and newline\n" }, .null };
+    for (ids) |id| {
+        const reply = try validEnvelope(a, try response(a, id, .{ .object = .empty }));
+        const failure = try validEnvelope(a, try rpcError(a, id, -32601, "method not found"));
+        const expected = try std.json.Stringify.valueAlloc(a, id, .{});
+        for ([_]std.json.Value{ reply, failure }) |message| {
+            try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, message.object.get("id").?, .{}));
+        }
+        try std.testing.expect(reply.object.get("result").? == .object);
+        const err = failure.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32601), err.get("code").?.integer);
+        try std.testing.expectEqualStrings("method not found", err.get("message").?.string);
+    }
 }

@@ -9,11 +9,13 @@ const process = @import("../service/process.zig");
 pub const Error = error{ InvalidArguments, InvalidResponse, ResponseIdMismatch, RpcFailure, CommandFailed, MissingStdin, MissingResult, InvalidToolResult };
 var next_id: u64 = 1;
 
-pub fn request(a: std.mem.Allocator, id: u64, method: []const u8, params_json: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{s},\"params\":{s}}}\n", .{ id, try std.json.Stringify.valueAlloc(a, method, .{}), params_json });
+pub fn request(a: std.mem.Allocator, id: u64, method: []const u8, arguments: std.json.Value) ![]const u8 {
+    return std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .jsonrpc = "2.0", .id = id, .method = method, .params = arguments }, .{})});
 }
 
-pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u64) !std.json.Value {
+const Response = union(enum) { result: std.json.Value, rpc_error: std.json.Value };
+
+pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u64) !Response {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, trimmed, .{}) catch return Error.InvalidResponse;
     if (v != .object) return Error.InvalidResponse;
@@ -30,16 +32,16 @@ pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u6
         const code = rpc_error.object.get("code") orelse return Error.InvalidResponse;
         const message = rpc_error.object.get("message") orelse return Error.InvalidResponse;
         if (code != .integer or message != .string) return Error.InvalidResponse;
-        return Error.RpcFailure;
+        return .{ .rpc_error = rpc_error };
     }
-    return v.object.get("result") orelse Error.InvalidResponse;
+    return .{ .result = v.object.get("result") orelse return Error.InvalidResponse };
 }
 
 const Exchange = struct { response: []const u8, stderr: []const u8, status: u8 };
 
 /// Spawn the supplied argv directly. A fixed three-operation batch writes
-/// stdin while independently draining stdout and stderr. Timed waits retain
-/// the service signal check without introducing threads or a second pump.
+/// stdin while independently draining stdout and stderr. A signal wake read
+/// shares the batch without introducing threads or a second pump.
 fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange {
     if (argv.len == 0) return Error.InvalidArguments;
     const signals = process.Signals.init();
@@ -52,10 +54,9 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
         .stdout = .pipe,
         .stderr = .pipe,
     });
-    var reaped = false;
     const pid: c_int = @intCast(child.id orelse return error.MissingChildId);
     defer {
-        if (!reaped) process.stopGroup(ctx.io, pid, true);
+        if (child.id != null) process.stopGroup(ctx.io, pid, true);
         if (child.stdin) |file| file.close(ctx.io);
         if (child.stdout) |file| file.close(ctx.io);
         if (child.stderr) |file| file.close(ctx.io);
@@ -70,11 +71,14 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     var diagnostics: std.ArrayList(u8) = .empty;
     var buffers: [2][16 * 1024]u8 = undefined;
     const read_vectors = [2][1][]u8{ .{&buffers[0]}, .{&buffers[1]} };
-    // Keep the write small: the POSIX Batch backend performs it after writable
-    // readiness, and a large blocking write could stall both output drains.
-    var write_vector = [1][]const u8{bytes[0..@min(bytes.len, 4096)]};
-    var storage: [3]std.Io.Operation.Storage = undefined;
+    // This pipe has one writer. Bound each write to what target pipe readiness
+    // admits, leaving the same Batch free to drain stdout and stderr.
+    var write_vector = [1][]const u8{bytes[0..@min(bytes.len, process.pipe_write_limit)]};
+    var storage: [4]std.Io.Operation.Storage = undefined;
     var batch = std.Io.Batch.init(&storage);
+    var wake_vectors: [1][]u8 = undefined;
+    var wake_byte: [1]u8 = undefined;
+    if (!process.addWake(&batch, 3, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
     // Cancel before closing pipes or leaving the buffers' lifetime, including
     // on allocation failure, broken stdin, or service interruption.
     defer batch.cancel(ctx.io);
@@ -91,11 +95,17 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
     }
     while (active != 0) {
         try process.check();
-        batch.awaitConcurrent(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => continue,
-            else => return err,
-        };
+        try batch.awaitConcurrent(ctx.io, .none);
         while (batch.next()) |completion| {
+            if (completion.index == 3) {
+                _ = completion.result.file_read_streaming catch |err| switch (err) {
+                    error.WouldBlock => 0,
+                    else => return error.WakeFailed,
+                };
+                try process.consumeWake();
+                if (!process.addWake(&batch, 3, &wake_vectors, &wake_byte)) return error.WakeFailed;
+                continue;
+            }
             if (completion.index == 0) {
                 const n = completion.result.file_write_streaming catch return error.WriteFailed;
                 if (n == 0) return error.WriteFailed;
@@ -105,7 +115,7 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
                     child.stdin = null;
                     active -= 1;
                 } else {
-                    write_vector[0] = bytes[input_at..][0..@min(bytes.len - input_at, 4096)];
+                    write_vector[0] = bytes[input_at..][0..@min(bytes.len - input_at, process.pipe_write_limit)];
                     batch.addAt(0, .{ .file_write_streaming = .{ .file = input, .data = &write_vector } });
                 }
             } else {
@@ -125,9 +135,8 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
             }
         }
     }
-    const term = try process.waitTerm(ctx.io, pid);
+    const term = try process.waitTerm(pid);
     child.id = null;
-    reaped = true;
     const status: u8 = switch (term) {
         .exited => |code| @intCast(@min(code, 255)),
         else => 1,
@@ -136,28 +145,22 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
 }
 
 fn invoke(ctx: api.Ctx, argv: []const []const u8, method: []const u8, value: std.json.Value) !std.json.Value {
-    const encoded = try std.json.Stringify.valueAlloc(ctx.arena, value, .{});
     const id = next_id;
     next_id +%= 1;
-    const req = try request(ctx.arena, id, method, encoded);
+    const req = try request(ctx.arena, id, method, value);
     const result = try exchange(ctx, argv, req);
     if (result.stderr.len > 0) {
         try ctx.err.writeAll(result.stderr);
         if (result.stderr[result.stderr.len - 1] != '\n') try ctx.err.writeByte('\n');
     }
     if (result.status != 0) return Error.CommandFailed;
-    const response = validateResponse(ctx.arena, result.response, id) catch |err| {
-        if (err == Error.RpcFailure) {
-            const envelope = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, std.mem.trim(u8, result.response, " \t\r\n"), .{}) catch null;
-            if (envelope) |v| if (get(v, "error")) |rpc_error| {
-                try ctx.err.writeAll("m8 mcp: JSON-RPC error: ");
-                try ctx.err.writeAll(try std.json.Stringify.valueAlloc(ctx.arena, rpc_error, .{}));
-                try ctx.err.writeByte('\n');
-            };
-        }
-        return err;
+    return switch (try validateResponse(ctx.arena, result.response, id)) {
+        .result => |reply| reply,
+        .rpc_error => |rpc_error| {
+            try ctx.err.print("m8 mcp: JSON-RPC error: {f}\n", .{std.json.fmt(rpc_error, .{})});
+            return Error.RpcFailure;
+        },
     };
-    return response;
 }
 
 fn readLine(ctx: api.Ctx) ![]const u8 {
@@ -204,7 +207,7 @@ fn separator(args: []const []const u8, start: usize) ?usize {
     return null;
 }
 fn jsonOut(ctx: api.Ctx, value: std.json.Value) !void {
-    try ctx.out.writeAll(try std.json.Stringify.valueAlloc(ctx.arena, value, .{}));
+    try std.json.Stringify.value(value, .{}, ctx.out);
     try ctx.out.writeByte('\n');
 }
 fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
@@ -236,10 +239,7 @@ fn outputDetails(ctx: api.Ctx, selected_tools: std.json.Array, as_m8: bool, comm
         try ctx.out.writeAll(definitions);
         return;
     }
-    for (selected_tools.items) |item| {
-        try ctx.out.writeAll(try std.json.Stringify.valueAlloc(ctx.arena, item, .{}));
-        try ctx.out.writeByte('\n');
-    }
+    for (selected_tools.items) |item| try jsonOut(ctx, item);
 }
 
 fn toolDetails(ctx: api.Ctx, args: []const []const u8) !u8 {
@@ -425,14 +425,20 @@ test "request and response envelope validates ID and method encoding" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const req = try request(a, 4, "tools/list", "{}");
+    const req = try request(a, 4, "tools/list", .{ .object = .empty });
     try std.testing.expect(std.mem.indexOf(u8, req, "\"id\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "tools/list") != null);
-    try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}", 4)) == .object);
+    try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}", 4)).result == .object);
     try std.testing.expectError(Error.ResponseIdMismatch, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", 4));
     try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{},\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4));
     try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":\"bad\",\"message\":\"bad\"}}", 4));
-    try std.testing.expectError(Error.RpcFailure, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4));
+    try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}", 4)).result == .null);
+    for ([_][]const u8{ "{not-json", "{}", "{\"jsonrpc\":\"2.0\",\"id\":4}", "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}} trailing" }) |invalid| {
+        try std.testing.expectError(Error.InvalidResponse, validateResponse(a, invalid, 4));
+    }
+    const failure = try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4);
+    try std.testing.expectEqual(@as(i64, -1), failure.rpc_error.object.get("code").?.integer);
+    try std.testing.expectEqualStrings("bad", failure.rpc_error.object.get("message").?.string);
 }
 
 test "exchange closes empty stdin so a child can observe EOF" {
@@ -489,4 +495,43 @@ test "exchange cleans up when the child closes stdin before a large write" {
     const input = try invocation.arena.allocator().alloc(u8, 8 * 1024 * 1024);
     @memset(input, 'x');
     try std.testing.expectError(error.WriteFailed, exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "exit 0" }, input));
+}
+
+test "one-shot RPC errors preserve structured diagnostics without a result" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const ctx = invocation.ctx(&.{}, null);
+    const reply = try std.json.Stringify.valueAlloc(ctx.arena, .{
+        .jsonrpc = "2.0",
+        .id = next_id,
+        .@"error" = .{ .code = @as(i64, -32000), .message = "quoted \"message\"", .data = .{ .retained = true } },
+    }, .{});
+    const script = try std.fmt.allocPrint(ctx.arena, "IFS= read -r request; printf '%s\\n' '{s}'", .{reply});
+    try std.testing.expectError(Error.RpcFailure, invoke(ctx, &.{ "/bin/sh", "-c", script }, "ping", .{ .object = .empty }));
+    try std.testing.expectEqual(@as(usize, 0), invocation.out.written().len);
+    const prefix = "m8 mcp: JSON-RPC error: ";
+    const diagnostics = invocation.err.written();
+    try std.testing.expect(std.mem.startsWith(u8, diagnostics, prefix));
+    const reported = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, std.mem.trimEnd(u8, diagnostics[prefix.len..], "\n"), .{});
+    try std.testing.expectEqual(@as(i64, -32000), reported.object.get("code").?.integer);
+    try std.testing.expectEqualStrings("quoted \"message\"", reported.object.get("message").?.string);
+    try std.testing.expect(reported.object.get("data").?.object.get("retained").?.bool);
+}
+
+test "request serialization escapes methods and preserves structured parameters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const method = "fixture/quote\"\n";
+    const parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"text\":\"café\",\"values\":[null,true,7]}", .{});
+    const encoded = try request(a, 9, method, parameters);
+    try std.testing.expect(std.mem.endsWith(u8, encoded, "\n"));
+    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    try std.testing.expectEqualStrings(method, envelope.object.get("method").?.string);
+    const p = envelope.object.get("params").?.object;
+    try std.testing.expectEqualStrings("café", p.get("text").?.string);
+    const values = p.get("values").?.array.items;
+    try std.testing.expect(values[0] == .null);
+    try std.testing.expect(values[1].bool);
+    try std.testing.expectEqual(@as(i64, 7), values[2].integer);
 }

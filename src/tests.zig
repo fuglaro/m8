@@ -25,6 +25,10 @@ comptime {
     _ = @import("command/mcp/params.zig");
     _ = @import("command/mcp/tools.zig");
     _ = @import("command/mcp/broker.zig");
+    _ = @import("command/mcp/http_session.zig");
+    _ = @import("command/mcp/http_exchange.zig");
+    _ = @import("command/mcp/http_response.zig");
+    _ = @import("command/mcp/http_native.zig");
     _ = @import("launch.zig");
     _ = @import("address.zig");
     _ = @import("keeping.zig");

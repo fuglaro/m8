@@ -73,12 +73,37 @@ There are no `M8_MCP_config`, `--url`, `--token`, `--timeout`, or `--config`
 settings.
 
 Both adapters support MCP `2025-03-26`. Stdio speaks newline-delimited JSON
-to its upstream process. The HTTP adapter uses Streamable HTTP POST, parses
-JSON responses and incremental SSE events. An SSE result completes the request
-without waiting for stream EOF; server-initiated requests received mid-response
-are answered by the shared broker, not forwarded to local callers. Session and protocol-version headers are
-retained. HTTP uses a concurrent process-per-POST driver and a timeout in both
-transport branches. Optional idle GET and resumable `Last-Event-ID` are not
+to its configured upstream process. The default HTTP adapter owns each local
+Unix connection and its curl exchange directly in one single-threaded poll loop.
+It does not invoke `mcp stdio`, create a transport subprocess, or start an m8
+worker for each POST. Curl remains the default HTTP implementation; its process
+is the HTTP exchange, not an application worker. Request IDs are retained, so
+identical IDs on different local connections do not share routing state.
+
+JSON responses and incremental SSE events are supported. A matching SSE result
+completes a request without waiting for stream EOF. Server requests such as ping
+and roots/list receive separate POST replies while the original stream remains
+open. Notifications can be delivered to the owning local connection. The owner
+feeds curl configuration and request bodies through private pipes in bounded
+writes, interleaved with socket and response I/O; credentials are not put in
+process arguments or temporary files. Session and protocol headers are retained.
+
+`-Dno-curl-dep=true` selects a native exchange in that **same owner**, using
+`std.http.Client` and its TLS implementation. A narrow `std.Io` adapter yields
+socket waits to the existing poll loop, then resumes the exchange's private
+call stack. There are no native HTTP worker processes, OS threads, external
+runtime dependencies or second event loop. JSON/SSE response policy is shared
+between the two backends. The old broker/worker driver and private HTTP modes
+have been removed.
+
+Native DNS addresses and system trust roots are loaded at service startup.
+Addresses remain fixed until restart; startup DNS/filesystem work is synchronous
+and is not covered by the serving-loop timeout. Live DNS refresh and a bounded
+startup-resolution policy remain unresolved, not silently supplied by a worker.
+The current native continuation bootstrap supports x86_64/aarch64 on Linux and
+macOS. Curl retains its own DNS/TLS behaviour and remains the default.
+
+Optional idle GET and resumable `Last-Event-ID` are not
 implemented. The supported client profile uses POST response streams for server
 requests; servers that require a standalone idle event stream are not supported.
 This is deliberate: the pinned protocol makes client GET optional, and this
@@ -88,23 +113,68 @@ timeout and the service's process-shutdown grace period; servers may reject it
 with HTTP 405. The curl backend disables user curl configuration and neither
 backend follows redirects, so credentials stay with the configured endpoint.
 
-Both transports use a shared stdio broker: connections have unique IDs and
-are multiplexed to the matching clients; concurrent writes use nonblocking
-queues. Roots are fixed at startup from absolute `M8_MOB_DIR` and `TMPDIR`.
-Ping and other supported server requests are handled; unsupported server
-requests receive an unsupported-method response. Cancellation is sent upstream
-only when disconnect is proven by zero-byte send or `EPIPE` (full close, not a
-write-half-close); normal EOF is a write-half-close. The zero-byte-send check
-has been verified with unnamed socketpairs on macOS; named-socket tests are
-skipped where permissions prevent them. Dropped requests are never automatically
-replayed. A session-bearing HTTP 404 fails the affected call and stops/fails
+The stdio broker rewrites IDs for its shared upstream stream. HTTP
+instead routes replies through the connection's own exchange, with no shared
+stdio stream or ID rewrite. Both keep one upstream initialization result and
+fixed roots from absolute `M8_MOB_DIR` and `TMPDIR`. Supported server requests
+are answered locally; unknown methods receive -32601. Full client disconnect
+cancels the exchange and attempts an upstream cancellation notification;
+write-half-close alone does not. A native disconnect watcher distinguishes the
+two without periodically probing idle sockets.
+Dropped requests are never automatically replayed. A session-bearing HTTP 404 fails the affected call and stops/fails
 other outstanding calls as uncertain. The adapter initializes a fresh session
 without the expired headers, then sends `notifications/initialized` before
 handling later calls. No failed call is resent. The fresh session must retain
 the original protocol and capabilities because local initialization replies are
-a broker-owned snapshot. If recovery fails or changes that profile, later calls
+a session-owned snapshot. If recovery fails or changes that profile, later calls
 receive a visible recovery error until the service is explicitly restarted.
 Authentication failures and dropped streams do not trigger this recovery.
+
+### Admission, buffering and interruption
+
+The persistent stdio broker admits at most 64 local connections. A connection
+carries one request; later requests, including local ping/initialize requests,
+are rejected without abandoning the original pending request. It permits up to
+64 MiB per encoded frame, cumulative client input, or ordinary output/upstream
+queue. Upstream control messages have a separate 64 KiB reserve. Aggregate live
+queue data and client arena capacity are each checked against 256 MiB on each
+scheduler turn. These are turn-boundary budgets, **not** an RSS ceiling: parsing
+a frame can temporarily overshoot, and other buffers/worker address spaces add
+overhead. A client input limit/read failure disconnects that
+client and cancels its pending request; a shared frame/queue-budget failure
+fails the adapter rather than dropping or replaying uncertain work. Excess
+connections are closed before admission.
+
+The direct HTTP owner admits at most 64 local clients and 80 HTTP exchanges
+(the extra slots accommodate lifecycle and server-response POSTs). Each socket
+carries one request, accepting CRLF or a final unterminated record at read EOF.
+Input, encoded curl configuration, response streams and per-client output are
+bounded at 64 MiB; response headers are bounded at 64 KiB. Aggregate arena
+capacity plus native stack mappings is checked against 256 MiB at each loop turn. These are finite,
+turn-boundary budgets, not an RSS ceiling; JSON encoding/parsing can temporarily
+overshoot. A shared budget failure closes the owner and its exchanges rather
+than replaying uncertain work.
+
+The owner polls client/upstream sockets, curl pipes, disconnect events and signal
+wakes together.
+Waits use the earliest absolute exchange/client deadline, with no recurring idle
+probe. Curl children are forcibly stopped and reaped on completion, timeout,
+disconnect and shutdown. A SIGCHLD wake is not an interruption. Native exchanges
+unwind normally on cancellation, closing their sockets before releasing their
+1 MiB stacks, which have inaccessible guard pages at both ends. Standard HTTP/TLS
+connection allocations and the startup certificate bundle add memory outside the
+arena/stack budget; these budgets are not an RSS ceiling.
+
+Signal and child-exit notifications share a nonblocking, close-on-exec wake
+pipe; handlers do not reap children. Pipe exchange/relay waits and persistent
+scheduler waits have no recurring signal-check timer. Process-group shutdown
+grace and startup/connect deadlines remain real timed policies. Shutdown DELETE
+remains bounded by the configured timeout.
+
+These persistent budgets do not make the one-shot tool pagination/result
+collection or trusted configuration-value commands globally bounded. Config
+commands run before the HTTP driver's signal scope; configure those commands
+with appropriate external limits if they may block.
 
 Service sockets grant connection authority, not confinement: fixed roots
 specify scope but do not confine the server or its tools. OAuth login and
@@ -123,7 +193,7 @@ command reference.
 
 ## Acceptance checks
 
-On unrestricted Linux and macOS with Zig, Python 3 and curl installed:
+On unrestricted Linux and macOS with Zig, Python 3, curl and OpenSSL installed:
 
 ```sh
 sh tests/mcp_acceptance.sh 2>&1
@@ -137,6 +207,18 @@ sh tests/mcp_acceptance.sh 2>&1
 * The resource composition check runs when jq is installed; its omission is
   reported and does not add a build dependency.
 * Run the matrix on both operating systems; a cross-build is not a runtime check.
+
+The native-adapter regression uses the actual production exchange (not a second
+implementation) to check overlapping same-ID POSTs, large UTF-8 bodies, TLS
+hostname validation, cancellation and OS thread count:
+
+```sh
+zig build mcp-http-native-probe -Dsmall=true
+python3 tests/mcp_http_native.py "$PWD/zig-out/bin/mcp-http-native-probe"
+```
+
+It requires OpenSSL to generate a local certificate. The acceptance matrix also
+runs this check. Tests are supplied for the user to execute.
 
 Useful checks on a runner that denies socket binds:
 

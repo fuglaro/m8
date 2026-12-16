@@ -1,5 +1,10 @@
 # Command size reading
 
+These measurements are chronological checkpoints predating the direct HTTP
+integration. They are not current binary sizes or outstanding acceptance gates.
+Current status and remaining work are in [GAPS.md](GAPS.md); the implemented
+HTTP architecture is described in [MCP_ARCHITECTURE_RESULTS.md](MCP_ARCHITECTURE_RESULTS.md).
+
 MCP follow-up snapshot on aarch64 macOS with Zig 0.17.1. Sizes are bytes from
 `wc -c`, not rounded `ls` output. This is an architectural reading, not a budget.
 
@@ -214,3 +219,71 @@ Validation:
 
 Persistent brokers, connection deadlines, process-group supervision, and
 launcher/HTTP worker architecture are unchanged and retain OS-specific code.
+
+## Persistent stdio initialization read and broker design boundary
+
+The stdio broker's initialization read now uses a single-slot Zig Batch with
+100 ms signal checks and cancellation before the read buffer/pipe lifetime
+ends. Parsing, arbitrary-length fragmented frames, server requests, negotiation
+validation, and retention of coalesced post-initialize frames are unchanged.
+Handshake writes still use the existing synchronous File writer; this pass does
+not claim a fully concurrent or deadline-bounded initialization exchange.
+
+An offline fork/pipe regression verifies SIGINT during a silent upstream read
+returns `Interrupted`. It fails against the previous implementation, which maps
+libc read's EINTR to `UpstreamClosedDuringInitialize`; this is an error-semantics
+regression test, **not evidence of a previous hang**. A second offline test
+feeds a 9,000-byte result field in 73-byte fragments. Both have child watchdogs.
+
+Source inspection found no honest drop-in Batch design for the full persistent
+broker: no accept/readiness Operation; POSIX Server.accept maps EAGAIN to an
+errno bug despite its public WouldBlock error; net_read/net_write do the same.
+The existing dynamic clients and queues also cannot be moved/compacted/freed
+while operations refer to them. No fallback loop, idle accept polling, worker
+thread, fixed client cap, or new protocol limits were introduced. The main
+broker poll loop and disconnect probe are unchanged. Findings and the next
+bounded experiment are recorded in `dev/MCP_STDIO_IO_PLAN.md`.
+
+Native small split bytes, aarch64 macOS / Zig 0.17.1, measured before editing:
+
+| Artifact | curl before | curl after | stdlib before | stdlib after |
+| --- | ---: | ---: | ---: | ---: |
+| `m8` | 274,960 | 274,960 | 275,824 | 275,824 |
+| `m8-mcp` | 351,784 | 351,912 | 661,016 | 661,096 |
+| `m8-service` | 276,200 | 276,200 | 276,584 | 276,584 |
+
+MCP increases by 128 / 80 bytes; this is not a size win. Both unit-test
+transports pass. Native small mono/split and x86_64-linux-musl mono/split builds
+pass with both transports (Linux compilation only). All 11 offline MCP protocol
+tests pass in each native mono/split transport configuration. Full acceptance
+still stops at its initial named-socket bind probe with EPERM; these offline
+tests do not validate the persistent live service/HTTP session lifecycle.
+
+
+## Architecture repair checkpoint
+
+The initialization-only polling experiment above is superseded. Signal/child
+wake ownership, native full-disconnect watches, nonblocking HTTP output,
+absolute deadlines and bounded persistent admission/queues are implemented.
+Full unrestricted macOS/Linux runtime acceptance remains blocked, not passed.
+See `MCP_ARCHITECTURE_RESULTS.md` for the evidence and remaining limitations.
+
+Native small split-all bytes after focused review (aarch64 macOS, Zig 0.17.1):
+
+| Artifact | curl pass4 | curl repair | stdlib pass4 | stdlib repair |
+| --- | ---: | ---: | ---: | ---: |
+| m8 | 274960 | 274960 | 275824 | 275824 |
+| m8-mcp | 351784 | 368584 | 661016 | 677928 |
+| m8-service | 276200 | 276696 | 276584 | 277080 |
+
+MCP grows by 16800/16912 bytes and service by 496 bytes. This is a correctness
+and control-latency repair, **not a binary-size reduction**. At the preceding repair checkpoint, local five-run
+median SIGINT completion after a child readiness marker decreased from
+113.0 ms to 12.9 ms; a 32 MiB send/cat throughput check was 0.3622 s before and
+0.3437 s after. These are narrow offline checks, not live HTTP benchmarks.
+
+The focused review removes 1824/1968 MCP bytes versus the initial repair
+checkpoint (370408/679896), mainly by consolidating client adoption/cleanup and
+extracting the shared session-loop boundary. This is a measured local reduction,
+not recovery of the full architecture repair's size cost. Final native unit
+tests: 684 pass/12 skip (curl), 681 pass/15 skip (stdlib), 696 total each.

@@ -3,7 +3,6 @@ const std = @import("std");
 const api = @import("../api.zig");
 const client = @import("mcp/client.zig");
 const broker = @import("mcp/broker.zig");
-const http = @import("mcp/http.zig");
 
 pub const command_name = "mcp";
 
@@ -19,10 +18,6 @@ fn run(ctx: api.Ctx) !u8 {
     if (ctx.args.len == 0) {
         try help(ctx, ctx.err);
         return 2;
-    }
-    if (std.mem.eql(u8, ctx.args[0], "__http-transport")) {
-        if (ctx.args.len != 1) return 2;
-        return http.transport(ctx);
     }
     if (std.mem.eql(u8, ctx.args[0], "stdio") or std.mem.eql(u8, ctx.args[0], "stream")) {
         return broker.run(ctx, ctx.args) catch |err| {

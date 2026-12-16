@@ -1,0 +1,6 @@
+{
+  "parent": "openai-responses",
+  "url": ["echo", "https://api.deepseek.com/responses"],
+  "models_url": "https://api.deepseek.com/models",
+  "header_Authorization": ["sh", "-c", "printf 'Bearer %s\\n' \"$(cat \"$HOME/.config/deepseek/api-key\" || echo _)\""]
+}

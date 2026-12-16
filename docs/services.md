@@ -10,7 +10,9 @@ A connector first tries the existing endpoint at
 `M8_MOB_DIR/.services/NAME/INSTANCE`. If it is absent or provably stale, one
 connector owns startup under a filesystem lock. Other connectors reuse the
 listener rather than launching a replacement. Startup waits up to five seconds
-for a socket; lock contention has a separate ten-second deadline.
+for a socket; lock contention has a separate ten-second deadline. A pending
+socket connection has a one-second absolute deadline and shares the signal
+wake descriptor, rather than probing periodically for interruption.
 
 The launch command receives the absolute socket path followed by a newline on
 stdin, then EOF. `M8_SERVICE_SOCKET` also contains that path. The service must
@@ -19,19 +21,25 @@ SIGINT, close its listener, remove only its own endpoint, and stop/reap its
 children on shutdown. `stop` delivers SIGINT to the native socket peer on Linux
 or macOS; it neither trusts PID files nor deletes a possibly live endpoint.
 
-Startup is supervised in a separate session. An exited or interrupted launch
-is stopped and reaped; killing the connector during startup closes its control
-pipe and also stops the launched process group. Once a connection is handed
-off, the service survives the connector. It has no controlling terminal and
-inherits neither the connector's stdout nor stderr pipeline descriptors. Its
-launch stdout and stderr are discarded rather than retained in temporary logs;
-run an adapter directly when inspecting its own diagnostics. Connector errors
+Startup uses a fresh private supervisor with standard child control/report
+pipes. The supervisor creates a session and starts the service in a separate
+process group. An exited or interrupted launch is stopped and reaped; killing
+the connector during startup closes its control pipe and also stops the group.
+Once a connection is handed off, the connector reaps the supervisor and the
+service survives. The service is not a session leader, cannot acquire a
+controlling terminal, and inherits neither the connector's stdout nor stderr
+pipeline descriptors. Its launch stdout and stderr are discarded rather than
+retained in temporary logs; run an adapter directly when inspecting its own
+diagnostics. Connector errors
 are reported on stderr, never in response bytes.
 
 Both byte directions use bounded streaming buffers. Stdin EOF shuts down only
 the socket write side after pending input is sent, and delayed response bytes
 continue until socket EOF. EOF in either direction does not truncate the other.
-Interrupting an established connector closes that connection without killing
+Signal and owned-child exit notifications wake the relay directly; no periodic
+signal-check timeout or worker thread is needed. Interrupted operations are
+settled before buffers or descriptors are released. Interrupting an established
+connector closes that connection without killing
 the shared service. Protocol adapters decide how a disconnected request is
 cancelled.
 
