@@ -12,11 +12,19 @@
 - Service listeners retain owned, identity-checked endpoint cleanup; raw binding
   entry points are removed. Pending connects wait on socket and signal wake
   against one absolute deadline, without periodic interruption probes.
+  Endpoint permission changes and guarded removal use standard filesystem
+  operations. The restrictive creation mask and native ownership/identity
+  checks remain; cleanup blocks I/O cancellation before attempting removal.
 - Service startup uses a fresh standard-spawned supervisor, not an application fork.
   The user reports the split and monolithic startup checks pass.
-- Direct libc calls remain. Linux retains explicit linkage; Darwin uses mandatory
-  libSystem without a redundant build flag. Stdlib migration is incomplete.
-- Native DNS/trust setup is synchronous at startup; addresses remain pinned until restart. Refresh and startup-timeout policy are unresolved.
+- `build.zig` has no explicit libc linkage. Linux production, tests and probes
+  compile without libc on amd64 and arm64; macOS uses mandatory `libSystem`.
+  Linux command and probe roots reject libc linkage at compile time, including
+  the complete test root.
+- Use narrow `std.os.linux` syscalls only where Linux-specific semantics require
+  them; use stdlib read, poll and close operations otherwise.
+- DNS lookup and trust-root setup remain synchronous; addresses stay pinned
+  until restart. Refresh and bounded startup lookup remain unresolved.
 
 ## Remaining cleanup
 
@@ -24,8 +32,37 @@
 - Remove machinery rather than rename native calls or hide them behind a compatibility layer.
 - Preserve protocol-blind services, single-threaded execution, backpressure, interruption, child cleanup, endpoint security and half-close semantics.
 - The findings below identify remaining behaviours and API questions, not proven blockers or an established implementation order.
-- Remaining native boundaries are behaviour-specific; no libc-free implementation
-  is established. Removing their linkage without replacing the behaviour is not cleanup.
+- Remaining native operations serve explicit behaviour:
+  - Status-flag changes/restoration preserve shared open-file descriptions,
+    including when a close-owned sink has surviving duplicates.
+  - Readiness-driven accept handles WouldBlock without a blocking accept loop.
+  - Endpoint metadata retains UID, device/inode and no-follow checks; peer
+    identity comes from the connected socket rather than a PID file.
+  - Signal-safe wake writes, session/group ownership and nonblocking reaping
+    preserve interruption and descendant cleanup.
+  - Socket sends keep reset errors and partial writes as normal outcomes.
+- Native HTTP connection and send policy share one state machine per operation;
+  only the platform-specific calls and errno decoding branch locally.
+- The user reports the no-libc migration tests pass.
+- Fixture plumbing uses standard pipe creation, Unix connections and send-side
+  shutdown rather than separate platform implementations.
+  Follow-up fixture and production changes compile on macOS and Linux
+  amd64/arm64; runtime checks belong to the user. `test-compile` compiles only; `socket-io-probe` builds only.
+
+## Linux socket probe
+
+- Compile tests and build the probe without running either:
+  ```sh
+  zig build test-compile
+  zig build socket-io-probe
+  ```
+- Run the user-controlled socket check from the repository root:
+  ```sh
+  python3 tests/socket_io_probe.py ./zig-out/bin/socket-io-probe
+  ```
+- The Python fixture checks a stalled 4 MiB peer alongside a fast client,
+  half-close and full-close cancellation, reset-peer recovery, a deadline and
+  signal wake. Building the probe does not execute it.
 
 ## Concurrent socket and child-process I/O is supported
 
@@ -88,9 +125,16 @@
   The default path no longer has a stdio-broker transport child or per-POST m8
   workers. Curl itself remains the default, legitimate HTTP child process.
 - **Used for — readiness/setup:** bounded nonblocking socket/pipe I/O preserves
-  backpressure and absolute deadlines while other exchanges progress. This code
-  still uses native `poll`, `fcntl`, `read`, `write`, `accept` and `close`; this is
-  an ownership simplification, **not** a completed stdlib migration.
+  backpressure and absolute deadlines while other exchanges progress. Reads,
+  pipe writes, polling and closes use stdlib operations; Linux-specific syscalls stay narrow
+  where target semantics require them.
+  Listener and child-pipe close-on-exec flags come from standard creation;
+  raw Darwin accepts acquire that flag explicitly. Owner setup changes only
+  nonblocking status flags. A child-pipe regression checks both requirements.
+  Stdio and curl owners issue one standard streaming write per ready pipe;
+  partial progress advances their existing queues, and WouldBlock retains data
+  for the next turn. Socket writes keep their reset-aware native bridge.
+  Pipe fixtures cover saturation, resumed writes, exact bytes and closed readers.
 - **Used for — child lifetime:** finishing an SSE result, timing out or losing a
   client stops and reaps its curl child via `Child.kill`. SIGCHLD only wakes the
   owner; it does not initiate shutdown. No wait thread was added.
@@ -98,6 +142,8 @@
   a narrow `std.Io` adapter. Bounded x86_64/aarch64 stacks use stdlib context
   switching and guard pages; socket waits return to the existing owner. No
   general-purpose runtime, OS thread or external dependency was added.
+  Stack protection uses `std.process.protectMemory`; the finite mapping,
+  inaccessible guard pages and context-switch ABI remain the same.
   Reads use standard nonblocking file operations. Writes use a short native send
   bridge because Threaded's file writer treats socket ECONNRESET as impossible;
   partial sends, WouldBlock and reset peers remain ordinary exchange outcomes.

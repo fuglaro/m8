@@ -10,7 +10,6 @@ const posix = std.posix;
 pub const pipe_write_limit: usize = if (@import("builtin").os.tag == .linux) 4096 else 512;
 
 var interrupted: std.atomic.Value(c_int) = .init(0);
-var interrupt_generation: std.atomic.Value(u32) = .init(0);
 var wake_pipe = [_]c_int{ -1, -1 };
 var scope_depth: usize = 0;
 var scope_pid: c_int = 0;
@@ -20,16 +19,19 @@ var saved_pipe: posix.Sigaction = undefined;
 var saved_chld: posix.Sigaction = undefined;
 
 fn onSignal(sig: posix.SIG) callconv(.c) void {
-    const saved_errno: c_int = @intCast(@backingInt(std.c.errno(-1)));
+    const saved_errno: c_int = if (@import("builtin").os.tag == .linux) 0 else @intCast(@backingInt(std.c.errno(-1)));
     if (sig == .INT or sig == .TERM) {
         interrupted.store(@intCast(@backingInt(sig)), .seq_cst);
-        _ = interrupt_generation.fetchAdd(1, .seq_cst);
     }
     if (wake_pipe[1] >= 0) {
         const byte: [1]u8 = .{@intCast(@backingInt(sig))};
-        _ = std.c.write(wake_pipe[1], &byte, 1);
+        if (@import("builtin").os.tag == .linux) {
+            _ = std.os.linux.write(wake_pipe[1], &byte, 1);
+        } else {
+            _ = std.c.write(wake_pipe[1], &byte, 1);
+        }
     }
-    std.c._errno().* = saved_errno;
+    if (@import("builtin").os.tag != .linux) std.c._errno().* = saved_errno;
 }
 
 fn signalAction(handler: anytype) posix.Sigaction {
@@ -48,8 +50,8 @@ fn resetInheritedScope(pid: c_int) void {
     posix.sigaction(.TERM, &saved_term, null);
     posix.sigaction(.CHLD, &saved_chld, null);
     posix.sigaction(.PIPE, &saved_pipe, null);
-    if (wake_pipe[0] >= 0) _ = std.c.close(wake_pipe[0]);
-    if (wake_pipe[1] >= 0) _ = std.c.close(wake_pipe[1]);
+    if (wake_pipe[0] >= 0) std.Io.Threaded.closeFd(wake_pipe[0]);
+    if (wake_pipe[1] >= 0) std.Io.Threaded.closeFd(wake_pipe[1]);
     wake_pipe = .{ -1, -1 };
     scope_depth = 0;
     scope_pid = 0;
@@ -58,14 +60,14 @@ fn resetInheritedScope(pid: c_int) void {
 
 /// Call in a fork child that will continue running rather than exec immediately.
 pub fn afterForkChild() void {
-    resetInheritedScope(std.c.getpid());
+    resetInheritedScope((if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid()));
 }
 
 pub const Signals = struct {
     owner: c_int,
 
     pub fn init() Signals {
-        const pid = std.c.getpid();
+        const pid = (if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid());
         resetInheritedScope(pid);
         if (scope_depth == 0) {
             scope_pid = pid;
@@ -81,7 +83,7 @@ pub const Signals = struct {
     }
 
     pub fn deinit(self: Signals) void {
-        if (self.owner != std.c.getpid() or scope_pid != self.owner or scope_depth == 0) return;
+        if (self.owner != (if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid()) or scope_pid != self.owner or scope_depth == 0) return;
         scope_depth -= 1;
         if (scope_depth != 0) return;
         // Restore dispositions before closing the handler's write descriptor.
@@ -89,8 +91,8 @@ pub const Signals = struct {
         posix.sigaction(.TERM, &saved_term, null);
         posix.sigaction(.CHLD, &saved_chld, null);
         posix.sigaction(.PIPE, &saved_pipe, null);
-        if (wake_pipe[0] >= 0) _ = std.c.close(wake_pipe[0]);
-        if (wake_pipe[1] >= 0) _ = std.c.close(wake_pipe[1]);
+        if (wake_pipe[0] >= 0) std.Io.Threaded.closeFd(wake_pipe[0]);
+        if (wake_pipe[1] >= 0) std.Io.Threaded.closeFd(wake_pipe[1]);
         wake_pipe = .{ -1, -1 };
         scope_pid = 0;
         interrupted.store(0, .seq_cst);
@@ -123,11 +125,10 @@ pub fn consumeWake() !void {
 pub fn drainWake() void {
     if (wake_pipe[0] < 0) return;
     var bytes: [128]u8 = undefined;
-    while (std.c.read(wake_pipe[0], &bytes, bytes.len) > 0) {}
-}
-
-pub fn interruptGeneration() u32 {
-    return interrupt_generation.load(.seq_cst);
+    while (true) {
+        const n = posix.read(wake_pipe[0], &bytes) catch break;
+        if (n == 0) break;
+    }
 }
 
 pub fn isInterrupted() bool {
@@ -155,14 +156,23 @@ pub fn waitTerm(pid: c_int) !std.process.Child.Term {
     while (true) {
         try check();
         var status: c_int = 0;
-        const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        if (result == pid) return std.Io.Threaded.statusToTerm(@bitCast(status));
-        if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
+        if (@import("builtin").os.tag == .linux) {
+            const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
+            const result: isize = @bitCast(raw);
+            if (result == pid) return std.Io.Threaded.statusToTerm(@bitCast(status));
+            if (result < 0 and std.os.linux.errno(raw) != .INTR) return error.WaitFailed;
+        } else {
+            const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (result == pid) return std.Io.Threaded.statusToTerm(@bitCast(status));
+            if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
+        }
         const fd = wakeFd();
         if (fd >= 0) {
             var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-            const polled = std.c.poll(&fds, 1, -1);
-            if (polled < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.PollFailed;
+            _ = posix.poll(&fds, -1) catch |err| {
+                if (err == error.Interrupted) continue;
+                return error.PollFailed;
+            };
             drainWake();
         }
     }
@@ -184,24 +194,42 @@ pub fn stopGroup(io: std.Io, pid: c_int, reap: bool) void {
     const sig = interrupted.load(.seq_cst);
     var reaped = !reap;
     for ([_]posix.SIG{ if (sig != 0) @fromBackingInt(@intCast(sig)) else .INT, .TERM }) |graceful_signal| {
-        _ = std.c.kill(-pid, graceful_signal);
+        posix.kill(-pid, graceful_signal) catch {};
         for (0..25) |_| {
             if (!reaped) {
                 var status: c_int = 0;
-                const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-                if (result == pid or (result < 0 and std.c.errno(@as(c_int, -1)) == .CHILD)) reaped = true;
+                if (@import("builtin").os.tag == .linux) {
+                    const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
+                    const result: isize = @bitCast(raw);
+                    if (result == pid or (result < 0 and std.os.linux.errno(raw) == .CHILD)) reaped = true;
+                } else {
+                    const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                    if (result == pid or (result < 0 and std.c.errno(@as(c_int, -1)) == .CHILD)) reaped = true;
+                }
             }
-            if (std.c.kill(-pid, @fromBackingInt(@intCast(0))) != 0 and std.c.errno(@as(c_int, -1)) == .SRCH) {
+            const group_alive = blk: {
+                posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| break :blk err != error.ProcessNotFound;
+                break :blk true;
+            };
+            if (!group_alive) {
                 if (reaped) return;
                 break;
             }
             std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
         }
     }
-    _ = std.c.kill(-pid, .KILL);
+    posix.kill(-pid, .KILL) catch {};
     if (!reaped) {
         var status: c_int = 0;
-        while (std.c.waitpid(pid, &status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
+        if (@import("builtin").os.tag == .linux) {
+            while (true) {
+                const raw = std.os.linux.waitpid(pid, &status, 0);
+                const result: isize = @bitCast(raw);
+                if (result >= 0 or std.os.linux.errno(raw) != .INTR) break;
+            }
+        } else {
+            while (std.c.waitpid(pid, &status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
+        }
     }
 }
 
@@ -288,7 +316,10 @@ pub fn supervise(ctx: api.Ctx, argv: []const []const u8, path: []const u8) !u8 {
     const signals = Signals.init();
     defer signals.deinit();
     if (wakeFd() < 0) return error.WakeUnavailable;
-    if (std.c.setsid() < 0) return error.DetachFailed;
+    if (@import("builtin").os.tag == .linux) {
+        const raw = std.os.linux.setsid();
+        if (@as(isize, @bitCast(raw)) < 0) return error.DetachFailed;
+    } else if (std.c.setsid() < 0) return error.DetachFailed;
     const spawned = blk: {
         defaultPipeSignal();
         defer ignorePipeSignal();
@@ -328,12 +359,22 @@ pub fn supervise(ctx: api.Ctx, argv: []const []const u8, path: []const u8) !u8 {
         try check();
         // SIGCHLD wakes the batch; only this supervisor reaps its direct child.
         var status: c_int = 0;
-        const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        if (result == pid) {
-            reaped = true;
-            return 1;
+        if (@import("builtin").os.tag == .linux) {
+            const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
+            const result: isize = @bitCast(raw);
+            if (result == pid) {
+                reaped = true;
+                return 1;
+            }
+            if (result < 0 and std.os.linux.errno(raw) != .INTR) return error.WaitFailed;
+        } else {
+            const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (result == pid) {
+                reaped = true;
+                return 1;
+            }
+            if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
         }
-        if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
         try batch.awaitConcurrent(ctx.io, .none);
         try check();
         while (batch.next()) |completion| {
@@ -354,12 +395,25 @@ test "saturated wake pipe preserves errno and interruption state" {
     defer signals.deinit();
     try std.testing.expect(wakeFd() >= 0);
     var bytes: [4096]u8 = @splat(0);
-    while (std.c.write(wake_pipe[1], &bytes, bytes.len) > 0) {}
-    // Fill any remaining capacity down to one byte.
-    while (std.c.write(wake_pipe[1], &bytes, 1) > 0) {}
-    std.c._errno().* = 22;
-    onSignal(.INT);
-    try std.testing.expectEqual(@as(c_int, 22), std.c._errno().*);
+    if (@import("builtin").os.tag == .linux) {
+        while (true) {
+            const raw = std.os.linux.write(wake_pipe[1], &bytes, bytes.len);
+            if (std.os.linux.errno(raw) != .SUCCESS) break;
+        }
+        // Fill any remaining capacity down to one byte.
+        while (true) {
+            const raw = std.os.linux.write(wake_pipe[1], &bytes, 1);
+            if (std.os.linux.errno(raw) != .SUCCESS) break;
+        }
+        onSignal(.INT);
+    } else {
+        while (std.c.write(wake_pipe[1], &bytes, bytes.len) > 0) {}
+        // Fill any remaining capacity down to one byte.
+        while (std.c.write(wake_pipe[1], &bytes, 1) > 0) {}
+        std.c._errno().* = 22;
+        onSignal(.INT);
+        try std.testing.expectEqual(@as(c_int, 22), std.c._errno().*);
+    }
     try std.testing.expectError(error.Interrupted, check());
     drainWake();
 }

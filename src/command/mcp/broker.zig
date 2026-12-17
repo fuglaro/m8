@@ -111,12 +111,11 @@ test "MCP stdio messages are newline delimited JSON" {
 }
 
 test "newline framing reads multiple messages coalesced in a pipe" {
-    var fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
-    defer _ = std.c.close(fds[0]);
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer std.Io.Threaded.closeFd(fds[0]);
     try writeFd(std.testing.io, fds[1], "{\"id\":1}\n{\"id\":2}\n");
     // EOF makes a framing regression fail rather than block the test runner.
-    _ = std.c.close(fds[1]);
+    std.Io.Threaded.closeFd(fds[1]);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var buffered: std.ArrayList(u8) = .empty;
@@ -125,11 +124,10 @@ test "newline framing reads multiple messages coalesced in a pipe" {
 }
 
 test "newline framing returns a final unterminated message at EOF" {
-    var fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
-    defer _ = std.c.close(fds[0]);
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer std.Io.Threaded.closeFd(fds[0]);
     try writeFd(std.testing.io, fds[1], "{\"id\":3}");
-    _ = std.c.close(fds[1]);
+    std.Io.Threaded.closeFd(fds[1]);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var buffered: std.ArrayList(u8) = .empty;

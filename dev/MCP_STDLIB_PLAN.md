@@ -82,6 +82,25 @@
 * The worker protocol, worker input queues and driver are removed.
   * [MCP_ARCHITECTURE_RESULTS.md](MCP_ARCHITECTURE_RESULTS.md) records the
     implemented shape and verification; worker-era instructions do not apply.
+* Descriptor setup respects creation-time guarantees.
+  * Standard listeners and spawned pipes are already close-on-exec.
+  * The HTTP owner adds nonblocking status without reapplying descriptor flags;
+    raw Darwin accepts acquire close-on-exec at acceptance.
+* Endpoint operations retain their authority checks.
+  * Standard permission changes follow the restrictive creation mask.
+  * Standard removal follows the same device/inode/socket-type checks and runs
+    with I/O cancellation blocked; it does not claim atomic conditional unlink.
+* Native continuation stacks use standard memory protection.
+  * `std.process.protectMemory` enables the usable stack, leaving both guards
+    inaccessible without changing the context-switch boundary.
+* Persistent upstream pipe writes use the standard streaming writer.
+  * The descriptors are already nonblocking; partial writes advance the existing
+    queues and WouldBlock returns control to the owner.
+  * The stdio loop fixture uses real request/response pipes, not a socketpair.
+  * Socket writes retain reset-aware handling rather than using a file writer.
+* Native HTTP connection and send policy are shared across platforms.
+  * Native calls and errno decoding stay explicit at the operation site.
+  * Retry, readiness, reset handling and error mapping are not duplicated.
 * Persistent socket owners retain explicit nonblocking readiness loops.
   * Socket reset, partial writes, cancellation and deadlines remain normal
     exchange outcomes, not assumptions hidden by a generic file writer.
@@ -100,10 +119,14 @@
 * Native code is confined to the remaining OS behaviour.
   * `setsid`, nonblocking child reaping and whole-group shutdown remain.
   * Wake-pipe creation and child-status decoding use public stdlib utilities.
-  * The signal handler retains its async-signal-safe write and errno restoration.
-* Explicit libc linkage follows the target and retained code.
-  * Darwin's mandatory libSystem needs no explicit build flag.
-  * Linux still links libc for native service/MCP calls; this is not libc-free.
+  * The signal handler uses an async-signal-safe write; Linux raw syscalls leave
+    libc errno untouched, and Darwin preserves it explicitly.
+* `build.zig` has no explicit libc linkage. Linux production, tests and probes
+  compile without libc on amd64 and arm64; macOS uses mandatory `libSystem`.
+  Linux command and probe roots reject libc linkage at compile time, including
+  the complete test root.
+* Keep Linux-specific syscalls narrow where semantics require them; use stdlib
+  read, poll and close operations otherwise.
 
 ## One-shot exchange
 
@@ -147,10 +170,15 @@
 ## Completion evidence
 
 * Keep staged work and the index untouched; edits remain in the working tree.
-* Use compile-only checks for implementation uncertainty, not repeated test
-  matrices. The user runs tests.
-* Retain explicit libc settings where the target and remaining native calls
-  require them; automatic platform linkage is not an application migration.
+* `zig build test-compile` compiles tests only. `zig build socket-io-probe`
+  builds only; neither runs tests. The user runs runtime checks with:
+  `python3 tests/socket_io_probe.py ./zig-out/bin/socket-io-probe`.
+* The user reports the no-libc migration tests pass, alongside the prior ARM64
+  continuation validation.
+* Fixture simplification delegates pipe creation, Unix connections and send-side
+  shutdown to existing stdlib APIs, without an application compatibility layer.
+  Fixture and production follow-up checks are compile-only; runtime tests
+  belong to the user.
 * Report source/state removed and comparable split-artifact sizes when measured.
   * No byte saving, throughput gain or overall merge readiness is established
     by compile checks alone.

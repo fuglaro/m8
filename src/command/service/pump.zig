@@ -2,7 +2,9 @@
 const std = @import("std");
 const process = @import("process.zig");
 
-const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+const linux = std.os.linux;
+const is_linux = @import("builtin").os.tag == .linux;
+const nonblock: c_int = if (is_linux) @bitCast(linux.O{ .NONBLOCK = true }) else @bitCast(std.c.O{ .NONBLOCK = true });
 
 pub const Stream = struct {
     source: union(enum) { fd: c_int, bytes: []const u8 },
@@ -22,7 +24,14 @@ pub const Stream = struct {
     rejected: bool = false,
 
     fn restore(self: *Stream) void {
-        if (self.flags) |flags| _ = std.c.fcntl(self.sink, std.c.F.SETFL, flags);
+        // Even a close-owned sink can share status flags with a surviving dup.
+        if (self.flags) |flags| {
+            if (is_linux) {
+                _ = linux.fcntl(self.sink, linux.F.SETFL, @intCast(flags));
+            } else {
+                _ = std.c.fcntl(self.sink, std.c.F.SETFL, flags);
+            }
+        }
         self.flags = null;
     }
     fn finishOutput(self: *Stream, io: std.Io) !void {
@@ -56,8 +65,16 @@ pub fn run(io: std.Io, streams: []Stream) !void {
     // sockets can share writers or have different readiness thresholds.
     for (streams) |*stream| {
         if (stream.pipe_sink) continue;
-        const flags = std.c.fcntl(stream.sink, std.c.F.GETFL);
-        if (flags < 0 or std.c.fcntl(stream.sink, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
+        const flags: c_int = if (is_linux) blk: {
+            const raw = linux.fcntl(stream.sink, linux.F.GETFL, 0);
+            if (linux.errno(raw) != .SUCCESS) return error.FcntlFailed;
+            break :blk @intCast(raw);
+        } else std.c.fcntl(stream.sink, std.c.F.GETFL);
+        if (flags < 0) return error.FcntlFailed;
+        if (is_linux) {
+            const raw = linux.fcntl(stream.sink, linux.F.SETFL, @intCast(flags | nonblock));
+            if (linux.errno(raw) != .SUCCESS) return error.FcntlFailed;
+        } else if (std.c.fcntl(stream.sink, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
         stream.flags = flags;
     }
     // One operation per stream: fill its fixed buffer, then drain it before

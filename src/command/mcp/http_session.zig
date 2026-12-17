@@ -10,6 +10,9 @@ const Config = @import("http_response.zig").Config;
 const Disconnect = @import("disconnect.zig").Watcher;
 const broker = @import("broker.zig");
 const c = std.c;
+const posix = std.posix;
+const linux = std.os.linux;
+const is_linux = @import("builtin").os.tag == .linux;
 const frame_limit = 64 * 1024 * 1024;
 const aggregate_limit = 256 * 1024 * 1024;
 const max_clients = 64;
@@ -46,10 +49,44 @@ fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
 fn json(a: std.mem.Allocator, v: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, v, .{});
 }
+// Listeners and spawned pipes are already close-on-exec. Raw Darwin accepts
+// acquire that descriptor flag at acceptance; only status flags change here.
 fn nonblock(fd: c_int) !void {
-    const d = c.fcntl(fd, c.F.GETFD);
-    const f = c.fcntl(fd, c.F.GETFL);
-    if (d < 0 or f < 0 or c.fcntl(fd, c.F.SETFD, d | @as(c_int, c.FD_CLOEXEC)) < 0 or c.fcntl(fd, c.F.SETFL, f | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.FcntlFailed;
+    if (is_linux) {
+        const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(flags) != .SUCCESS or
+            linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | @as(u32, @bitCast(linux.O{ .NONBLOCK = true })))) != .SUCCESS) return error.FcntlFailed;
+    } else {
+        const flags = c.fcntl(fd, c.F.GETFL);
+        if (flags < 0 or c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.FcntlFailed;
+    }
+}
+
+fn socketWrite(fd: c_int, bytes: []const u8) !usize {
+    if (is_linux) {
+        const raw = linux.sendto(fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(raw)) {
+            .SUCCESS => return @intCast(raw),
+            .INTR => return error.Interrupted,
+            .AGAIN => return error.WouldBlock,
+            .PIPE => return error.BrokenPipe,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            else => return error.WriteFailed,
+        }
+    }
+    const n = c.write(fd, bytes.ptr, bytes.len);
+    if (n >= 0) return @intCast(n);
+    return switch (c.errno(-1)) {
+        .INTR => error.Interrupted,
+        .AGAIN => error.WouldBlock,
+        .PIPE => error.BrokenPipe,
+        .CONNRESET => error.ConnectionResetByPeer,
+        else => error.WriteFailed,
+    };
+}
+
+fn wouldBlockError(err: anyerror) bool {
+    return err == error.WouldBlock or err == error.Interrupted;
 }
 
 const Owner = struct {
@@ -76,7 +113,7 @@ const Owner = struct {
         if (cl.fd < 0) return;
         for (&self.transfers) |*t| if (t.exchange != null and t.client == i) self.closeTransfer(t);
         self.watcher.remove(cl.fd) catch {};
-        _ = c.close(cl.fd);
+        std.Io.Threaded.closeFd(cl.fd);
         cl.arena.deinit();
         cl.* = .{};
     }
@@ -263,20 +300,23 @@ const Owner = struct {
             try ex.advance();
         } else {
             if (input) {
-                if (revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) return error.UpstreamClosed;
+                if (revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) return error.UpstreamClosed;
                 const bytes = ex.inputSlice();
-                const n = c.write(@intCast(ex.child.stdin.?.handle), bytes.ptr, bytes.len);
-                if (n > 0) ex.wrote(@intCast(n)) else if (n < 0 and !wouldBlock()) return error.WriteFailed;
+                const pipe: std.Io.File = .{ .handle = ex.child.stdin.?.handle, .flags = .{ .nonblocking = true } };
+                const n = pipe.writeStreaming(self.ctx.io, "", &.{bytes}, 1) catch |err| {
+                    if (!wouldBlockError(err)) return error.WriteFailed;
+                    return;
+                };
+                if (n > 0) ex.wrote(n);
                 if (ex.offset == ex.input.len) ex.closeInput(self.ctx.io);
                 return;
             }
             var buf: [16384]u8 = undefined;
-            const n = c.read(@intCast(ex.child.stdout.?.handle), &buf, buf.len);
-            if (n < 0) {
-                if (wouldBlock()) return;
+            const n = posix.read(@intCast(ex.child.stdout.?.handle), &buf) catch |err| {
+                if (wouldBlockError(err)) return;
                 return error.ReadFailed;
-            }
-            try ex.feed(buf[0..@intCast(n)], n == 0);
+            };
+            try ex.feed(buf[0..n], n == 0);
         }
         const reply = &ex.reply;
         if (t.kind == .initialize and reply.session != null and self.session == null)
@@ -301,11 +341,10 @@ const Owner = struct {
     fn readClient(self: *Owner, i: usize) !void {
         const cl = &self.clients[i];
         var buf: [8192]u8 = undefined;
-        const n = c.read(cl.fd, &buf, buf.len);
-        if (n < 0) {
-            if (!wouldBlock()) self.disconnectClient(i);
+        const n = posix.read(cl.fd, &buf) catch |err| {
+            if (!wouldBlockError(err)) self.disconnectClient(i);
             return;
-        }
+        };
         if (n == 0) {
             cl.half_closed = true;
             try self.watcher.add(cl.fd);
@@ -337,11 +376,6 @@ const Owner = struct {
         return total;
     }
 };
-
-fn wouldBlock() bool {
-    const err = c.errno(@as(c_int, -1));
-    return err == .AGAIN or err == .INTR;
-}
 
 fn sameValue(lhs: std.json.Value, rhs: std.json.Value) bool {
     if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
@@ -423,26 +457,26 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 n.* += 1;
             }
         }.fd;
-        if (owner.phase != .stopping) add(&fds, &refs, &count, listen_fd, c.POLL.IN, .listener);
-        add(&fds, &refs, &count, process.wakeFd(), c.POLL.IN, .wake);
-        add(&fds, &refs, &count, owner.watcher.waitableFd(), c.POLL.IN, .disconnect);
+        if (owner.phase != .stopping) add(&fds, &refs, &count, listen_fd, posix.POLL.IN, .listener);
+        add(&fds, &refs, &count, process.wakeFd(), posix.POLL.IN, .wake);
+        add(&fds, &refs, &count, owner.watcher.waitableFd(), posix.POLL.IN, .disconnect);
         for (&owner.clients, 0..) |*cl, i| if (cl.fd >= 0) {
-            add(&fds, &refs, &count, cl.fd, (if (!cl.half_closed) c.POLL.IN else @as(i16, 0)) | (if (cl.sent < cl.output.items.len) c.POLL.OUT else @as(i16, 0)), .{ .client = i });
+            add(&fds, &refs, &count, cl.fd, (if (!cl.half_closed) posix.POLL.IN else @as(i16, 0)) | (if (cl.sent < cl.output.items.len) posix.POLL.OUT else @as(i16, 0)), .{ .client = i });
         };
         var runnable = false;
         for (&owner.transfers, 0..) |*t, i| if (t.exchange) |*ex| {
             if (comptime native_http) {
                 if (ex.fd >= 0) add(&fds, &refs, &count, ex.fd, ex.events, .{ .native = i }) else runnable = true;
             } else {
-                if (ex.child.stdin) |pipe| add(&fds, &refs, &count, @intCast(pipe.handle), c.POLL.OUT, .{ .pipe_in = i });
-                add(&fds, &refs, &count, @intCast(ex.child.stdout.?.handle), c.POLL.IN, .{ .pipe_out = i });
+                if (ex.child.stdin) |pipe| add(&fds, &refs, &count, @intCast(pipe.handle), posix.POLL.OUT, .{ .pipe_in = i });
+                add(&fds, &refs, &count, @intCast(ex.child.stdout.?.handle), posix.POLL.IN, .{ .pipe_out = i });
             }
         };
         const wait: c_int = if (runnable) 0 else if (until) |end| @intCast(@min(std.math.maxInt(c_int), @max(0, @divTrunc(end - now(ctx.io) + std.time.ns_per_ms - 1, std.time.ns_per_ms)))) else -1;
-        if (c.poll(&fds, @intCast(count), wait) < 0) {
-            if (wouldBlock()) continue;
+        _ = posix.poll(fds[0..count], wait) catch |err| {
+            if (err == error.Interrupted) continue;
             return error.PollFailed;
-        }
+        };
         for (fds[0..count], refs[0..count]) |p, ref| {
             if (p.revents == 0) continue;
             switch (ref) {
@@ -459,15 +493,30 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 },
                 .listener => {
                     while (true) {
-                        const fd = c.accept(listen_fd, null, null);
-                        if (fd < 0) {
-                            if (wouldBlock()) break;
-                            return error.AcceptFailed;
-                        }
-                        nonblock(@intCast(fd)) catch {
-                            _ = c.close(fd);
-                            continue;
+                        const accepted: c_int = if (is_linux) blk: {
+                            const accepted_raw = linux.accept4(listen_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+                            switch (linux.errno(accepted_raw)) {
+                                .SUCCESS => break :blk @intCast(accepted_raw),
+                                .AGAIN, .INTR => break,
+                                else => return error.AcceptFailed,
+                            }
+                        } else blk: {
+                            const fd = c.accept(listen_fd, null, null);
+                            if (fd < 0) {
+                                if (c.errno(-1) == .AGAIN or c.errno(-1) == .INTR) break;
+                                return error.AcceptFailed;
+                            }
+                            if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) {
+                                std.Io.Threaded.closeFd(fd);
+                                continue;
+                            }
+                            nonblock(@intCast(fd)) catch {
+                                std.Io.Threaded.closeFd(fd);
+                                continue;
+                            };
+                            break :blk @intCast(fd);
                         };
+                        const fd = accepted;
                         var found = false;
                         for (&owner.clients) |*cl| if (cl.fd < 0) {
                             cl.fd = @intCast(fd);
@@ -475,7 +524,7 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                             found = true;
                             break;
                         };
-                        if (!found) _ = c.close(fd);
+                        if (!found) std.Io.Threaded.closeFd(fd);
                     }
                 },
                 .disconnect => {
@@ -491,19 +540,24 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 .client => |i| {
                     const cl = &owner.clients[i];
                     if (cl.fd != p.fd) continue;
-                    if (p.revents & (c.POLL.ERR | c.POLL.NVAL) != 0) {
+                    if (p.revents & (posix.POLL.ERR | posix.POLL.NVAL) != 0) {
                         owner.disconnectClient(i);
                         break;
                     }
-                    if (!cl.half_closed and p.revents & (c.POLL.IN | c.POLL.HUP) != 0) try owner.readClient(i);
+                    if (!cl.half_closed and p.revents & (posix.POLL.IN | posix.POLL.HUP) != 0) try owner.readClient(i);
                     if (cl.fd < 0) break;
-                    if (p.revents & c.POLL.OUT != 0 and cl.sent < cl.output.items.len) {
-                        const bytes = cl.output.items[cl.sent..];
-                        const n = c.write(cl.fd, bytes.ptr, @min(bytes.len, process.pipe_write_limit));
-                        if (n > 0) cl.sent += @intCast(n) else if (n < 0 and !wouldBlock()) {
+                    if (p.revents & posix.POLL.OUT != 0 and cl.sent < cl.output.items.len) {
+                        const bytes = cl.output.items[cl.sent..@min(cl.output.items.len, cl.sent + process.pipe_write_limit)];
+                        const n = socketWrite(cl.fd, bytes) catch |err| {
+                            if (wouldBlockError(err)) continue;
+                            owner.disconnectClient(i);
+                            break;
+                        };
+                        if (n == 0) {
                             owner.disconnectClient(i);
                             break;
                         }
+                        cl.sent += n;
                     }
                     if (cl.done and cl.sent == cl.output.items.len) owner.closeClient(i);
                 },
@@ -582,4 +636,32 @@ test "initialization cache rejects recovery changes and retains original identit
     try std.testing.expectError(error.IncompatibleUpstreamProfile, owner.cacheProfile(incompatible));
     const wrong_version = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, "{\"protocolVersion\":\"unknown\",\"capabilities\":{}}", .{});
     try std.testing.expectError(error.IncompatibleUpstreamProfile, owner.cacheProfile(wrong_version));
+}
+
+test "HTTP child pipes retain close-on-exec while enabling nonblocking" {
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    for ([_]std.Io.File{ child.stdin.?, child.stdout.? }) |pipe| {
+        const fd = pipe.handle;
+        try nonblock(fd);
+        if (is_linux) {
+            const descriptor_flags = linux.fcntl(fd, linux.F.GETFD, 0);
+            const status_flags = linux.fcntl(fd, linux.F.GETFL, 0);
+            try std.testing.expect(linux.errno(descriptor_flags) == .SUCCESS);
+            try std.testing.expect(linux.errno(status_flags) == .SUCCESS);
+            try std.testing.expect(descriptor_flags & linux.FD_CLOEXEC != 0);
+            try std.testing.expect(status_flags & @as(u32, @bitCast(linux.O{ .NONBLOCK = true })) != 0);
+        } else {
+            const descriptor_flags = c.fcntl(fd, c.F.GETFD);
+            const status_flags = c.fcntl(fd, c.F.GETFL);
+            try std.testing.expect(descriptor_flags >= 0 and descriptor_flags & @as(c_int, c.FD_CLOEXEC) != 0);
+            try std.testing.expect(status_flags >= 0 and status_flags & @as(c_int, @bitCast(c.O{ .NONBLOCK = true })) != 0);
+        }
+    }
 }

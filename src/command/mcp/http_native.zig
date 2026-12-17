@@ -1,9 +1,11 @@
 //! HTTP-specific std.Io adapter. Socket waits yield to the session owner;
 //! HTTP, TLS and stream buffering remain stdlib code. No OS worker threads.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const c = std.c;
+const linux = std.os.linux;
 const Fiber = @import("http_fiber.zig").Fiber;
 const response = @import("http_response.zig");
 pub const Config = response.Config;
@@ -13,7 +15,6 @@ pub const Runtime = struct {
     threaded: Io.Threaded = .init_single_threaded,
     vtable: Io.VTable = undefined,
     active: ?*Exchange = null,
-    allocator: std.mem.Allocator = undefined,
     cfg: Config = undefined,
     uri: std.Uri = undefined,
     host_buffer: [net.HostName.max_len]u8 = undefined,
@@ -26,7 +27,6 @@ pub const Runtime = struct {
     /// DNS and trust-root loading are startup-only, never hidden in a request.
     /// ca_file is for the regression fixture; production passes null (system roots).
     pub fn init(self: *Runtime, allocator: std.mem.Allocator, cfg: Config, ca_file: ?[]const u8) !void {
-        self.allocator = allocator;
         self.cfg = cfg;
         self.uri = try std.Uri.parse(cfg.url);
         self.host = try net.HostName.fromUri(self.uri, &self.host_buffer);
@@ -89,25 +89,38 @@ pub const Runtime = struct {
         const ex = self.active.?;
         try ex.check();
         if (options.mode != .stream or options.timeout != .none) return error.OptionUnsupported;
-        const fd = c.socket(Io.Threaded.posixAddressFamily(address), c.SOCK.STREAM, c.IPPROTO.TCP);
-        if (fd < 0) return error.SystemResources;
-        errdefer _ = c.close(fd);
-        const flags = c.fcntl(fd, c.F.GETFL);
-        if (flags < 0 or c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0 or
-            c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.Unexpected;
         var storage: Io.Threaded.PosixAddress = undefined;
         const len = Io.Threaded.addressToPosix(address, &storage);
+        const fd: c_int = if (builtin.os.tag == .linux) blk: {
+            const raw = linux.socket(@intCast(Io.Threaded.posixAddressFamily(address)), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+            if (linux.errno(raw) != .SUCCESS) return error.SystemResources;
+            break :blk @intCast(raw);
+        } else c.socket(Io.Threaded.posixAddressFamily(address), c.SOCK.STREAM, c.IPPROTO.TCP);
+        if (fd < 0) return error.SystemResources;
+        errdefer Io.Threaded.closeFd(fd);
+        if (builtin.os.tag != .linux) {
+            const flags = c.fcntl(fd, c.F.GETFL);
+            if (flags < 0 or c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0 or
+                c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.Unexpected;
+        }
         while (true) {
-            const rc = c.connect(fd, &storage.any, len);
-            if (rc == 0) break;
-            const err = c.errno(rc);
+            const err: std.posix.E = if (builtin.os.tag == .linux)
+                linux.errno(linux.connect(fd, &storage.any, len))
+            else blk: {
+                const rc = c.connect(fd, &storage.any, len);
+                break :blk c.errno(rc);
+            };
+            if (err == .SUCCESS) break;
             if (err == .INTR) continue;
             if (err != .INPROGRESS and err != .ALREADY) return connectError(err);
             try ex.wait(fd, c.POLL.OUT);
             var socket_error: c_int = 0;
-            var error_len: c.socklen_t = @sizeOf(c_int);
-            if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&socket_error), &error_len) != 0) return error.Unexpected;
-            if (socket_error != 0) return connectError(@fromBackingInt(@intCast(socket_error)));
+            var error_len: std.posix.socklen_t = @sizeOf(c_int);
+            if (builtin.os.tag == .linux) {
+                const raw = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_error), &error_len);
+                if (linux.errno(raw) != .SUCCESS) return error.Unexpected;
+            } else if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&socket_error), &error_len) != 0) return error.Unexpected;
+            if (socket_error != 0) return connectError(@as(std.posix.E, @fromBackingInt(@intCast(socket_error))));
             break;
         }
         return .{ .handle = fd, .address = address.* };
@@ -132,10 +145,7 @@ pub const Runtime = struct {
                         error.SocketUnconnected => return .{ .net_read = error.SocketUnconnected },
                         error.SystemResources => return .{ .net_read = error.SystemResources },
                         error.AccessDenied => return .{ .net_read = error.AccessDenied },
-                        else => {
-                            ex.last_io_error = err;
-                            return .{ .net_read = error.Unexpected };
-                        },
+                        else => return .{ .net_read = error.Unexpected },
                     };
                     return .{ .net_read = .{ .data_len = n } };
                 },
@@ -145,10 +155,16 @@ pub const Runtime = struct {
                     // error. Send one prefix directly instead: partial writes
                     // are part of Io's contract, and reset peers stay errors.
                     const bytes = prefix(write);
-                    const flags = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
-                    const n = c.send(write.socket_handle, bytes.ptr, bytes.len, flags);
-                    if (n >= 0) return .{ .net_write = @intCast(n) };
-                    switch (c.errno(n)) {
+                    const n, const err = if (builtin.os.tag == .linux) blk: {
+                        const raw = linux.sendto(write.socket_handle, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+                        break :blk .{ raw, linux.errno(raw) };
+                    } else blk: {
+                        const flags = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
+                        const sent = c.send(write.socket_handle, bytes.ptr, bytes.len, flags);
+                        break :blk .{ @as(usize, @intCast(@max(sent, 0))), c.errno(sent) };
+                    };
+                    if (err == .SUCCESS) return .{ .net_write = n };
+                    switch (err) {
                         .INTR => continue,
                         .AGAIN => {
                             try ex.wait(write.socket_handle, c.POLL.OUT);
@@ -176,7 +192,7 @@ fn prefix(write: Io.Operation.NetWrite) []const u8 {
     return if (write.splat != 0) write.data[write.data.len - 1] else "";
 }
 
-fn connectError(err: c.E) net.IpAddress.ConnectError {
+fn connectError(err: std.posix.E) net.IpAddress.ConnectError {
     return switch (err) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,
@@ -191,7 +207,6 @@ fn connectError(err: c.E) net.IpAddress.ConnectError {
 
 pub const Exchange = struct {
     runtime: *Runtime,
-    allocator: std.mem.Allocator,
     payload: []const u8,
     uri: std.Uri,
     method: []const u8,
@@ -203,7 +218,6 @@ pub const Exchange = struct {
     canceled: bool = false,
     timed_out: bool = false,
     err: ?anyerror = null,
-    last_io_error: ?anyerror = null,
     deadline: i96,
 
     pub fn init(runtime: *Runtime, allocator: std.mem.Allocator, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8, method: []const u8) !Exchange {
@@ -223,7 +237,6 @@ pub const Exchange = struct {
         if (protocol) |version| try headers.append(allocator, .{ .name = "MCP-Protocol-Version", .value = version });
         return .{
             .runtime = runtime,
-            .allocator = allocator,
             .payload = payload,
             .uri = runtime.uri,
             .method = method,

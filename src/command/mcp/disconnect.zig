@@ -1,7 +1,8 @@
 //! Full-disconnect readiness for clients that have finished their request input.
 const std = @import("std");
 const c = std.c;
-const EPOLL = std.os.linux.EPOLL;
+const linux = std.os.linux;
+const EPOLL = linux.EPOLL;
 const os = @import("builtin").os.tag;
 
 /// Reports full peer disconnects, not a peer's write-half shutdown. Register a
@@ -19,14 +20,14 @@ pub const Watcher = struct {
             if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.SystemCallFailed;
             return .{ .fd = fd };
         } else if (os == .linux) {
-            const fd = c.epoll_create1(EPOLL.CLOEXEC);
-            if (fd < 0) return error.SystemCallFailed;
-            return .{ .fd = fd };
+            const result = linux.epoll_create1(EPOLL.CLOEXEC);
+            if (linux.errno(result) != .SUCCESS) return error.SystemCallFailed;
+            return .{ .fd = @intCast(result) };
         } else return error.UnsupportedPlatform;
     }
 
     pub fn deinit(self: *Watcher) void {
-        if (self.fd >= 0) _ = c.close(self.fd);
+        if (self.fd >= 0) std.Io.Threaded.closeFd(self.fd);
         self.fd = -1;
     }
 
@@ -41,7 +42,7 @@ pub const Watcher = struct {
                 return error.SystemCallFailed;
         } else if (os == .linux) {
             var event: c.epoll_event = .{ .events = EPOLL.HUP | EPOLL.ET, .data = .{ .fd = socket_fd } };
-            if (c.epoll_ctl(self.fd, EPOLL.CTL_ADD, socket_fd, &event) < 0)
+            if (linux.errno(linux.epoll_ctl(self.fd, EPOLL.CTL_ADD, socket_fd, &event)) != .SUCCESS)
                 return error.SystemCallFailed;
         }
     }
@@ -52,7 +53,7 @@ pub const Watcher = struct {
             if (c.kevent(self.fd, &.{change}, 1, &.{}, 0, null) < 0)
                 return error.SystemCallFailed;
         } else if (os == .linux) {
-            if (c.epoll_ctl(self.fd, EPOLL.CTL_DEL, socket_fd, null) < 0)
+            if (linux.errno(linux.epoll_ctl(self.fd, EPOLL.CTL_DEL, socket_fd, null)) != .SUCCESS)
                 return error.SystemCallFailed;
         }
     }
@@ -82,10 +83,11 @@ pub const Watcher = struct {
         } else if (os == .linux) {
             var events: [64]c.epoll_event = undefined;
             const cap = @min(out.len, events.len);
-            const n = c.epoll_wait(self.fd, &events, @intCast(cap), 0);
-            if (n < 0) {
-                if (c.errno(@as(c_int, -1)) == .INTR) return 0;
-                return error.SystemCallFailed;
+            const n = linux.epoll_wait(self.fd, &events, @intCast(cap), 0);
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR => return 0,
+                else => return error.SystemCallFailed,
             }
             for (events[0..@intCast(n)], 0..) |event, i| out[i] = event.data.fd;
             return @intCast(n);
@@ -108,35 +110,42 @@ test "socket full close is distinct from half-close" {
     if (os != .macos and os != .linux) return error.SkipZigTest;
     var watcher = try Watcher.init();
     defer watcher.deinit();
-    const flags = c.fcntl(watcher.waitableFd(), c.F.GETFD);
-    try std.testing.expect(flags >= 0 and flags & @as(c_int, c.FD_CLOEXEC) != 0);
-
-    var pair: [2]c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
-    defer _ = c.close(pair[0]);
-    defer {
-        if (pair[1] >= 0) _ = c.close(pair[1]);
+    if (os == .linux) {
+        const flags = linux.fcntl(watcher.waitableFd(), linux.F.GETFD, 0);
+        try std.testing.expect(linux.errno(flags) == .SUCCESS and flags & linux.FD_CLOEXEC != 0);
+    } else {
+        const flags = c.fcntl(watcher.waitableFd(), c.F.GETFD);
+        try std.testing.expect(flags >= 0 and flags & @as(c_int, c.FD_CLOEXEC) != 0);
     }
+
+    var pair: [2]std.posix.fd_t = undefined;
+    if (os == .linux) {
+        try std.testing.expect(linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &pair)) == .SUCCESS);
+    } else {
+        try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    }
+    defer std.Io.Threaded.closeFd(pair[0]);
+    defer if (pair[1] >= 0) std.Io.Threaded.closeFd(pair[1]);
     try watcher.add(pair[0]);
 
     // Consume kqueue's initial writable notification while the socket is live.
-    var events: [4]c.fd_t = undefined;
+    var events: [4]std.posix.fd_t = undefined;
     _ = try watcher.drain(&events);
-    try std.testing.expectEqual(@as(c_int, 0), c.shutdown(pair[1], c.SHUT.WR));
-    var byte: u8 = 0;
-    try std.testing.expectEqual(@as(isize, 0), c.recv(pair[0], &byte, 1, 0));
+    try std.testing.io.vtable.netShutdown(std.testing.io.userdata, pair[1], .send);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(pair[0], &byte));
 
     // Read EOF / write-half shutdown alone is not a full disconnect.
-    var ready = c.pollfd{ .fd = watcher.waitableFd(), .events = c.POLL.IN, .revents = 0 };
-    try std.testing.expectEqual(@as(c_int, 0), c.poll(@ptrCast(&ready), 1, 0));
+    var ready = [_]std.posix.pollfd{.{ .fd = watcher.waitableFd(), .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&ready, 0));
     try std.testing.expectEqual(@as(usize, 0), try watcher.drain(&events));
 
     // Closing the still-open peer end must produce a notification promptly.
-    _ = c.close(pair[1]);
+    std.Io.Threaded.closeFd(pair[1]);
     var notified = false;
     for (0..100) |_| {
-        ready.revents = 0;
-        if (c.poll(@ptrCast(&ready), 1, 10) > 0 and try watcher.drain(&events) > 0) {
+        ready[0].revents = 0;
+        if (try std.posix.poll(&ready, 10) > 0 and try watcher.drain(&events) > 0) {
             notified = true;
             break;
         }
@@ -145,7 +154,7 @@ test "socket full close is distinct from half-close" {
     try std.testing.expectEqual(pair[0], events[0]);
     try std.testing.expectEqual(@as(usize, 0), try watcher.drain(&events));
     try watcher.remove(pair[0]);
-    try std.testing.expectEqual(@as(c_int, 0), c.poll(@ptrCast(&ready), 1, 0));
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&ready, 0));
     try std.testing.expectEqual(@as(usize, 0), try watcher.drain(&events));
     pair[1] = -1; // already closed above
 }

@@ -23,6 +23,11 @@
 //! needs freeing individually.
 
 const std = @import("std");
+
+comptime {
+    if (@import("builtin").os.tag == .linux and @import("builtin").link_libc)
+        @compileError("m8 Linux executables must not link libc");
+}
 const command = @import("command.zig");
 const provider = @import("provider.zig");
 const address = @import("address.zig");

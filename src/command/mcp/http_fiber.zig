@@ -43,8 +43,7 @@ pub const Fiber = struct {
         const mapping = try std.posix.mmap(null, mapping_bytes, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         errdefer std.posix.munmap(mapping);
         const stack: StackBytes = @alignCast(mapping[page_size..][0..usable_bytes]);
-        if (std.c.mprotect(stack.ptr, stack.len, .{ .READ = true, .WRITE = true }) != 0)
-            return error.StackProtectionFailed;
+        std.process.protectMemory(stack, .{ .read = true, .write = true }) catch return error.StackProtectionFailed;
         return .{
             .mapping = mapping,
             .stack = stack,

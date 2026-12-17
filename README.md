@@ -63,8 +63,9 @@ that are easy to write, generate and share.
 
 ## Getting started
 
-The Zig toolchain builds the project without fetching dependencies. The service
-and MCP commands also link against the platform's system libc.
+The Zig toolchain builds the project without fetching dependencies. Linux
+production, test and socket-probe artifacts compile without libc on amd64 and
+arm64. macOS uses its mandatory system `libSystem`.
 
 ```bash
 zig build -Dsmall=true

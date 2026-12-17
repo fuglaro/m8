@@ -2,20 +2,60 @@ const std = @import("std");
 const process = @import("process.zig");
 const Invocation = @import("../../command_input_test.zig").Invocation;
 
-// Introspection used only by the detachment test; Zig 0.17 has no bindings.
+const builtin = @import("builtin");
+const linux = std.os.linux;
+
+// These session queries predate std.posix wrappers in Zig 0.17.1.
+fn processGroup(pid: c_int) !c_int {
+    if (builtin.os.tag == .linux) {
+        const raw = linux.getpgid(pid);
+        if (linux.errno(raw) != .SUCCESS) return error.ProcessGroupQueryFailed;
+        return @intCast(raw);
+    }
+    return getpgid(pid);
+}
+fn session(pid: c_int) !c_int {
+    if (builtin.os.tag == .linux) {
+        const raw = linux.getsid(pid);
+        if (linux.errno(raw) != .SUCCESS) return error.SessionQueryFailed;
+        return @intCast(raw);
+    }
+    return getsid(pid);
+}
+
 extern "c" fn getpgid(c_int) c_int;
 extern "c" fn getsid(c_int) c_int;
 
-const read_only: std.c.O = .{ .ACCMODE = .RDONLY };
+// These process primitives have no std.posix wrapper in Zig 0.17.1.
+fn exitChild(code: c_int) noreturn {
+    if (builtin.os.tag == .linux) linux.exit(code);
+    std.c._exit(code);
+}
 
+fn waitFlagsNoHang() u32 {
+    return if (builtin.os.tag == .linux) linux.W.NOHANG else std.c.W.NOHANG;
+}
+
+fn waitChild(pid: c_int, status: *c_int, flags: u32) error{ Interrupted, WaitFailed }!c_int {
+    if (builtin.os.tag == .linux) {
+        const raw = linux.waitpid(pid, status, flags);
+        return switch (linux.errno(raw)) {
+            .SUCCESS => @intCast(raw),
+            .INTR => error.Interrupted,
+            else => error.WaitFailed,
+        };
+    }
+    const result = std.c.waitpid(pid, status, @intCast(flags));
+    if (result >= 0) return result;
+    return if (std.c.errno(-1) == .INTR) error.Interrupted else error.WaitFailed;
+}
 fn markerPid(path: [*:0]const u8) !?c_int {
-    const fd = std.c.open(path, read_only);
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch return null;
+    defer std.Io.Threaded.closeFd(fd);
     var buf: [32]u8 = undefined;
-    const n = std.c.read(fd, &buf, buf.len);
-    if (n <= 0) return null;
-    const text = buf[0..@intCast(n)];
+    const n = std.posix.read(fd, buf[0..]) catch return null;
+    if (n == 0) return null;
+    const text = buf[0..n];
     const end = std.mem.indexOfScalar(u8, text, ' ') orelse return null;
     return try std.fmt.parseInt(c_int, text[0..end], 10);
 }
@@ -35,37 +75,47 @@ test "Startup.finish(true) hands off a detached service without pipeline descrip
         "printf '%s %s\\n' \"$$\" \"$endpoint\" > \"$1\" || exit 13; exec sleep 30";
     const marker_z: [*:0]const u8 = marker;
 
-    var output: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&output));
-    const connector = std.c.fork();
+    const output = try std.Io.Threaded.pipe2(.{});
+    const connector: c_int = if (builtin.os.tag == .linux) blk: {
+        const raw = linux.fork();
+        if (linux.errno(raw) != .SUCCESS) break :blk -1;
+        break :blk @intCast(raw);
+    } else std.c.fork();
     try std.testing.expect(connector >= 0);
     if (connector == 0) {
-        _ = std.c.close(output[0]);
-        if (std.c.dup2(output[1], 1) < 0 or std.c.dup2(output[1], 2) < 0) std.c._exit(20);
-        _ = std.c.close(output[1]);
-        var invocation = Invocation.init() catch std.c._exit(21);
+        std.Io.Threaded.closeFd(output[0]);
+        std.Io.Threaded.dup2(output[1], 1) catch exitChild(20);
+        std.Io.Threaded.dup2(output[1], 2) catch exitChild(20);
+        std.Io.Threaded.closeFd(output[1]);
+        var invocation = Invocation.init() catch exitChild(21);
         var ctx = invocation.ctx(&.{}, null);
         ctx.self = @import("test_options").launcher;
-        var startup = process.launch(ctx, &.{ "/bin/sh", "-c", script, "service-test", marker }, &invocation.env, "/no-named-socket-test") catch std.c._exit(22);
-        startup.checkAlive() catch std.c._exit(23);
-        if (!startup.finish(true)) std.c._exit(24);
+        var startup = process.launch(ctx, &.{ "/bin/sh", "-c", script, "service-test", marker }, &invocation.env, "/no-named-socket-test") catch exitChild(22);
+        startup.checkAlive() catch exitChild(23);
+        if (!startup.finish(true)) exitChild(24);
         invocation.deinit();
-        std.c._exit(0);
+        exitChild(0);
     }
-    _ = std.c.close(output[1]);
+    std.Io.Threaded.closeFd(output[1]);
     var status: c_int = 0;
     var connector_reaped = false;
     var service_pid: ?c_int = null;
     defer {
         if (service_pid) |pid| {
-            _ = std.c.kill(-pid, .KILL);
-            _ = std.c.kill(pid, .KILL);
+            std.posix.kill(-pid, .KILL) catch {};
+            std.posix.kill(pid, .KILL) catch {};
         }
         if (!connector_reaped) {
-            _ = std.c.kill(connector, .KILL);
-            _ = std.c.waitpid(connector, &status, 0);
+            std.posix.kill(connector, .KILL) catch {};
+            while (true) {
+                _ = waitChild(connector, &status, 0) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    break;
+                };
+                break;
+            }
         }
-        _ = std.c.close(output[0]);
+        std.Io.Threaded.closeFd(output[0]);
     }
 
     // Both readiness and connector exit are deadline-bounded. Readiness is a
@@ -74,11 +124,14 @@ test "Startup.finish(true) hands off a detached service without pipeline descrip
     for (0..500) |_| {
         service_pid = try markerPid(marker_z);
         if (!connector_reaped) {
-            const result = std.c.waitpid(connector, &status, 1);
+            const result = waitChild(connector, &status, waitFlagsNoHang()) catch |err| switch (err) {
+                error.Interrupted => continue,
+                error.WaitFailed => return error.ConnectorWaitFailed,
+            };
             if (result == connector) {
                 connector_reaped = true;
                 exited = true;
-            } else if (result < 0) return error.ConnectorWaitFailed;
+            }
         }
         if (service_pid != null and exited) break;
         std.Io.sleep(std.testing.io, .fromMicroseconds(10_000), .awake) catch {};
@@ -86,18 +139,20 @@ test "Startup.finish(true) hands off a detached service without pipeline descrip
     try std.testing.expect(exited);
     try std.testing.expectEqual(@as(c_int, 0), status);
     const pid = service_pid orelse return error.ServiceReadinessTimeout;
-    try std.testing.expectEqual(pid, getpgid(pid));
-    try std.testing.expect(getsid(pid) > 0);
-    try std.testing.expect(getsid(pid) != getsid(0));
-    try std.testing.expect(getsid(pid) != pid); // Not a session leader able to acquire a terminal.
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @fromBackingInt(@intCast(0))));
+    try std.testing.expectEqual(pid, try processGroup(pid));
+    const child_session = try session(pid);
+    const parent_session = try session(0);
+    try std.testing.expect(child_session > 0);
+    try std.testing.expect(child_session != parent_session);
+    try std.testing.expect(child_session != pid); // Not a session leader able to acquire a terminal.
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
 
     // EOF proves no surviving launcher/service retained the initiating pipe.
     var fds = [_]std.posix.pollfd{.{ .fd = output[0], .events = 1, .revents = 0 }};
-    try std.testing.expect(std.c.poll(&fds, 1, 3000) > 0);
+    try std.testing.expect((try std.posix.poll(&fds, 3000)) > 0);
     var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(isize, 0), std.c.read(output[0], &byte, 1));
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(pid, @fromBackingInt(@intCast(0))));
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(output[0], byte[0..]));
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
 }
 
 test "startup release returns failure when the supervisor closes its control pipe" {
@@ -129,8 +184,16 @@ test "nested signal scopes share a nonblocking close-on-exec wake pipe" {
     defer outer.deinit();
     const fd = process.wakeFd();
     try std.testing.expect(fd >= 0);
-    const descriptor_flags = std.c.fcntl(fd, std.c.F.GETFD);
-    const status_flags = std.c.fcntl(fd, std.c.F.GETFL);
+    const descriptor_flags = if (builtin.os.tag == .linux) blk: {
+        const raw = linux.fcntl(fd, std.c.F.GETFD, 0);
+        if (linux.errno(raw) != .SUCCESS) return error.FcntlFailed;
+        break :blk @as(c_int, @intCast(raw));
+    } else std.c.fcntl(fd, std.c.F.GETFD);
+    const status_flags = if (builtin.os.tag == .linux) blk: {
+        const raw = linux.fcntl(fd, std.c.F.GETFL, 0);
+        if (linux.errno(raw) != .SUCCESS) return error.FcntlFailed;
+        break :blk @as(c_int, @intCast(raw));
+    } else std.c.fcntl(fd, std.c.F.GETFL);
     try std.testing.expect((descriptor_flags & @as(c_int, std.c.FD_CLOEXEC)) != 0);
     try std.testing.expect((status_flags & @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0);
     {
@@ -139,12 +202,12 @@ test "nested signal scopes share a nonblocking close-on-exec wake pipe" {
         try std.testing.expectEqual(fd, process.wakeFd());
     }
     try std.testing.expectEqual(fd, process.wakeFd());
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(std.c.getpid(), .CHLD));
+    try std.posix.kill(if (builtin.os.tag == .linux) @as(c_int, @intCast(linux.getpid())) else std.c.getpid(), .CHLD);
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 1000));
+    try std.testing.expectEqual(@as(c_int, 1), @as(c_int, @intCast(try std.posix.poll(&fds, 1000))));
     process.drainWake();
     fds[0].revents = 0;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&fds, 1, 0));
+    try std.testing.expectEqual(@as(c_int, 0), @as(c_int, @intCast(try std.posix.poll(&fds, 0))));
 }
 
 test "signal scope restores the complete previous action" {
@@ -187,29 +250,39 @@ test "forked signal scope resets through afterForkChild and cleans up boundedly"
     var reaped = false;
     defer {
         if (child > 0 and !reaped) {
-            _ = std.c.kill(child, .KILL);
+            std.posix.kill(child, .KILL) catch {};
             var status: c_int = 0;
-            while (std.c.waitpid(child, &status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
+            while (true) {
+                _ = waitChild(child, &status, 0) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    break;
+                };
+                break;
+            }
         }
     }
 
-    child = std.c.fork();
+    child = if (builtin.os.tag == .linux) blk: {
+        const raw = linux.fork();
+        if (linux.errno(raw) != .SUCCESS) break :blk -1;
+        break :blk @intCast(raw);
+    } else std.c.fork();
     try std.testing.expect(child >= 0);
     if (child == 0) {
         process.afterForkChild();
-        if (process.wakeFd() != -1) std.c._exit(10);
+        if (process.wakeFd() != -1) exitChild(10);
 
         var restored: posix.Sigaction = undefined;
         posix.sigaction(.INT, null, &restored);
-        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) std.c._exit(11);
+        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) exitChild(11);
 
         const child_scope = process.Signals.init();
-        if (process.wakeFd() < 0) std.c._exit(12);
+        if (process.wakeFd() < 0) exitChild(12);
         child_scope.deinit();
-        if (process.wakeFd() != -1) std.c._exit(13);
+        if (process.wakeFd() != -1) exitChild(13);
         posix.sigaction(.INT, null, &restored);
-        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) std.c._exit(14);
-        std.c._exit(0);
+        if (restored.handler.handler != expected_int.handler.handler or restored.flags != expected_int.flags) exitChild(14);
+        exitChild(0);
     }
 
     var status: c_int = 0;
@@ -217,13 +290,15 @@ test "forked signal scope resets through afterForkChild and cleans up boundedly"
     // A wedged child must not hang the test suite. The defer above kills and
     // reaps it on timeout or any assertion failure.
     for (0..200) |_| {
-        const result = std.c.waitpid(child, &status, std.c.W.NOHANG);
+        const result = waitChild(child, &status, waitFlagsNoHang()) catch |err| switch (err) {
+            error.Interrupted => continue,
+            error.WaitFailed => return error.ChildWaitFailed,
+        };
         if (result == child) {
             reaped = true;
             exited = true;
             break;
         }
-        if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.ChildWaitFailed;
         std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
     }
     try std.testing.expect(exited);
@@ -231,8 +306,8 @@ test "forked signal scope resets through afterForkChild and cleans up boundedly"
     try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
     try std.testing.expect(process.wakeFd() >= 0);
     process.drainWake();
-    try std.testing.expectEqual(@as(c_int, 0), std.c.kill(std.c.getpid(), .CHLD));
-    var ready = posix.pollfd{ .fd = process.wakeFd(), .events = posix.POLL.IN, .revents = 0 };
-    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(@ptrCast(&ready), 1, 1000));
+    try std.posix.kill(if (builtin.os.tag == .linux) @as(c_int, @intCast(linux.getpid())) else std.c.getpid(), .CHLD);
+    var ready = [_]posix.pollfd{.{ .fd = process.wakeFd(), .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(c_int, 1), @as(c_int, @intCast(try std.posix.poll(&ready, 1000))));
     process.drainWake();
 }

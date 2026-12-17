@@ -6,6 +6,11 @@
 //! carries.
 
 const std = @import("std");
+
+comptime {
+    if (@import("builtin").os.tag == .linux and @import("builtin").link_libc)
+        @compileError("m8 Linux executables must not link libc");
+}
 const command = @import("command.zig");
 const harness = @import("harness.zig");
 

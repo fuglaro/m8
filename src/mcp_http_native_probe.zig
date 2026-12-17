@@ -5,6 +5,11 @@ const native = @import("command/mcp/http_native.zig");
 const c = std.c;
 const gpa = std.heap.page_allocator;
 
+comptime {
+    if (@import("builtin").os.tag == .linux and @import("builtin").link_libc)
+        @compileError("the Linux native HTTP probe must not link libc");
+}
+
 const Row = struct {
     index: usize,
     result: []const u8,
@@ -106,10 +111,7 @@ pub fn main(init: std.process.Init) !void {
         else
             deadline;
         const wait_ms: c_int = if (runnable) 0 else @intCast(@max(0, @divTrunc(until - now + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-        if (c.poll(&fds, @intCast(count), wait_ms) < 0) {
-            if (c.errno(-1) == .INTR) continue;
-            return error.PollFailed;
-        }
+        _ = try std.posix.poll(fds[0..count], wait_ms);
         for (fds[0..count], indices[0..count]) |fd, index| if (fd.revents != 0) try advance(&exchanges[index], index, io, &finished);
     }
 

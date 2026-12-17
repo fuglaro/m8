@@ -74,7 +74,7 @@ pub const Listener = struct {
     endpoint: Endpoint,
 
     pub fn deinit(self: *Listener, io: std.Io) void {
-        self.endpoint.deinit();
+        self.endpoint.deinit(io);
         self.server.deinit(io);
     }
 };
@@ -92,6 +92,15 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
     // Io has no per-listener filesystem permissions option. Restrict creation
     // itself, not just the later chmod, so there is no world-accessible window.
     var server = blk: {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const old_mask = linux.syscall1(.umask, 0o077);
+            defer _ = linux.syscall1(.umask, old_mask);
+            break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
+                if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
+                return err;
+            };
+        }
         const old_mask = std.c.umask(0o077);
         defer _ = std.c.umask(old_mask);
         break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
@@ -102,11 +111,13 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
     errdefer server.deinit(io);
     // If metadata cannot be established, leave the pathname alone rather than
     // guessing which endpoint to delete. A later launcher can recover staleness.
-    const stat = try metadata(std.c.AT.FDCWD, z.ptr);
-    if (stat.mode & 0o170000 != 0o140000 or stat.uid != std.c.geteuid()) return error.InvalidSocketEndpoint;
+    const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+    const stat = try metadata(at_fdcwd, z.ptr);
+    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    if (stat.mode & 0o170000 != 0o140000 or stat.uid != euid) return error.InvalidSocketEndpoint;
     const endpoint: Endpoint = .{ .path = z, .allocator = allocator, .stat = stat };
-    errdefer endpoint.remove();
-    if (std.c.chmod(z, 0o600) != 0) return error.PermissionFailed;
+    errdefer endpoint.remove(io);
+    std.Io.Dir.cwd().setFilePermissions(io, z, .fromMode(0o600), .{}) catch return error.PermissionFailed;
     return .{ .server = server, .endpoint = endpoint };
 }
 
@@ -137,15 +148,19 @@ pub const Endpoint = struct {
     allocator: std.mem.Allocator,
     stat: Metadata,
 
-    pub fn deinit(self: Endpoint) void {
+    pub fn deinit(self: Endpoint, io: std.Io) void {
         defer self.allocator.free(self.path);
-        self.remove();
+        self.remove(io);
     }
 
-    fn remove(self: Endpoint) void {
-        const current = metadata(std.c.AT.FDCWD, self.path.ptr) catch return;
+    fn remove(self: Endpoint, io: std.Io) void {
+        // Cleanup must still attempt removal after an I/O cancellation.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+        const current = metadata(at_fdcwd, self.path.ptr) catch return;
         if (current.dev == self.stat.dev and current.ino == self.stat.ino and current.mode & 0o170000 == 0o140000) {
-            _ = std.c.unlink(self.path);
+            std.Io.Dir.cwd().deleteFile(io, self.path) catch {};
         }
     }
 };
@@ -154,16 +169,34 @@ pub const Endpoint = struct {
 /// is blocking and close-on-exec; the caller owns it until relay or close.
 pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
     const addr = try address(path);
-    const fd = std.c.socket(af_unix, sock_stream, 0);
+    const linux = std.os.linux;
+    const is_linux = builtin.os.tag == .linux;
+    const fd: c_int = if (is_linux) blk: {
+        const result = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        if (linux.errno(result) != .SUCCESS) return error.SocketFailed;
+        break :blk @intCast(result);
+    } else std.c.socket(af_unix, sock_stream, 0);
     if (fd < 0) return error.SocketFailed;
-    errdefer _ = std.c.close(fd);
-    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.SocketFailed;
-    const flags = std.c.fcntl(fd, std.c.F.GETFL);
-    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
-    if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) != 0) return error.FcntlFailed;
-    defer _ = std.c.fcntl(fd, std.c.F.SETFL, flags);
-    if (std.c.connect(fd, @ptrCast(&addr), socketAddressLength(path)) != 0) {
-        switch (std.c.errno(@as(c_int, -1))) {
+    errdefer std.Io.Threaded.closeFd(fd);
+    var flags: c_int = 0;
+    if (!is_linux) {
+        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.SocketFailed;
+        flags = std.c.fcntl(fd, std.c.F.GETFL);
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) != 0) return error.FcntlFailed;
+    }
+    defer if (!is_linux) {
+        _ = std.c.fcntl(fd, std.c.F.SETFL, flags);
+    };
+    var connect_errno: std.posix.E = .SUCCESS;
+    const connect_result = if (is_linux) linux.connect(fd, @ptrCast(&addr), socketAddressLength(path)) else @as(usize, @bitCast(@as(isize, std.c.connect(fd, @ptrCast(&addr), socketAddressLength(path)))));
+    if (is_linux) {
+        connect_errno = linux.errno(connect_result);
+    } else if (connect_result != 0) {
+        connect_errno = std.c.errno(@as(c_int, -1));
+    }
+    if (connect_errno != .SUCCESS) {
+        switch (connect_errno) {
             .NOENT, .CONNREFUSED => return error.ConnectFailed,
             .ACCES, .PERM => return error.PermissionDenied,
             .AGAIN => return error.ServiceBusy,
@@ -181,11 +214,13 @@ pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
                     const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
                     if (remaining <= 0) return error.ServiceBusy;
                     const timeout: c_int = @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
-                    const result = std.c.poll(&fds, fds.len, timeout);
-                    if (result < 0) {
-                        if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+                    _ = std.posix.poll(&fds, timeout) catch |err| {
+                        if (err == error.Interrupted) {
+                            try process.check();
+                            continue;
+                        }
                         return error.PollFailed;
-                    }
+                    };
                     if (fds[1].revents != 0) try process.consumeWake();
                     try process.check();
                     if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.ServiceBusy;
@@ -194,8 +229,14 @@ pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
                     var len: u32 = @sizeOf(c_int);
                     const level = std.c.SOL.SOCKET;
                     const option = std.c.SO.ERROR;
-                    if (std.c.getsockopt(fd, level, option, &socket_error, &len) != 0) return error.ConnectProbeFailed;
-                    if (socket_error == 0) return fd;
+                    if (is_linux) {
+                        const result = linux.getsockopt(fd, level, option, @ptrCast(&socket_error), &len);
+                        if (linux.errno(result) != .SUCCESS) return error.ConnectProbeFailed;
+                    } else if (std.c.getsockopt(fd, level, option, &socket_error, &len) != 0) return error.ConnectProbeFailed;
+                    if (socket_error == 0) {
+                        if (is_linux and linux.errno(linux.fcntl(fd, linux.F.SETFL, 0)) != .SUCCESS) return error.FcntlFailed;
+                        return fd;
+                    }
                     if (socket_error == @backingInt(std.c.E.CONNREFUSED) or socket_error == @backingInt(std.c.E.NOENT)) return error.ConnectFailed;
                     return error.ConnectProbeFailed;
                 }
@@ -203,6 +244,7 @@ pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
             else => return error.ConnectProbeFailed,
         }
     }
+    if (is_linux and linux.errno(linux.fcntl(fd, linux.F.SETFL, 0)) != .SUCCESS) return error.FcntlFailed;
     return fd;
 }
 
@@ -307,7 +349,8 @@ fn privateChild(ctx: Ctx, parent: std.Io.Dir, name: []const u8, create: bool, it
     const dir = try parent.openDir(ctx.io, name, .{ .follow_symlinks = false, .iterate = iterate });
     errdefer dir.close(ctx.io);
     const stat = try metadata(dir.handle, null);
-    if (stat.uid != std.c.geteuid()) return error.UnsafeServiceDirectory;
+    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    if (stat.uid != euid) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o700 != 0o700) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o7777 != 0o700) {
         if (!create) return error.UnsafeServiceDirectory;
@@ -410,7 +453,8 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
     defer lock_file.close(ctx.io);
     const lock_fd = lock_file.handle;
     const lock_stat = try metadata(lock_fd, null);
-    if (lock_stat.uid != std.c.geteuid() or lock_stat.mode & 0o170000 != 0o100000 or lock_stat.nlink != 1) {
+    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    if (lock_stat.uid != euid or lock_stat.mode & 0o170000 != 0o100000 or lock_stat.nlink != 1) {
         try ctx.err.print("m8 service: unsafe startup lock: uid={d} mode={o} links={d}\n", .{ lock_stat.uid, lock_stat.mode, lock_stat.nlink });
         return error.ServiceLockFailed;
     }
@@ -472,7 +516,7 @@ fn removeStale(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const u8
     };
     if (before.kind != .unix_domain_socket) return error.EndpointIsNotSocket;
     if (try existingSocket(ctx.io, path)) |fd| {
-        _ = std.c.close(fd);
+        std.Io.Threaded.closeFd(fd);
         return error.ServiceAlreadyRunning;
     }
     const after = try dir.statFile(ctx.io, instance, .{ .follow_symlinks = false });
@@ -658,7 +702,7 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
             if (positional.items.len > 1 and !std.mem.eql(u8, entry.name, positional.items[1])) continue;
             const path = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
             if (try peerPid(ctx.io, path)) |pid| {
-                if (std.c.kill(pid, .INT) != 0) return error.ServiceSignalFailed;
+                std.posix.kill(pid, .INT) catch return error.ServiceSignalFailed;
                 stopped += 1;
             }
         }
@@ -672,7 +716,7 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
 
 fn peerPid(io: std.Io, path: []const u8) !?c_int {
     const fd = (try existingSocket(io, path)) orelse return null;
-    defer _ = std.c.close(fd);
+    defer std.Io.Threaded.closeFd(fd);
     var pid: c_int = -1;
     var length: u32 = @sizeOf(c_int);
     if (builtin.os.tag == .linux) {
@@ -680,7 +724,8 @@ fn peerPid(io: std.Io, path: []const u8) !?c_int {
         const Cred = extern struct { pid: c_int, uid: u32, gid: u32 };
         var cred: Cred = undefined;
         length = @sizeOf(Cred);
-        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &length) != 0 or cred.pid <= 0) return error.PeerIdentityUnavailable;
+        const result = std.os.linux.getsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.PEERCRED, @ptrCast(&cred), &length);
+        if (std.os.linux.errno(result) != .SUCCESS or cred.pid <= 0) return error.PeerIdentityUnavailable;
         pid = cred.pid;
     } else if (builtin.os.tag == .macos) {
         if (std.c.getsockopt(fd, 0, 2, &pid, &length) != 0 or pid <= 0) return error.PeerIdentityUnavailable;
@@ -800,23 +845,49 @@ test "typed Unix listener restricts access, accepts CLOEXEC streams, and preserv
     };
     var closed = false;
     defer if (!closed) listener.deinit(io);
-    const stat = try metadata(std.c.AT.FDCWD, listener.endpoint.path.ptr);
+    const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+    const stat = try metadata(at_fdcwd, listener.endpoint.path.ptr);
     try std.testing.expectEqual(@as(u32, 0o600), stat.mode & 0o7777);
-    try std.testing.expect(std.c.fcntl(listener.server.socket.handle, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const listener_fd_flags: c_int = if (builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        const result = linux.fcntl(listener.server.socket.handle, linux.F.GETFD, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        break :blk @intCast(result);
+    } else std.c.fcntl(listener.server.socket.handle, std.c.F.GETFD);
+    const fd_cloexec: c_int = if (builtin.os.tag == .linux) std.os.linux.FD_CLOEXEC else std.c.FD_CLOEXEC;
+    try std.testing.expect(listener_fd_flags & fd_cloexec != 0);
     const addr = try std.Io.net.UnixAddress.init(path);
     const client = try addr.connect(io);
     defer client.close(io);
     const accepted = try listener.server.accept(io);
     defer accepted.close(io);
-    try std.testing.expect(std.c.fcntl(accepted.socket.handle, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const accepted_fd_flags: c_int = if (builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        const result = linux.fcntl(accepted.socket.handle, linux.F.GETFD, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        break :blk @intCast(result);
+    } else std.c.fcntl(accepted.socket.handle, std.c.F.GETFD);
+    try std.testing.expect(accepted_fd_flags & fd_cloexec != 0);
     const connected = try connectSocket(io, path);
     defer (std.Io.File{ .handle = connected, .flags = .{ .nonblocking = false } }).close(io);
     const native_accepted = try listener.server.accept(io);
     defer native_accepted.close(io);
-    const connected_flags = std.c.fcntl(connected, std.c.F.GETFL);
+    const connected_flags: c_int = if (builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        const result = linux.fcntl(connected, linux.F.GETFL, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        break :blk @intCast(result);
+    } else std.c.fcntl(connected, std.c.F.GETFL);
     try std.testing.expect(connected_flags >= 0);
-    try std.testing.expect(connected_flags & @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })) == 0);
-    try std.testing.expect(std.c.fcntl(connected, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    const nonblock: c_int = if (builtin.os.tag == .linux) @bitCast(std.os.linux.O{ .NONBLOCK = true }) else @bitCast(std.c.O{ .NONBLOCK = true });
+    try std.testing.expect(connected_flags & nonblock == 0);
+    const connected_fd_flags: c_int = if (builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        const result = linux.fcntl(connected, linux.F.GETFD, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(result));
+        break :blk @intCast(result);
+    } else std.c.fcntl(connected, std.c.F.GETFD);
+    try std.testing.expect(connected_fd_flags & fd_cloexec != 0);
     const absent = try std.fs.path.join(a, &.{ root, "absent" });
     defer a.free(absent);
     try std.testing.expectError(error.ConnectFailed, connectSocket(io, absent));
@@ -827,4 +898,54 @@ test "typed Unix listener restricts access, accepts CLOEXEC streams, and preserv
     listener.deinit(io);
     closed = true;
     try std.testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, "socket", .{})).kind);
+}
+
+test "listener cleanup removes only its owned socket, not socket or symlink replacements" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]enum { owned, socket, symlink }{ .owned, .socket, .symlink }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const path = try std.fs.path.join(a, &.{ root, "socket" });
+        defer a.free(path);
+        var listener = listenRestricted(io, a, path) catch |err| switch (err) {
+            error.SocketsUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
+        var closed = false;
+        defer if (!closed) listener.deinit(io);
+        var replacement: ?Listener = null;
+        defer if (replacement) |*other| other.deinit(io);
+        if (kind != .owned) {
+            try tmp.dir.rename("socket", tmp.dir, "old-socket", io);
+            switch (kind) {
+                .socket => replacement = try listenRestricted(io, a, path),
+                .symlink => {
+                    const target = try tmp.dir.createFile(io, "target", .{});
+                    target.close(io);
+                    try tmp.dir.symLink(io, "target", "socket", .{});
+                },
+                .owned => unreachable,
+            }
+        }
+        listener.deinit(io);
+        closed = true;
+        switch (kind) {
+            .owned => try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "socket", .{ .follow_symlinks = false })),
+            .socket => {
+                const other = replacement.?;
+                const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+                const current = try metadata(at_fdcwd, other.endpoint.path.ptr);
+                try std.testing.expectEqual(other.endpoint.stat.dev, current.dev);
+                try std.testing.expectEqual(other.endpoint.stat.ino, current.ino);
+                try std.testing.expectEqual(@as(u32, 0o140000), current.mode & 0o170000);
+            },
+            .symlink => {
+                try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(io, "socket", .{ .follow_symlinks = false })).kind);
+                try std.testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, "target", .{})).kind);
+            },
+        }
+    }
 }
