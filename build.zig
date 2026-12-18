@@ -72,12 +72,17 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(install(b, leaf));
     }
 
+    // Private fixture shared by CLI and concurrent I/O tests, never installed.
+    const fixture = b.addExecutable(.{ .name = "mcp-test-fixture", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcp_fixture.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
-            .single_threaded = true,
         }),
     });
     // The tests are of the sources, so they are handed every command.
@@ -85,9 +90,46 @@ pub fn build(b: *std.Build) void {
     const test_launcher = command(b, target, optimize, small, output_margin, "m8-test-launcher", "src/main.zig", "", every, no_curl_dep, formats, "", layout, version);
     const test_options = b.addOptions();
     test_options.addOptionPath("launcher", test_launcher.getEmittedBin());
+    test_options.addOptionPath("fixture", fixture.getEmittedBin());
     tests.root_module.addOptions("test_options", test_options);
     b.step("test-compile", "Compile tests without running them").dependOn(&tests.step);
-    b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // Keep a focused I/O-contract target as well as the complete project suite.
+    // Both enable the same concurrency that production commands require.
+    const io_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcp_io_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const io_options = b.addOptions();
+    io_options.addOptionPath("fixture", fixture.getEmittedBin());
+    io_tests.root_module.addOptions("test_options", io_options);
+    const run_io_tests = b.addRunArtifact(io_tests);
+    b.step("test-mcp-io", "Run stdlib-only concurrent MCP I/O contracts").dependOn(&run_io_tests.step);
+    test_step.dependOn(&run_io_tests.step);
+    b.step("test-mcp-io-compile", "Compile concurrent MCP I/O tests without running").dependOn(&io_tests.step);
+
+    const live_io_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcp_http_io_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    live_io_tests.root_module.addOptions("test_options", io_options);
+    // The live contracts test cancellation itself. A process-level deadline
+    // must remain effective even when an in-task cancel/join proof wedges.
+    const live_runner = b.addExecutable(.{ .name = "mcp-live-test-runner", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcp_live_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const run_live = b.addRunArtifact(live_runner);
+    run_live.addArtifactArg(live_io_tests);
+    b.step("test-mcp-live", "Run bounded live stdlib I/O contracts (requires Unix and loopback sockets)").dependOn(&run_live.step);
+    const live_compile_step = b.step("test-mcp-live-compile", "Compile live stdlib I/O contracts without running");
+    live_compile_step.dependOn(&live_io_tests.step);
+    live_compile_step.dependOn(&live_runner.step);
 
     const socket_probe = b.addExecutable(.{ .name = "socket-io-probe", .root_module = b.createModule(.{
         .root_source_file = b.path("src/socket_io_probe.zig"),

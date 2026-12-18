@@ -2,6 +2,7 @@
 
 comptime {
     _ = @import("storage_process_test.zig");
+    _ = @import("service_cli_test.zig");
     _ = @import("mcp_resource_test.zig");
     _ = @import("main.zig");
     _ = @import("m8/sigil.zig");
@@ -21,6 +22,7 @@ comptime {
     _ = @import("codec.zig");
     _ = @import("config.zig");
     _ = @import("command.zig");
+    _ = @import("command/service/process.zig");
     _ = @import("command/mcp/client.zig");
     _ = @import("command/mcp/params.zig");
     _ = @import("command/mcp/tools.zig");

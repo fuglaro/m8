@@ -2,6 +2,12 @@
 
 ## TODO (Upcoming and WIP)
 
+* On the next Zig toolchain update, remove the temporary debug-allocator guards
+  from the MCP nested-cancellation tests once the toolchain includes
+  [ziglang/zig@0aab22eb30a9 — std.debug: do not collect task cancellations](https://github.com/ziglang/zig/commit/0aab22eb30a9ead12a93cd967426637d8ff35a70).
+  Rerun the cold-process cancellation regressions and live MCP tests in Debug
+  and ReleaseSafe before considering the workaround retired.
+
 * Review everything again on the mission statement in the README.md.
   - and on our implied style guide. One agent reflected after direction:
     That principle helps beyond this instance too: in this codebase, a one-use helper

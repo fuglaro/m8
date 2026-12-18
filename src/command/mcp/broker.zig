@@ -3,6 +3,10 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const stdio = @import("stdio.zig");
 const http = @import("http.zig");
+const envelope = @import("envelope.zig");
+
+/// Preserve the broker API while keeping validation transport-independent.
+pub const validEnvelope = envelope.validEnvelope;
 
 pub fn run(ctx: api.Ctx, args: []const []const u8) !u8 {
     if (args.len == 0) {
@@ -76,31 +80,6 @@ pub fn roots(ctx: api.Ctx) !std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(ctx.arena, "roots", .{ .array = list });
     return .{ .object = result };
-}
-
-/// Tests and transports share strict JSON-RPC envelope validation.
-pub fn validEnvelope(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidJson;
-    if (v != .object) return error.InvalidEnvelope;
-    const version = v.object.get("jsonrpc") orelse return error.InvalidEnvelope;
-    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.InvalidEnvelope;
-    if (v.object.get("id")) |id| switch (id) {
-        .string, .integer, .float, .number_string, .null => {},
-        else => return error.InvalidEnvelope,
-    };
-    if (v.object.get("method")) |method| {
-        if (method != .string or v.object.contains("result") or v.object.contains("error")) return error.InvalidEnvelope;
-        if (v.object.get("params")) |params| if (params != .object and params != .array) return error.InvalidEnvelope;
-    } else {
-        if (!v.object.contains("id") or v.object.contains("result") == v.object.contains("error")) return error.InvalidEnvelope;
-        if (v.object.get("error")) |err| {
-            if (err != .object) return error.InvalidEnvelope;
-            const code = err.object.get("code") orelse return error.InvalidEnvelope;
-            const message = err.object.get("message") orelse return error.InvalidEnvelope;
-            if (code != .integer or message != .string) return error.InvalidEnvelope;
-        }
-    }
-    return v;
 }
 
 test "MCP stdio messages are newline delimited JSON" {

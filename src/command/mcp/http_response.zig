@@ -1,6 +1,6 @@
 //! Transport-independent HTTP response metadata and JSON/SSE reply parsing.
 const std = @import("std");
-const broker = @import("broker.zig");
+const rpc_envelope = @import("envelope.zig");
 
 pub const limit = 64 * 1024 * 1024;
 
@@ -32,7 +32,7 @@ pub const Reply = struct {
         var result: Reply = .{ .allocator = allocator, .method = method, .sent_session = sent_session };
         errdefer result.deinit();
         if (std.mem.eql(u8, method, "POST")) {
-            const envelope = try broker.validEnvelope(allocator, payload);
+            const envelope = try rpc_envelope.validEnvelope(allocator, payload);
             if (get(envelope, "method") != null) if (get(envelope, "id")) |id| {
                 result.expected_id = try std.json.Stringify.valueAlloc(allocator, id, .{});
             };
@@ -97,7 +97,7 @@ pub const Reply = struct {
     }
 
     fn finishJson(self: *Reply) !void {
-        const envelope = try broker.validEnvelope(self.allocator, self.body.items);
+        const envelope = try rpc_envelope.validEnvelope(self.allocator, self.body.items);
         if (self.expected_id) |expected| {
             const received = get(envelope, "id") orelse return error.ResponseIdMismatch;
             if (get(envelope, "method") != null or !std.mem.eql(u8, expected, try std.json.Stringify.valueAlloc(self.allocator, received, .{}))) return error.ResponseIdMismatch;
@@ -123,7 +123,7 @@ pub const Reply = struct {
     }
 
     fn finishEvent(self: *Reply) !void {
-        const envelope = try broker.validEnvelope(self.allocator, self.event_data.items);
+        const envelope = try rpc_envelope.validEnvelope(self.allocator, self.event_data.items);
         const encoded = try std.json.Stringify.valueAlloc(self.allocator, envelope, .{});
         errdefer self.allocator.free(encoded);
         const is_response = get(envelope, "method") == null;

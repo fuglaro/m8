@@ -4,8 +4,6 @@
   > > Run a bash command.
   > > Use $TMPDIR instead of /tmp.
   >
-  > :shield:workbench
-  > :shield:secure airgap
   > ```bash
   > set -m
   > export TMPDIR="${TMPDIR:-/tmp}/"

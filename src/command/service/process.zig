@@ -137,6 +137,30 @@ pub fn isInterrupted() bool {
 pub fn check() !void {
     if (isInterrupted()) return error.Interrupted;
 }
+
+/// Await the existing signal wake source until an interrupting signal arrives.
+/// SIGCHLD and other wakeups are drained and do not complete this task.
+pub fn awaitInterrupt(io: std.Io) !void {
+    if (wakeFd() < 0) return error.WakeUnavailable;
+    var storage: [1]std.Io.Operation.Storage = undefined;
+    var batch = std.Io.Batch.init(&storage);
+    var vectors: [1][]u8 = undefined;
+    var byte: [1]u8 = undefined;
+    if (!addWake(&batch, 0, &vectors, &byte)) return error.WakeUnavailable;
+    defer batch.cancel(io);
+    while (true) {
+        try check();
+        try batch.awaitConcurrent(io, .none);
+        while (batch.next()) |completion| {
+            _ = completion.result.file_read_streaming catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => return error.WakeFailed,
+            };
+            try consumeWake();
+            if (!addWake(&batch, 0, &vectors, &byte)) return error.WakeUnavailable;
+        }
+    }
+}
 pub fn interruptStatus() u8 {
     return @intCast(128 + interrupted.load(.seq_cst));
 }
@@ -147,89 +171,69 @@ pub fn defaultPipeSignal() void {
     posix.sigaction(.PIPE, &signalAction(posix.SIG.DFL), null);
 }
 
-/// Wait without hiding an interrupt behind a blocking child wait. The caller
-/// retains the Child pipes, and relinquishes its pid after this reaps it.
-pub fn waitTerm(pid: c_int) !std.process.Child.Term {
+/// Race a child wait against interruption after pipe ownership is transferred.
+/// Join both tasks before the caller inspects id or cleans up the process group.
+pub fn waitTerm(io: std.Io, child: *std.process.Child) !std.process.Child.Term {
+    std.debug.assert(child.stdin == null and child.stdout == null and child.stderr == null);
     const signals = Signals.init();
     defer signals.deinit();
     if (wakeFd() < 0) return error.WakeUnavailable;
-    while (true) {
-        try check();
-        var status: c_int = 0;
-        if (@import("builtin").os.tag == .linux) {
-            const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
-            const result: isize = @bitCast(raw);
-            if (result == pid) return std.Io.Threaded.statusToTerm(@bitCast(status));
-            if (result < 0 and std.os.linux.errno(raw) != .INTR) return error.WaitFailed;
-        } else {
-            const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-            if (result == pid) return std.Io.Threaded.statusToTerm(@bitCast(status));
-            if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
-        }
-        const fd = wakeFd();
-        if (fd >= 0) {
-            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-            _ = posix.poll(&fds, -1) catch |err| {
-                if (err == error.Interrupted) continue;
-                return error.PollFailed;
-            };
-            drainWake();
-        }
-    }
+    const Event = union(enum) { child: anyerror!std.process.Child.Term, interrupt: anyerror!void };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.child, @import("exchange.zig").wait, .{ io, child });
+    try tasks.concurrent(.interrupt, awaitInterrupt, .{io});
+    return switch (try tasks.await()) {
+        .child => |result| result,
+        .interrupt => |result| {
+            try result;
+            return error.Interrupted;
+        },
+    };
 }
 
 /// Shell status interface used by service send.
-pub fn wait(pid: c_int) !u8 {
-    return switch (try waitTerm(pid)) {
+pub fn wait(io: std.Io, child: *std.process.Child) !u8 {
+    return switch (try waitTerm(io, child)) {
         .exited => |code| code,
         .signal => |sig| @intCast(128 + @backingInt(sig)),
         .stopped => |sig| @intCast(128 + @backingInt(sig)),
-        .unknown => |status| @intCast(128 + @backingInt(std.c.W.TERMSIG(status))),
+        .unknown => |status| @intCast(128 + @backingInt(posix.W.TERMSIG(status))),
     };
 }
 
 /// Stop only the process group we just launched, never a pid read from disk.
 /// Even if the leader exits first, descendants receive the final kill.
-pub fn stopGroup(io: std.Io, pid: c_int, reap: bool) void {
+pub fn stopGroup(io: std.Io, pid: std.process.Child.Id, reap: bool) void {
+    // Cleanup must finish even when its owner was canceled. Give each graceful
+    // phase the existing 250ms budget, then kill the entire group, not just its
+    // leader. No periodic waitpid/readiness loop is needed for that policy.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     const sig = interrupted.load(.seq_cst);
-    var reaped = !reap;
+    var group_exists = true;
     for ([_]posix.SIG{ if (sig != 0) @fromBackingInt(@intCast(sig)) else .INT, .TERM }) |graceful_signal| {
-        posix.kill(-pid, graceful_signal) catch {};
-        for (0..25) |_| {
-            if (!reaped) {
-                var status: c_int = 0;
-                if (@import("builtin").os.tag == .linux) {
-                    const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
-                    const result: isize = @bitCast(raw);
-                    if (result == pid or (result < 0 and std.os.linux.errno(raw) == .CHILD)) reaped = true;
-                } else {
-                    const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-                    if (result == pid or (result < 0 and std.c.errno(@as(c_int, -1)) == .CHILD)) reaped = true;
-                }
-            }
-            const group_alive = blk: {
-                posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| break :blk err != error.ProcessNotFound;
-                break :blk true;
-            };
-            if (!group_alive) {
-                if (reaped) return;
+        posix.kill(-pid, graceful_signal) catch |err| {
+            if (err == error.ProcessNotFound) {
+                group_exists = false;
                 break;
             }
-            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-        }
+        };
+        std.Io.sleep(io, .fromMilliseconds(250), .awake) catch unreachable;
     }
-    posix.kill(-pid, .KILL) catch {};
-    if (!reaped) {
-        var status: c_int = 0;
-        if (@import("builtin").os.tag == .linux) {
-            while (true) {
-                const raw = std.os.linux.waitpid(pid, &status, 0);
-                const result: isize = @bitCast(raw);
-                if (result >= 0 or std.os.linux.errno(raw) != .INTR) break;
-            }
-        } else {
-            while (std.c.waitpid(pid, &status, 0) < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {}
-        }
+    if (group_exists) posix.kill(-pid, .KILL) catch {};
+    if (reap) {
+        // This scope owns the unreaped child identity, not the caller's pipes.
+        var child: std.process.Child = .{
+            .id = pid,
+            .thread_handle = {},
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
+        _ = child.wait(io) catch {};
     }
 }
 
@@ -416,4 +420,155 @@ test "saturated wake pipe preserves errno and interruption state" {
     }
     try std.testing.expectError(error.Interrupted, check());
     drainWake();
+}
+
+test "stdlib group cleanup terminates and reaps a spawned owner and descendant" {
+    const Scenario = struct {
+        fn run(io: std.Io) !void {
+            var child = try std.process.spawn(io, .{
+                .argv = &.{ @import("test_options").fixture, "group-owner" },
+                .pgid = 0,
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            });
+            const pid = child.id.?;
+            var reaped = false;
+            defer {
+                if (!reaped) stopGroup(io, pid, true);
+                if (child.stdout) |file| file.close(io);
+            }
+            var buffer: [64]u8 = undefined;
+            var reader = child.stdout.?.readerStreaming(io, &buffer);
+            const line = try reader.interface.takeDelimiterInclusive('\n');
+            const descendant = try std.fmt.parseInt(std.process.Child.Id, std.mem.trimEnd(u8, line, "\n"), 10);
+            stopGroup(io, pid, true);
+            reaped = true;
+            child.id = null;
+            try std.testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(0)));
+            try std.testing.expectError(error.ProcessNotFound, posix.kill(descendant, @fromBackingInt(0)));
+        }
+
+        fn timeout(io: std.Io) std.Io.Cancelable!void {
+            try io.sleep(.fromSeconds(5), .awake);
+        }
+    };
+    const io = std.testing.io;
+    const Event = union(enum) { scenario: anyerror!void, timeout: std.Io.Cancelable!void };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.scenario, Scenario.run, .{io});
+    try tasks.concurrent(.timeout, Scenario.timeout, .{io});
+    switch (try tasks.await()) {
+        .scenario => |result| try result,
+        .timeout => return error.TestTimedOut,
+    }
+}
+
+fn waitForTest(io: std.Io, child: *std.process.Child) !u8 {
+    const Deadline = struct {
+        fn run(current_io: std.Io) std.Io.Cancelable!void {
+            try current_io.sleep(.fromSeconds(5), .awake);
+        }
+    };
+    const Event = union(enum) { status: anyerror!u8, timeout: std.Io.Cancelable!void };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.status, wait, .{ io, child });
+    try tasks.concurrent(.timeout, Deadline.run, .{io});
+    return switch (try tasks.await()) {
+        .status => |result| result,
+        .timeout => error.TestTimedOut,
+    };
+}
+
+test "task-owned service wait preserves shell status and caller-owned pipes" {
+    const io = std.testing.io;
+    const modes = [_][]const u8{ "failure", "exit-200", "terminate" };
+    const statuses = [_]u8{ 23, 200, 143 };
+    for (modes, statuses) |mode, expected| {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ @import("test_options").fixture, mode },
+            .pgid = 0,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        const pid = child.id.?;
+        const output = child.stdout.?;
+        const diagnostics_pipe = child.stderr.?;
+        child.stdout = null;
+        child.stderr = null;
+        defer {
+            if (child.id != null) stopGroup(io, pid, true);
+            output.close(io);
+            diagnostics_pipe.close(io);
+        }
+        try std.testing.expectEqual(expected, try waitForTest(io, &child));
+        try std.testing.expect(child.id == null);
+        var buffer: [64]u8 = undefined;
+        var reader = diagnostics_pipe.readerStreaming(io, &buffer);
+        const diagnostics = try reader.interface.allocRemaining(std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(diagnostics);
+        try std.testing.expectEqualStrings(if (expected == 23) "diagnostic" else "", diagnostics);
+    }
+}
+
+test "interrupted service wait retains identity and pipes for group cleanup" {
+    const io = std.testing.io;
+    const signals = Signals.init();
+    defer signals.deinit();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ @import("test_options").fixture, "interrupt-after-eof" },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    const pid = child.id.?;
+    const output = child.stdout.?;
+    const diagnostics = child.stderr.?;
+    child.stdout = null;
+    child.stderr = null;
+    defer {
+        if (child.id != null) stopGroup(io, pid, true);
+        output.close(io);
+        diagnostics.close(io);
+    }
+    try std.testing.expectError(error.Interrupted, waitForTest(io, &child));
+    try std.testing.expect(child.id != null);
+    try std.testing.expectEqual(@as(u8, 130), interruptStatus());
+}
+
+test "canceling an owner still completes its deferred group cleanup" {
+    const Cleanup = struct {
+        fn run(io: std.Io, pid: std.process.Child.Id, entered: *std.Io.Queue(u8)) !void {
+            defer stopGroup(io, pid, true);
+            try entered.putOne(io, 1);
+        }
+    };
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ @import("test_options").fixture, "hold" },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const pid = child.id.?;
+    var reaped = false;
+    defer if (!reaped) stopGroup(io, pid, true);
+    var storage: [1]u8 = undefined;
+    var entered: std.Io.Queue(u8) = .init(&storage);
+    defer entered.close(io);
+    var task = try io.concurrent(Cleanup.run, .{ io, pid, &entered });
+    defer _ = task.cancel(io) catch {};
+    _ = try entered.getOne(io);
+    const result = task.cancel(io);
+    reaped = true;
+    child.id = null;
+    result catch |err| if (err != error.Canceled) return err;
+    try std.testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(0)));
 }

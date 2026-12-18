@@ -52,13 +52,12 @@ The MCP Streamable HTTP adapter and `url-provider` use curl by default.
 Built apart, that client and its TLS support belong to `m8-mcp` and
 `m8-url-provider`, not to the protocol-blind `m8-service`.
 
-The service and MCP commands use POSIX socket/process interfaces and are linked
-against the system libc; the monolithic executable also carries those links
-when it includes them. This requires the platform toolchain's libc, but the
-build fetches no dependencies. Platform checks can reject Unix sockets or
-loopback networking in a sandbox; that is an environment restriction, not a
-claim that those operations work in every sandbox. Some tests additionally use
-Python and `jq` when available.
+The build fetches no dependencies. Linux executables compile without libc;
+macOS uses its system libSystem. A sandbox may deny Unix sockets or loopback
+networking; compile success does not establish live transport behavior there.
+The new I/O contract tests use Zig fixtures only. Legacy MCP acceptance scripts
+still use Python and other tools and are being replaced; they are not part of
+the new Zig-only test path below.
 
 The url transport is another build-time choice:
 
@@ -73,11 +72,10 @@ zig build -Dsmall=true -Dno-curl-dep=true
 zig build -Dsmall=true -Dno-curl-dep=true -Dsplit=url-provider
 ```
 
-Every artifact is compiled single-threaded. m8 composes concurrent work as
-processes and uses none of Zig's in-process concurrency operations, so the
-standard I/O implementation keeps its file, terminal, process, random and
-network operations without carrying a worker-thread runtime. `small` selects
-`ReleaseSmall` and explicitly omits debug symbols; on Darwin it also removes
+Normal command and test artifacts enable in-process concurrency. Commands use
+`std.Io` tasks where independent progress is required, with the application
+selecting the I/O runtime. `small` selects `ReleaseSmall` and explicitly omits
+debug symbols; on Darwin it also removes
 the local symbols Mach-O retains after linking. Neither choice changes the
 command line or stored data. `small` does narrow the wire formats and
 builds the toy provider apart, as below.
@@ -183,6 +181,25 @@ zig build \
 
 
 ## MCP runtime acceptance
+
+The in-progress consolidation has Zig-only contract steps:
+
+```sh
+zig build test                 # Includes real CLI and concurrent child-I/O tests
+zig build test-mcp-io           # Focused queue/child-pipe contracts
+zig build test-mcp-live-compile # Compile live HTTP/Unix cases without running
+zig build test-mcp-live         # Requires loopback and named Unix sockets
+```
+
+The live step fails if socket creation is denied; it does not silently skip.
+It uses a private Zig runner with a 15-second process deadline, independent of
+in-task cancellation. Cold application-runtime cancellation fixtures have their
+own two-second process deadlines. This currently exposes an intermittent nested
+cancel/join hang on Zig 0.17.1/macOS; see the current evidence in
+[the MCP approach](../dev/MCP_APPROACH.md#network-enabled-macos-evidence-and-reopened-cancellation-gate).
+Use the build entry point rather than running the socket test binary unguarded.
+These are focused contracts, not yet the complete replacement acceptance suite.
+The legacy checks below remain during migration:
 
 * [MCP acceptance checks](mcp.md#acceptance-checks) describe the local fixture matrix.
 * `sh tests/mcp_acceptance.sh` checks both HTTP backends and command layouts.

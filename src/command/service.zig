@@ -11,6 +11,7 @@ const config = @import("../config.zig");
 const Ctx = api.Ctx;
 const process = @import("service/process.zig");
 const pump = @import("service/pump.zig");
+const child_exchange = @import("service/exchange.zig");
 
 pub const command_name = "service";
 
@@ -530,6 +531,9 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
     const sep: usize = if (args.len > 1 and std.mem.eql(u8, args[1], "--")) 1 else if (args.len > 0 and std.mem.eql(u8, args[0], "--")) 0 else return usage(ctx, "service send [REQUEST] -- CMD ...");
     if (args.len <= sep + 1) return usage(ctx, "service send [REQUEST] -- CMD ...");
     const env = try api.childEnvironment(ctx.arena, ctx, ctx.extra_env);
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    if (process.wakeFd() < 0) return error.WakeUnavailable;
     // Ignored signals survive exec, unlike our interrupt handlers.
     process.defaultPipeSignal();
     var child = std.process.spawn(ctx.io, .{
@@ -545,26 +549,39 @@ fn sendCommand(ctx: Ctx, args: []const []const u8) !u8 {
     };
     // Reinstall SIGPIPE protection after the child has inherited the default.
     process.ignorePipeSignal();
-    const pid: c_int = @intCast(child.id.?);
+    const pid = child.id.?;
+    var succeeded = false;
     defer {
-        if (child.id != null) process.stopGroup(ctx.io, pid, true);
+        if (!succeeded) {
+            process.stopGroup(ctx.io, pid, child.id != null);
+            child.id = null;
+        }
         if (child.stdin) |input| input.close(ctx.io);
         if (child.stdout) |output| output.close(ctx.io);
         if (child.stderr) |diagnostics| diagnostics.close(ctx.io);
     }
     try ctx.out.flush();
     try ctx.err.flush();
-    const input = child.stdin.?;
-    child.stdin = null; // pump owns and closes this pipe, including on error.
-    var streams = [_]pump.Stream{
-        .{ .source = if (sep == 1) .{ .bytes = args[0] } else .{ .fd = 0 }, .sink = @intCast(input.handle), .pipe_sink = true, .finish = .close, .drain_on_broken_pipe = true },
-        .{ .source = .{ .fd = @intCast(child.stdout.?.handle) }, .sink = 1 },
-        .{ .source = .{ .fd = @intCast(child.stderr.?.handle) }, .sink = 2 },
+    const Event = union(enum) { relay: anyerror!bool, interrupt: anyerror!void };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(ctx.io, &storage);
+    // Settle relay tasks before child/group cleanup, including when interruption
+    // wins. The child exchange transfers and closes only child-owned pipes.
+    defer tasks.cancelDiscard();
+    const input: child_exchange.RelayInput = if (sep == 1) .{ .bytes = args[0] } else .{ .file = .stdin() };
+    try tasks.concurrent(.relay, child_exchange.relay, .{ ctx.io, &child, input, std.Io.File.stdout(), std.Io.File.stderr() });
+    try tasks.concurrent(.interrupt, process.awaitInterrupt, .{ctx.io});
+    const rejected = switch (try tasks.await()) {
+        .relay => |result| try result,
+        .interrupt => |result| {
+            try result;
+            return error.Interrupted;
+        },
     };
-    try pump.run(ctx.io, &streams);
-    const status = try process.wait(pid);
-    child.id = null;
-    if (status == 0 and streams[0].rejected) return error.WriteFailed;
+    tasks.cancelDiscard();
+    const status = try process.wait(ctx.io, &child);
+    if (status == 0 and rejected) return error.WriteFailed;
+    succeeded = true;
     return status;
 }
 

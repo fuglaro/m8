@@ -5,6 +5,7 @@ const doc = @import("../../m8/doc.zig");
 const params = @import("params.zig");
 const tools = @import("tools.zig");
 const process = @import("../service/process.zig");
+const service_exchange = @import("../service/exchange.zig");
 
 pub const Error = error{ InvalidArguments, InvalidResponse, ResponseIdMismatch, RpcFailure, CommandFailed, MissingStdin, MissingResult, InvalidToolResult };
 var next_id: u64 = 1;
@@ -38,14 +39,25 @@ pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u6
 }
 
 const Exchange = struct { response: []const u8, stderr: []const u8, status: u8 };
+const TaskResult = struct { pipes: service_exchange.Result, term: std.process.Child.Term };
+const Completion = union(enum) { child: anyerror!TaskResult, interrupt: anyerror!void };
 
-/// Spawn the supplied argv directly. A fixed three-operation batch writes
-/// stdin while independently draining stdout and stderr. A signal wake read
-/// shares the batch without introducing threads or a second pump.
+fn exchangeAndWait(allocator: std.mem.Allocator, io: std.Io, child: *std.process.Child, input: []const u8) !TaskResult {
+    const pipes = service_exchange.exchange(allocator, io, child, .{ .input = input }) catch |err| {
+        if (err == error.BrokenPipe) return error.WriteFailed;
+        return err;
+    };
+    errdefer pipes.deinit(allocator);
+    return .{ .pipes = pipes, .term = try service_exchange.wait(io, child) };
+}
+
+/// Race the complete duplex exchange and child wait against the existing
+/// signal wake source. The child task alone owns pipes and wait state.
 fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange {
     if (argv.len == 0) return Error.InvalidArguments;
     const signals = process.Signals.init();
     defer signals.deinit();
+    if (process.wakeFd() < 0) return error.WakeUnavailable;
     var child = try std.process.spawn(ctx.io, .{
         .argv = argv,
         .pgid = 0,
@@ -54,94 +66,43 @@ fn exchange(ctx: api.Ctx, argv: []const []const u8, bytes: []const u8) !Exchange
         .stdout = .pipe,
         .stderr = .pipe,
     });
-    const pid: c_int = @intCast(child.id orelse return error.MissingChildId);
+    const pid = child.id orelse return error.MissingChildId;
+    var succeeded = false;
     defer {
-        if (child.id != null) process.stopGroup(ctx.io, pid, true);
+        // The leader can finish while interruption wins the result race.
+        // Failure still owns the group even when the wait already reaped it.
+        if (!succeeded) {
+            process.stopGroup(ctx.io, pid, child.id != null);
+            child.id = null;
+        }
         if (child.stdin) |file| file.close(ctx.io);
         if (child.stdout) |file| file.close(ctx.io);
         if (child.stderr) |file| file.close(ctx.io);
     }
-    const input = child.stdin orelse return error.MissingPipe;
-    const outputs = [2]std.Io.File{
-        child.stdout orelse return error.MissingPipe,
-        child.stderr orelse return error.MissingPipe,
+
+    var completions: [2]Completion = undefined;
+    var select = std.Io.Select(Completion).init(ctx.io, &completions);
+    defer while (select.cancel()) |completion| switch (completion) {
+        .child => |result| if (result) |value| value.pipes.deinit(ctx.arena) else |_| {},
+        .interrupt => {},
     };
-    var input_at: usize = 0;
-    var output: std.ArrayList(u8) = .empty;
-    var diagnostics: std.ArrayList(u8) = .empty;
-    var buffers: [2][16 * 1024]u8 = undefined;
-    const read_vectors = [2][1][]u8{ .{&buffers[0]}, .{&buffers[1]} };
-    // This pipe has one writer. Bound each write to what target pipe readiness
-    // admits, leaving the same Batch free to drain stdout and stderr.
-    var write_vector = [1][]const u8{bytes[0..@min(bytes.len, process.pipe_write_limit)]};
-    var storage: [4]std.Io.Operation.Storage = undefined;
-    var batch = std.Io.Batch.init(&storage);
-    var wake_vectors: [1][]u8 = undefined;
-    var wake_byte: [1]u8 = undefined;
-    if (!process.addWake(&batch, 3, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
-    // Cancel before closing pipes or leaving the buffers' lifetime, including
-    // on allocation failure, broken stdin, or service interruption.
-    defer batch.cancel(ctx.io);
-    var active: usize = 2;
-    if (bytes.len != 0) {
-        batch.addAt(0, .{ .file_write_streaming = .{ .file = input, .data = &write_vector } });
-        active += 1;
-    } else {
-        input.close(ctx.io);
-        child.stdin = null;
+    try select.concurrent(.child, exchangeAndWait, .{ ctx.arena, ctx.io, &child, bytes });
+    try select.concurrent(.interrupt, process.awaitInterrupt, .{ctx.io});
+    switch (try select.await()) {
+        .interrupt => |result| {
+            try result;
+            return error.Interrupted;
+        },
+        .child => |result| {
+            const value = try result;
+            succeeded = true;
+            const status: u8 = switch (value.term) {
+                .exited => |code| code,
+                else => 1,
+            };
+            return .{ .response = value.pipes.stdout, .stderr = value.pipes.stderr, .status = status };
+        },
     }
-    for (outputs, 0..) |file, i| {
-        batch.addAt(@intCast(i + 1), .{ .file_read_streaming = .{ .file = file, .data = &read_vectors[i] } });
-    }
-    while (active != 0) {
-        try process.check();
-        try batch.awaitConcurrent(ctx.io, .none);
-        while (batch.next()) |completion| {
-            if (completion.index == 3) {
-                _ = completion.result.file_read_streaming catch |err| switch (err) {
-                    error.WouldBlock => 0,
-                    else => return error.WakeFailed,
-                };
-                try process.consumeWake();
-                if (!process.addWake(&batch, 3, &wake_vectors, &wake_byte)) return error.WakeFailed;
-                continue;
-            }
-            if (completion.index == 0) {
-                const n = completion.result.file_write_streaming catch return error.WriteFailed;
-                if (n == 0) return error.WriteFailed;
-                input_at += n;
-                if (input_at == bytes.len) {
-                    input.close(ctx.io);
-                    child.stdin = null;
-                    active -= 1;
-                } else {
-                    write_vector[0] = bytes[input_at..][0..@min(bytes.len - input_at, process.pipe_write_limit)];
-                    batch.addAt(0, .{ .file_write_streaming = .{ .file = input, .data = &write_vector } });
-                }
-            } else {
-                const i = completion.index - 1;
-                const n = completion.result.file_read_streaming catch |err| switch (err) {
-                    error.EndOfStream => {
-                        outputs[i].close(ctx.io);
-                        if (i == 0) child.stdout = null else child.stderr = null;
-                        active -= 1;
-                        continue;
-                    },
-                    else => return error.ReadFailed,
-                };
-                const collected = if (i == 0) &output else &diagnostics;
-                try collected.appendSlice(ctx.arena, buffers[i][0..n]);
-                batch.addAt(completion.index, .{ .file_read_streaming = .{ .file = outputs[i], .data = &read_vectors[i] } });
-            }
-        }
-    }
-    const term = try process.waitTerm(pid);
-    child.id = null;
-    const status: u8 = switch (term) {
-        .exited => |code| @intCast(@min(code, 255)),
-        else => 1,
-    };
-    return .{ .response = output.items, .stderr = diagnostics.items, .status = status };
 }
 
 fn invoke(ctx: api.Ctx, argv: []const []const u8, method: []const u8, value: std.json.Value) !std.json.Value {
@@ -394,11 +355,10 @@ fn runInner(ctx: api.Ctx, args: []const []const u8) !u8 {
 test "subprocess exchange pumps large request and output simultaneously" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
-    const script = "head -c 131072 /dev/zero | tr '\\000' ' '; head -c 131072 /dev/zero | tr '\\000' x >&2; IFS= read -r req; id=$(printf '%s' \"$req\" | sed -E 's/.*\\\"id\\\":([0-9]+).*/\\1/'); printf '{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":%s,\\\"result\\\":{\\\"answer\\\":42}}\\n' \"$id\"";
     const pad = try invocation.arena.allocator().alloc(u8, 256 * 1024);
     @memset(pad, 'z');
     const base = try std.fmt.allocPrint(invocation.arena.allocator(), "{{\"pad\":\"{s}\"}}", .{pad});
-    const argv = [_][]const u8{ "request", "ping", "--params", base, "--", "/bin/sh", "-c", script };
+    const argv = [_][]const u8{ "request", "ping", "--params", base, "--", @import("test_options").fixture, "rpc-duplex" };
     try std.testing.expectEqual(@as(u8, 0), try run(invocation.ctx(&argv, null), &argv));
     try std.testing.expect(std.mem.indexOf(u8, invocation.out.written(), "42") != null);
     try std.testing.expect(invocation.err.written().len >= 128 * 1024);
@@ -444,8 +404,7 @@ test "request and response envelope validates ID and method encoding" {
 test "exchange closes empty stdin so a child can observe EOF" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
-    const script = "if IFS= read -r line; then exit 4; fi; printf 'stdout-after-eof'; printf 'stderr-after-eof' >&2";
-    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, "");
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "empty" }, "");
     try std.testing.expectEqual(@as(u8, 0), result.status);
     try std.testing.expectEqualStrings("stdout-after-eof", result.response);
     try std.testing.expectEqualStrings("stderr-after-eof", result.stderr);
@@ -454,10 +413,9 @@ test "exchange closes empty stdin so a child can observe EOF" {
 test "exchange keeps draining stderr after stdout EOF while sending large stdin" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
-    const script = "exec 1>&-; cat >/dev/null || exit 5; head -c 131072 /dev/zero | tr '\\000' e >&2";
     const input = try invocation.arena.allocator().alloc(u8, 256 * 1024);
     @memset(input, 'i');
-    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, input);
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "stdout-first" }, input);
     try std.testing.expectEqual(@as(u8, 0), result.status);
     try std.testing.expectEqual(@as(usize, 0), result.response.len);
     try std.testing.expectEqual(@as(usize, 128 * 1024), result.stderr.len);
@@ -467,10 +425,9 @@ test "exchange keeps draining stderr after stdout EOF while sending large stdin"
 test "exchange keeps draining stdout after stderr EOF while sending large stdin" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
-    const script = "exec 2>&-; cat >/dev/null || exit 5; head -c 131072 /dev/zero | tr '\\000' o";
     const input = try invocation.arena.allocator().alloc(u8, 256 * 1024);
     @memset(input, 'i');
-    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", script }, input);
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "stderr-first" }, input);
     try std.testing.expectEqual(@as(u8, 0), result.status);
     try std.testing.expectEqual(@as(usize, 128 * 1024), result.response.len);
     for (result.response) |byte| try std.testing.expectEqual(@as(u8, 'o'), byte);
@@ -480,12 +437,12 @@ test "exchange keeps draining stdout after stderr EOF while sending large stdin"
 test "exchange retains nonzero exit status and stderr diagnostics" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
-    const result = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "printf 'diagnostic' >&2; exit 23" }, "");
+    const result = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "failure" }, "");
     try std.testing.expectEqual(@as(u8, 23), result.status);
     try std.testing.expectEqualStrings("diagnostic", result.stderr);
-    const high_exit = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "exit 200" }, "");
+    const high_exit = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "exit-200" }, "");
     try std.testing.expectEqual(@as(u8, 200), high_exit.status);
-    const signaled = try exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "kill -TERM $$" }, "");
+    const signaled = try exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "terminate" }, "");
     try std.testing.expectEqual(@as(u8, 1), signaled.status);
 }
 
@@ -494,20 +451,14 @@ test "exchange cleans up when the child closes stdin before a large write" {
     defer invocation.deinit();
     const input = try invocation.arena.allocator().alloc(u8, 8 * 1024 * 1024);
     @memset(input, 'x');
-    try std.testing.expectError(error.WriteFailed, exchange(invocation.ctx(&.{}, null), &.{ "/bin/sh", "-c", "exit 0" }, input));
+    try std.testing.expectError(error.WriteFailed, exchange(invocation.ctx(&.{}, null), &.{ @import("test_options").fixture, "reject" }, input));
 }
 
 test "one-shot RPC errors preserve structured diagnostics without a result" {
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
     const ctx = invocation.ctx(&.{}, null);
-    const reply = try std.json.Stringify.valueAlloc(ctx.arena, .{
-        .jsonrpc = "2.0",
-        .id = next_id,
-        .@"error" = .{ .code = @as(i64, -32000), .message = "quoted \"message\"", .data = .{ .retained = true } },
-    }, .{});
-    const script = try std.fmt.allocPrint(ctx.arena, "IFS= read -r request; printf '%s\\n' '{s}'", .{reply});
-    try std.testing.expectError(Error.RpcFailure, invoke(ctx, &.{ "/bin/sh", "-c", script }, "ping", .{ .object = .empty }));
+    try std.testing.expectError(Error.RpcFailure, invoke(ctx, &.{ @import("test_options").fixture, "rpc-error" }, "ping", .{ .object = .empty }));
     try std.testing.expectEqual(@as(usize, 0), invocation.out.written().len);
     const prefix = "m8 mcp: JSON-RPC error: ";
     const diagnostics = invocation.err.written();
@@ -534,4 +485,29 @@ test "request serialization escapes methods and preserves structured parameters"
     try std.testing.expect(values[0] == .null);
     try std.testing.expect(values[1].bool);
     try std.testing.expectEqual(@as(i64, 7), values[2].integer);
+}
+
+test "one-shot interruption settles pipe tasks and the post-EOF child wait" {
+    const Deadline = struct {
+        fn run(io: std.Io) std.Io.Cancelable!void {
+            try io.sleep(.fromSeconds(5), .awake);
+        }
+    };
+    for ([_][]const u8{ "interrupt-parent", "interrupt-after-eof" }) |mode| {
+        var invocation = try @import("../../command_input_test.zig").Invocation.init();
+        defer invocation.deinit();
+        const argv = [_][]const u8{ "request", "ping", "--", @import("test_options").fixture, mode };
+        const ctx = invocation.ctx(&argv, null);
+        const Event = union(enum) { reply: anyerror!u8, timeout: std.Io.Cancelable!void };
+        var storage: [2]Event = undefined;
+        var tasks = std.Io.Select(Event).init(ctx.io, &storage);
+        defer tasks.cancelDiscard();
+        try tasks.concurrent(.reply, run, .{ ctx, &argv });
+        try tasks.concurrent(.timeout, Deadline.run, .{ctx.io});
+        switch (try tasks.await()) {
+            .reply => |result| try std.testing.expectEqual(@as(u8, 130), try result),
+            .timeout => return error.TestTimedOut,
+        }
+        try std.testing.expectEqualStrings("", invocation.out.written());
+    }
 }

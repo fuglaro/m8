@@ -36,9 +36,10 @@ are reported on stderr, never in response bytes.
 Both byte directions use bounded streaming buffers. Stdin EOF shuts down only
 the socket write side after pending input is sent, and delayed response bytes
 continue until socket EOF. EOF in either direction does not truncate the other.
-Signal and owned-child exit notifications wake the relay directly; no periodic
-signal-check timeout or worker thread is needed. Interrupted operations are
-settled before buffers or descriptors are released. Interrupting an established
+Signal interruption wakes pending relay I/O and child waits. Interrupted
+operations are settled before buffers or descriptors are released. Child waits
+retain pipe ownership in the caller; failure cleanup terminates the owned
+process group and reaps its leader. Interrupting an established
 connector closes that connection without killing
 the shared service. Protocol adapters decide how a disconnected request is
 cancelled.
@@ -71,9 +72,11 @@ separate agents running under the same user.
 
 `send` launches an arbitrary command directly, without a shell. Its request is
 an argv value, including an explicitly empty value, or streamed stdin when
-omitted. Input closes after the request; stdout and stderr are independently
-drained and forwarded without protocol interpretation. Closing stdout early
-does not discard remaining request bytes. Nonzero and signal exit statuses are
+omitted. Input closes after the request; independently progressing `std.Io` tasks
+forward stdout and stderr through fixed-size buffers without protocol
+interpretation or changes to borrowed descriptor flags. All tasks settle before
+child pipes are released. Closing stdout early does not discard remaining request
+bytes. Nonzero and signal exit statuses are
 preserved. Refusing unsent input is an error even when the child exits zero.
 Interrupts and broken output pipes stop and reap the launched process group;
 this does not stop an already established shared service behind a connector.
@@ -83,7 +86,15 @@ For command syntax, see `m8 service --help`.
 ## Verification
 
 `zig build test` includes unnamed-socket duplex, EOF, descriptor restoration,
-and process-group cleanup checks. After building, run:
+and process-group cleanup checks. Zig-owned relay tests cover exact binary
+streaming, borrowed source/destination lifetime, refused input, broken downstream
+output, and cancellation/join. Twelve real CLI cases cover `send` literal input,
+explicit empty input and stdin EOF, diagnostics, nonzero/signal exit statuses,
+input refusal with retained diagnostics/status, interruption with open pipes and
+after EOF, large simultaneous input/output, and either output ending first.
+
+The broader legacy CLI checks below are still being migrated to Zig fixtures;
+they are not a dependency of the new Zig contract tests. After building, run:
 
 ```sh
 python3 src/command/service/integration_test.py -v
