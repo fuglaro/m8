@@ -52,6 +52,15 @@ pub const Result = struct {
 /// must support concurrent allocations when multiple exchanges/events use it.
 /// Cancellation settles both tasks before releasing any borrowed storage.
 pub fn run(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request) !*Result {
+    return runUsingTrust(allocator, io, cfg, input, null);
+}
+
+const TestTrust = struct { der: []const u8, now: Io.Timestamp };
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const runWithTrust = runUsingTrust;
+} else struct {};
+
+fn runUsingTrust(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request, trust: ?TestTrust) !*Result {
     var deadline = Io.Clock.Timestamp.fromNow(io, .{
         .raw = .fromSeconds(cfg.timeout),
         .clock = .awake,
@@ -69,7 +78,7 @@ pub fn run(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request) !*
         .exchange => |result| if (result) |value| value.deinit() else |_| {},
         .deadline => {},
     };
-    try tasks.concurrent(.exchange, exchange, .{ allocator, io, cfg, input });
+    try tasks.concurrent(.exchange, exchange, .{ allocator, io, cfg, input, trust });
     try tasks.concurrent(.deadline, Io.Clock.Timestamp.wait, .{ deadline, io });
     switch (try tasks.await()) {
         .exchange => |result| return result,
@@ -97,7 +106,7 @@ fn validate(cfg: Config, input: Request) !void {
         uri.host == null or uri.user != null or uri.password != null) return error.InvalidConfiguration;
 }
 
-fn exchange(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request) !*Result {
+fn exchange(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request, trust: ?TestTrust) !*Result {
     const result = try allocator.create(Result);
     result.* = .{ .allocator = allocator, .arena = .init(allocator), .reply = undefined };
     errdefer result.deinit();
@@ -114,6 +123,13 @@ fn exchange(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request) !
     if (input.protocol) |protocol| try headers.append(a, .{ .name = "MCP-Protocol-Version", .value = protocol });
     var client: std.http.Client = .{ .allocator = a, .io = io, .read_buffer_size = header_limit };
     defer client.deinit();
+    if (@import("builtin").is_test) {
+        if (trust) |roots| {
+            client.now = roots.now;
+            try client.ca_bundle.bytes.appendSlice(a, roots.der);
+            if (roots.der.len != 0) try client.ca_bundle.parseCert(a, 0, roots.now.toSeconds());
+        }
+    }
     var request = try client.request(if (input.method == .POST) .POST else .DELETE, try std.Uri.parse(cfg.url), .{
         .keep_alive = false,
         // Pass redirect statuses to Reply, which rejects them without reading
@@ -258,7 +274,7 @@ fn exerciseInvalidPayload(allocator: std.mem.Allocator) !void {
         .url = "http://127.0.0.1/",
         .token = null,
         .timeout = 1,
-    }, .{ .payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[" }) catch |err| switch (err) {
+    }, .{ .payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[" }, null) catch |err| switch (err) {
         error.InvalidJson => return,
         else => return err,
     };

@@ -280,6 +280,13 @@ fn cancelWriteScenario(io: Io) !void {
 }
 
 test "cancel pending socket read joins relay before cleanup" {
+    // TODO(dev/IDEAS.md): remove after updating Zig with upstream 0aab22eb30a9.
+    // Cancellation during nested relay startup can be consumed by allocator
+    // stack capture, just as in the reduced cold regression below.
+    if (@import("builtin").os.tag == .macos and
+        @as(std.heap.SafeAllocator.Options, .{}).stack_trace_frames != 0)
+        return error.SkipZigTest;
+
     var threaded: Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     try boundedScenario(threaded.io(), cancelReadScenario, .{threaded.io()});
@@ -341,16 +348,16 @@ fn closedPeerWrite(io: Io) !void {
     defer socket.close(io);
     _ = try closed.getOne(io);
     const relay_result = connection.relay(io, socket, input, output);
-    if (relay_result) |_| return error.ExpectedClosedPeerFailure else |err| {
-        // Which direction observes closure first is not ordered. Darwin can
-        // report ENOTCONN/SocketUnconnected, while other paths report pipe/reset.
+    if (relay_result) |_| {} else |err| {
+        // Response EOF can cancel input before its first write. If input sees
+        // closure first, retain the real pipe/reset/unconnected failure.
         try std.testing.expect(err == error.BrokenPipe or err == error.ConnectionResetByPeer or err == error.SocketUnconnected);
     }
     try peer_task.await(io);
     joined = true;
 }
 
-test "real closed Unix peer reports a borrowed-stream transport failure" {
+test "real closed Unix peer settles relay with EOF or a transport failure" {
     var threaded: Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     try boundedScenario(threaded.io(), closedPeerWrite, .{threaded.io()});
@@ -402,4 +409,176 @@ test "cold nested task cancellation joins independently of socket I/O" {
     defer _ = task.cancel(io) catch {};
     _ = try observed.getOne(io);
     try std.testing.expectError(error.Canceled, task.cancel(io));
+}
+
+fn connectedPeerPid(io: Io) !void {
+    const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-peer-pid");
+    defer {
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+        allocator.free(dir);
+    }
+    const path = try std.fs.path.join(allocator, &.{ dir, "peer.sock" });
+    defer allocator.free(path);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ @import("test_options").fixture, "unix-peer" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    defer child.kill(io);
+    const expected_pid = child.id.?;
+    try child.stdin.?.writeStreamingAll(io, path);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try child.stdout.?.readStreaming(io, &.{&ready}));
+    try std.testing.expectEqual(@as(u8, '1'), ready[0]);
+    child.stdout.?.close(io);
+    child.stdout = null;
+
+    const address = try Io.net.UnixAddress.init(path);
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    const stream = try connection.connect(io, address, deadline);
+    defer stream.close(io);
+    try std.testing.expectEqual(expected_pid, try connection.peerPid(stream.socket.handle));
+    try std.testing.expectError(error.PeerIdentityUnavailable, connection.peerPid(-1));
+
+    // The query borrows the connected socket and injects no application bytes.
+    var output_buffer: [16]u8 = undefined;
+    var writer = stream.writer(io, &output_buffer);
+    try writer.interface.writeAll("peer");
+    try writer.interface.flush();
+    try stream.shutdown(io, .send);
+    var input_buffer: [16]u8 = undefined;
+    var reader = stream.reader(io, &input_buffer);
+    const echoed = try reader.interface.allocRemaining(allocator, .limited(16));
+    defer allocator.free(echoed);
+    try std.testing.expectEqualStrings("peer", echoed);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+}
+
+test "Unix peer PID identifies a separate process without altering its byte stream" {
+    var threaded: Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    try boundedScenario(threaded.io(), connectedPeerPid, .{threaded.io()});
+}
+
+fn peerEofWithHeldInput(io: Io) !void {
+    const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-held-input");
+    defer {
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+        allocator.free(dir);
+    }
+    const path = try std.fs.path.join(allocator, &.{ dir, "peer.sock" });
+    defer allocator.free(path);
+    const outpath = try std.fs.path.join(allocator, &.{ dir, "output" });
+    defer allocator.free(outpath);
+    const output = try Io.Dir.createFileAbsolute(io, outpath, .{ .exclusive = true, .read = true });
+    defer output.close(io);
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const input: Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer input.close(io);
+    const held: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    defer held.close(io);
+    try held.writeStreamingAll(io, "?");
+
+    const address = try Io.net.UnixAddress.init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const stream = try connection.connect(io, address, Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake }));
+    defer stream.close(io);
+    var relay_task = try io.concurrent(connection.relay, .{ io, stream, input, output });
+    defer _ = relay_task.cancel(io) catch {};
+    const peer = try server.accept(io);
+    var peer_open = true;
+    defer if (peer_open) peer.close(io);
+    var byte: [1]u8 = undefined;
+    var vectors: [1][]u8 = .{&byte};
+    try std.testing.expectEqual(@as(usize, 1), try peer.read(io, &vectors));
+    try std.testing.expectEqual(@as(u8, '?'), byte[0]);
+    var buffer: [16]u8 = undefined;
+    var writer = peer.writer(io, &buffer);
+    try writer.interface.writeAll("DONE");
+    try writer.interface.flush();
+    peer.close(io);
+    peer_open = false;
+    // The writer stays open: response EOF, not input EOF, must settle the relay.
+    try relay_task.await(io);
+    var actual: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try output.readPositional(io, &.{&actual}, 0));
+    try std.testing.expectEqualStrings("DONE", &actual);
+    // Cancellation joins without closing the borrowed input or leaving a read
+    // behind that could consume the next owner's bytes.
+    try held.writeStreamingAll(io, "!");
+    try std.testing.expectEqual(@as(usize, 1), try input.readStreaming(io, &.{&byte}));
+    try std.testing.expectEqual(@as(u8, '!'), byte[0]);
+}
+
+test "peer EOF joins relay with borrowed input held open and streams before request EOF" {
+    var threaded: Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    try boundedScenario(threaded.io(), peerEofWithHeldInput, .{threaded.io()});
+}
+
+fn saturatedConnect(io: Io) !void {
+    const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-backlog");
+    defer {
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+        allocator.free(dir);
+    }
+    const path = try std.fs.path.join(allocator, &.{ dir, "peer.sock" });
+    defer allocator.free(path);
+    const address = try Io.net.UnixAddress.init(path);
+    var server = try address.listen(io, .{ .kernel_backlog = 1 });
+    defer server.deinit(io);
+    const before = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    var clients: [64]Io.net.Stream = undefined;
+    var count: usize = 0;
+    defer for (clients[0..count]) |client| client.close(io);
+    var saturation: ?anyerror = null;
+    while (count < clients.len) {
+        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(200), .clock = .awake });
+        clients[count] = connection.connect(io, address, deadline) catch |err| {
+            saturation = err;
+            break;
+        };
+        count += 1;
+    }
+    try std.testing.expect(count > 0);
+    const failure = saturation orelse return error.BacklogNotSaturated;
+    std.debug.print("\nUnix backlog observation: queued={d}, saturated={s} ({s})\n", .{ count, @errorName(failure), @tagName(@import("builtin").os.tag) });
+    if (@import("builtin").os.tag == .linux) {
+        try std.testing.expect(failure == error.Timeout or failure == error.WouldBlock);
+    } else {
+        try std.testing.expect(failure == error.Timeout or failure == error.WouldBlock or failure == error.ConnectionRefused);
+    }
+    const after = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(.unix_domain_socket, after.kind);
+    // Drain only successful attempts; a canceled connect must not leave an
+    // extra queued stream or an unjoined task borrowing the address.
+    for (0..count) |_| {
+        const peer = try server.accept(io);
+        peer.close(io);
+    }
+    const retry = try connection.connect(io, address, Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(1), .clock = .awake }));
+    defer retry.close(io);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var buffer: [8]u8 = undefined;
+    var writer = retry.writer(io, &buffer);
+    try writer.interface.writeAll("!");
+    try writer.interface.flush();
+    try retry.shutdown(io, .send);
+    var byte: [1]u8 = undefined;
+    var vectors: [1][]u8 = .{&byte};
+    try std.testing.expectEqual(@as(usize, 1), try peer.read(io, &vectors));
+    try std.testing.expectEqual(@as(u8, '!'), byte[0]);
+    try std.testing.expectEqual(@as(usize, 0), try peer.read(io, &vectors));
+}
+
+test "saturated Unix backlog settles bounded connect and preserves listener for retry" {
+    var threaded: Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    try boundedScenario(threaded.io(), saturatedConnect, .{threaded.io()});
 }

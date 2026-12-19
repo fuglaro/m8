@@ -5,8 +5,11 @@
 Use community implementations as architectural guidance, **not dependencies**.
 Build this feature with the Zig toolchain and the repository's existing patterns.
 No Zio, libxev, Dusty, TLS package, Python test harness, or other new dependency
-is approved. Any dependency proposal requires a strong, explicit argument and
-user review; it is not a fallback implementation detail.
+is approved for the product. The user approves an installed OpenSSL `s_server`
+as a test-only TLS peer: Zig orchestrates it and asserts results against checked-in
+certificate assets. It is not fetched, linked, or used at product runtime; the
+ordinary unit/I/O tests do not require it. Other dependency proposals require
+explicit user review; they are not fallback implementation details.
 
 **No application or test `std.c` references are acceptable.** This includes
 aliases, types, constants, probes, fixtures, and platform branches, not just
@@ -15,6 +18,16 @@ extern declarations, copied platform machinery, or a helper executable does not
 satisfy the architectural goal. Standard-library internals and macOS's system
 linkage are not application source dependencies to rewrite; do not confuse
 "no application `std.c`" with "an OS has no ABI."
+
+The user approves the existing `std.posix.system` backend for connected-peer
+PID queries, detached-session setup, and existing filesystem-owner metadata
+operations (`geteuid`, `fstat`/`fstatat`), creation-time `umask` permissions,
+and signal-scope local PID lookup, nonblocking handler wake-pipe writes and
+Darwin errno preservation, without adding linkage, bindings, or shims. This uses
+Linux syscalls in no-libc builds and macOS's existing libSystem linkage; it is not
+permission for a compatibility layer or preservation of the old native event
+loops. Filesystem access remains the authority boundary; do not add peer UID
+authorization.
 
 The behavioral contract is [IDEAS_MCP.md](IDEAS_MCP.md), including its authority
 boundary and explicitly deferred features. The user's current constraints above
@@ -469,11 +482,204 @@ standing in for an upstream call. They prove:
 On the unmodified macOS arm64 toolchain, `test-mcp-live` now reports **32 passed,
 2 known allocator-related skips in Debug**, and **34/34 passed in ReleaseFast**.
 Five additional ReleaseFast runs passed. The live root, fixture and process runner
-also cross-compile for Linux x86_64 GNU; Linux execution remains unverified.
+also cross-compile for Linux x86_64 GNU. On the existing ARM64 Linux Lima VM,
+Zig 0.17.1 `aarch64-linux-musl` artifacts pass **34/34 live tests in Debug and
+ReleaseFast**, with no skips, including five additional ReleaseFast runs. The
+VM runs Linux 7.3.0-9-generic. The private runner enforces its existing
+15-second process deadline; no guest Zig installation or new fixture runtime is
+needed. These runs exercise ordinary HTTP, socket relay/cancellation, all five
+full-close watcher lifecycles, and cold application-runtime cancellation.
 The candidate is **not yet wired into the legacy session owners**, and
-`mcp/disconnect.zig` must be removed with their replacement. Gate 3 now has a
-selected design and passing local lifecycle proof, not Linux acceptance or a
-completed production migration.
+`mcp/disconnect.zig` must be removed with their replacement. Gate 3 has passing
+macOS and ARM64 Linux lifecycle proofs, not a completed production migration.
+
+## Peer PID and detached-session backend
+
+`connection.peerPid` uses the approved existing POSIX backend. A spawned Zig Unix
+peer proves the result equals the separate child's PID and leaves its socket
+usable for an exact byte exchange. Invalid handles fail visibly. The production
+`list --active`/`stop` query shares this implementation; no peer UID policy is
+added. macOS live results are 33 pass/2 known skips in Debug and 35/35 in
+ReleaseFast; ARM64 Linux Debug and ReleaseFast pass 35/35 with statically linked
+artifacts.
+
+Detached startup uses `std.posix.system.setsid` without a custom binding. The
+existing macOS startup regression confirms handoff, session/group separation and
+absence of inherited pipeline descriptors. Project tests/launcher compile for
+macOS and no-curl ARM64 Linux. Broader endpoint/process replacement remains open.
+
+## Endpoint filesystem boundary proof
+
+Filesystem-owner metadata and creation-time restrictions use the approved existing
+POSIX backend, without new bindings or linkage. Linux retains its stdlib `statx`
+path; macOS uses the backend's `fstat`/no-follow `fstatat`. This preserves the
+existing filesystem authority checks, not peer-UID authorization.
+
+Seven named endpoint tests (plus their anonymous import test) pass on macOS and
+statically linked ARM64 Linux in Debug and ReleaseFast, with five Fast repetitions
+on each platform. The focused tests exercise the production endpoint helpers:
+
+- Handle/path metadata agree; a symlink is inspected without following it.
+- Owned service directories start private and narrow the same opened inode;
+  read-only lookup rejects loose permissions, and symlinks leave targets untouched.
+- A test-local bind observer delegates to the real `Io` backend and inspects the
+  socket before the helper's chmod. Under ambient umask zero, it is already
+  user-only at bind; the ambient mask returns on both success and failed rebind.
+- Existing startup-lock tests retain inode/content and reject symlink/hardlink
+  substitutions. Listener cleanup preserves socket, file and symlink replacements.
+
+Linux permission narrowing requires a chmod-capable directory handle. The helper
+opens with iteration capability whenever creation permits narrowing, rather than
+passing an `O_PATH` handle to `setPermissions`. The live regression exposes this
+failure without changing owner or no-follow policy.
+
+General project tests/launcher compile on macOS and no-curl ARM64 Linux after this
+slice. These are endpoint foundation proofs, not startup-contention, stop/signal,
+or complete endpoint/process migration acceptance.
+
+## Ordinary HTTPS fixture proof
+
+Four live tests use the ordinary stdlib exchange candidate: trusted HTTPS returns
+an exact JSON-RPC body, a trusted certificate fails for the wrong hostname, a
+private bundle without the issuer fails, and the public `run` path rejects the
+private CA under system trust. Each exchange owns its client. A test-only seam
+supplies a private DER trust bundle and fixed validation time; production has no
+trust override. No machine trust store is modified.
+
+The approved installed OpenSSL `s_server` supplies TLS only. Zig writes checked-in
+credentials into a temporary directory, observes readiness and the decrypted
+request through pipes, supplies the HTTP response, and cancels/joins before pipe
+and directory cleanup. Each scenario has a five-second cancelable deadline; the
+whole live binary retains its independent 15-second process limit. The
+[fixture README](../tests/fixtures/tls/README.md) documents OpenSSL selection.
+
+- macOS ReleaseFast: 39/39 pass with installed OpenSSL 3, plus ten repeated runs.
+- macOS ReleaseSafe: 39/39 pass, plus five repeated runs; both cold cancellation
+  regressions run without skips because default allocator stack capture is off.
+- ARM64 Linux static Debug and ReleaseFast: 39/39 pass with installed OpenSSL 4;
+  three ReleaseFast runs pass under the existing process runner.
+- macOS Debug initially passes 37 tests/2 approved skips, including all TLS cases,
+  but repeated execution also hangs in the existing pending socket-read cancel
+  test before TLS. A bounded reproduction samples the relay in `Select.await`,
+  its canceler waiting for join and the output task in `recvmsg`. Scratch stdlib
+  instrumentation then records `Syscall.start` acknowledging cancellation with
+  stack capture active in that same test before the same hang. This confirms the
+  known stack-capture cancellation consumption, not a TLS failure. The existing
+  approved allocator-diagnostic workaround also guards this reproduced test;
+  it still runs on macOS ReleaseSafe/ReleaseFast and Linux. With the narrow guard,
+  unmodified-toolchain Debug passes 36 tests/3 skips, plus ten repeated live runs.
+  Acceptance uses no allocator warmup or installed-toolchain edits. Guard removal
+  stays tracked in `IDEAS.md`; passing guarded tests does not mean Zig's defect
+  is fixed.
+- The portable I/O root still passes 32/32 without OpenSSL.
+
+These are candidate foundation proofs, not production-owner HTTPS integration.
+
+### Real named-service CLI lifecycle
+
+`service_cli_test.zig` also launches two real `service connect` processes before
+supplying either input. Both must return their exact binary payload, empty
+diagnostics and status zero. The private Zig `service-peer` exclusively creates
+a launch marker, so a competing launch fails visibly rather than being counted
+as reuse. The marker records a PID for observation only; `stop` receives only
+the service name and instance, never that PID.
+
+The test verifies:
+
+- reuse without a launch command after both connectors exit;
+- unchanged launch evidence and `list --active` output;
+- peer-identified SIGINT stop while a separate client holds an open connection;
+- EOF for that client, refused connections and inactive listing after stop;
+- the expected no-matching-service diagnostic on a second targeted stop;
+- a retained stale socket, successful restart and joined connector cleanup;
+- explicit stop and refusal for the restarted service too.
+
+The test has a ten-second cancelable deadline; focused acceptance also uses the
+existing independent fifteen-second process runner. The two CLI tests (twelve
+send cases plus this lifecycle) pass five repetitions each in Debug and
+ReleaseFast on macOS and static ARM64 Linux. These launches overlap process
+lifetimes; they do not force a particular startup-lock interleaving. The socket
+connector uses the typed relay described below; native connect remains separate.
+
+### Signal boundary and task-owned startup wait
+
+The signal scope uses the approved existing POSIX backend for local PID lookup,
+Darwin wake-pipe writes and errno preservation. Linux keeps its raw write, which
+does not mutate libc errno even in a libc-linked build. The handler remains a
+nonblocking self-pipe notification, not an `Io` call in signal context. The
+saturated-pipe test verifies interruption state and Darwin errno preservation.
+
+The supervisor races one owned child-wait task against the connector's control
+byte and interruption. All tasks join before child identity or handoff is
+examined. Canceled waits retain child ownership for group cleanup; a successful
+reap or real wait failure that races release prevents handoff. There is no
+application `WNOHANG` polling or direct `std.c` reference in `process.zig`.
+
+A new real-CLI test verifies exit-before-readiness failure and INT/TERM/KILL of
+a connector while its fixture has consumed the endpoint but has not bound a
+socket. The marker only observes the child PID; cleanup belongs to the connector
+and supervisor control pipe, including when SIGKILL prevents connector defers.
+Success requires the pending service to be terminated and reaped, not merely
+losing its socket. The three CLI tests and saturated-pipe test pass 4/4 for five
+repetitions each on macOS and static ARM64 Linux in Debug and ReleaseFast.
+The existing detached-session/descriptor handoff and closed-control failure
+regressions also pass 2/2 per platform and optimization. General test compilation
+passes for all four combinations. The new tests use only Zig peers; legacy
+shell/fork process regressions remain pending behavioral replacement.
+
+### Typed production socket relay
+
+The connector transfers its owned, blocking Unix socket into the stdlib stream
+relay and races it against the existing interrupt task. All tasks join before
+the socket closes; stdin/stdout remain borrowed. Native connect and its current
+one-second deadline, signal wake and absent/busy error distinctions remain in
+place pending separate typed-connect acceptance.
+
+Each input chunk flushes before another stdin read, so small interactive writes
+reach the peer before request EOF. Input EOF half-closes only the send side and
+continues draining the response. Response EOF cancels and joins pending input;
+already completed input failures remain visible, while cancellation itself is
+not a transport failure. A peer closed before either direction progresses may
+therefore complete through response EOF or report a real write error, depending
+on which direction observes it first.
+
+A focused live test keeps the input pipe writer open, observes a byte at the
+peer before EOF, sends an exact response and closes the peer, then verifies the
+relay joins and leaves borrowed input usable by its next owner. Real CLI tests
+exercise small binary streaming with stdin open, INT/TERM statuses 130/143 with
+empty diagnostics and service reuse, and peer stop causing connector status 0
+and output EOF without closing stdin.
+
+The live root passes 40/40 on macOS ReleaseFast and static ARM64 Linux Debug/Fast;
+macOS Debug passes 37 with the same three established allocator-diagnostic skips.
+Each combination passes five repetitions through the independent fifteen-second
+runner. All three CLI tests pass five repetitions in those four combinations.
+General test compilation passes for macOS and no-curl ARM64 Linux Debug/Fast;
+the portable I/O target also passes. No new skip or backend exception is added.
+
+### Typed connect backlog proof and unresolved refusal policy
+
+- A real listener with backlog one fills dynamically, without assuming the
+  kernel's queue capacity. Successful streams remain owned until cleanup.
+- Static ARM64 Linux queues two streams, then typed blocking connect reaches its
+  200ms deadline and cancels/joins. macOS queues one, then refuses immediately.
+- After saturation the pathname retains its inode and socket kind. Draining the
+  successful connects permits a retry on the same listener; exact retry bytes
+  also detect an unwanted queued stream from a canceled attempt.
+- The 41-test live root passes five repetitions per platform and mode:
+  macOS Debug 38 pass/3 established skips, ReleaseFast 41/41;
+  static ARM64 Linux Debug and ReleaseFast 41/41. Each uses the independent
+  fifteen-second runner. No new guard or backend exception is needed.
+- Production typed-connect migration remains blocked on refusal policy, not
+  cancellation. Native `connectSocket` collapses `ECONNREFUSED` into
+  `ConnectFailed`; `existingSocket` treats that as absent. `removeStale` repeats
+  the probe and checks inode identity, but a live saturated macOS listener can
+  keep refusing at the same inode. This source path can unlink its live name.
+- Connect refusal alone cannot prove staleness on macOS. Failing closed would
+  preserve live endpoints but disable automatic recovery from ambiguous stale
+  sockets. Preserving both behaviors requires a separate lifetime-ownership
+  mechanism. That policy choice remains open; no production connect or cleanup
+  behavior is changed by this proof.
 
 ## Target design
 

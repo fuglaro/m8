@@ -2,6 +2,28 @@
 const std = @import("std");
 const Io = std.Io;
 
+/// Kernel-reported PID of the connected Unix peer. Borrows the socket without
+/// sending protocol bytes; filesystem access remains the service trust boundary.
+pub fn peerPid(socket: std.posix.socket_t) !std.posix.pid_t {
+    var pid: std.posix.pid_t = -1;
+    if (@import("builtin").os.tag == .linux) {
+        // Linux returns the whole ucred even though stop needs only its PID.
+        const Cred = extern struct { pid: std.posix.pid_t, uid: u32, gid: u32 };
+        var cred: Cred = undefined;
+        var length: std.posix.socklen_t = @sizeOf(Cred);
+        const result = std.posix.system.getsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.PEERCRED, @ptrCast(&cred), &length);
+        if (std.posix.errno(result) != .SUCCESS or length != @sizeOf(Cred)) return error.PeerIdentityUnavailable;
+        pid = cred.pid;
+    } else if (@import("builtin").os.tag == .macos) {
+        var length: std.posix.socklen_t = @sizeOf(@TypeOf(pid));
+        // XNU sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 2.
+        const result = std.posix.system.getsockopt(socket, 0, 2, &pid, &length);
+        if (std.posix.errno(result) != .SUCCESS or length != @sizeOf(@TypeOf(pid))) return error.PeerIdentityUnavailable;
+    } else return error.UnsupportedPlatform;
+    if (pid <= 0) return error.PeerIdentityUnavailable;
+    return pid;
+}
+
 const ConnectCompletion = union(enum) {
     stream: anyerror!Io.net.Stream,
     deadline: Io.Cancelable!void,
@@ -49,6 +71,10 @@ fn relayInput(ctx: InputContext) anyerror!void {
         };
         if (n == 0) break;
         writer.interface.writeAll(file_buffer[0..n]) catch |err| {
+            if (writer.err) |socket_err| return socket_err;
+            return err;
+        };
+        writer.interface.flush() catch |err| {
             if (writer.err) |socket_err| return socket_err;
             return err;
         };
@@ -100,7 +126,8 @@ pub fn waitForFullClose(io: Io, stream: Io.net.Stream) !void {
 const RelayCompletion = union(enum) { input: anyerror!void, output: anyerror!void };
 
 /// Relay a file to the socket and the socket to a file independently. All
-/// handles are borrowed; on failure the other task is canceled and joined.
+/// handles are borrowed. Request EOF half-closes only the send side; response
+/// EOF ends the relay and cancels/joins any input still waiting on its file.
 pub fn relay(io: Io, stream: Io.net.Stream, input: Io.File, output: Io.File) !void {
     var storage: [2]RelayCompletion = undefined;
     var tasks = Io.Select(RelayCompletion).init(io, &storage);
@@ -114,7 +141,18 @@ pub fn relay(io: Io, stream: Io.net.Stream, input: Io.File, output: Io.File) !vo
         remaining -= 1;
         switch (completion) {
             .input => |result| try result,
-            .output => |result| try result,
+            .output => |result| {
+                try result;
+                // A completed input failure remains visible even if response
+                // EOF wins the race. Cancellation itself is not a failure.
+                while (tasks.cancel()) |pending| switch (pending) {
+                    .input => |input_result| input_result catch |err| {
+                        if (err != error.Canceled) return err;
+                    },
+                    .output => unreachable,
+                };
+                return;
+            },
         }
     }
 }

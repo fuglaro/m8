@@ -72,10 +72,72 @@ final architecture or runtime acceptance.
   public writable/HUP snapshot, then a cancelable 25ms sleep, with no idle-service
   timer. `connection.waitForFullClose` and five lifecycle tests now pass locally:
   32 pass/2 known skips in Debug, 34/34 in ReleaseFast plus five repeated runs.
-  Linux x86_64 cross-compilation passes; Linux execution and production-owner
-  integration remain open. See the approach's full-disconnect investigation.
-- Next: run the live proof on Linux and finish pivotal gates 5/6/7
-  below before wiring a replacement whose lifecycle depends on them.
+  Linux x86_64 cross-compilation passes. ARM64 Linux execution with Zig 0.17.1
+  `aarch64-linux-musl` artifacts passes 34/34 live tests in Debug and ReleaseFast
+  without skips, plus five additional ReleaseFast runs, under the existing
+  private 15-second process deadline.
+  Production-owner integration remains open. See the approach's full-disconnect
+  investigation.
+- Peer PID uses the approved existing POSIX backend, shared with production
+  `list --active`/`stop`. A separate Zig child proves exact PID and unchanged byte
+  traffic: macOS 33 pass/2 known skips in Debug, 35/35 in ReleaseFast; ARM64 Linux
+  Debug and ReleaseFast 35/35 with static artifacts. No peer UID authorization
+  is added.
+  Session creation uses the same approved backend; the existing macOS startup
+  handoff/session/group regression passes. Endpoint/process migration remains open.
+- Four ordinary HTTPS proofs pass on macOS ReleaseSafe/ReleaseFast and ARM64
+  Linux Debug/ReleaseFast (39/39 live tests). macOS Fast passes ten repetitions,
+  Safe five, and Linux Fast three. The Debug socket read-cancel recurrence is
+  confirmed as cancellation consumed inside stack capture. The approved narrow
+  allocator-diagnostic workaround also guards that reproduced test, leaving it
+  enabled on macOS Safe/Fast and Linux. Unmodified-toolchain macOS Debug passes
+  36 tests/3 skips, plus ten repeated runs. OpenSSL is the explicitly approved
+  test-only peer, not a product dependency; production-owner integration remains
+  open. See the approach's HTTPS evidence.
+- Endpoint filesystem helpers use the approved existing POSIX backend without
+  new bindings/linkage. Eight focused tests pass on macOS and static ARM64 Linux
+  in Debug/Fast, plus five Fast repetitions per platform. A real-bind observer
+  verifies user-only creation before chmod and mask restoration after success
+  and failure; directory/metadata, lock and replacement-cleanup checks pass.
+  Linux narrowing uses a chmod-capable handle rather than `O_PATH`.
+- Real named-service CLI tests overlap two connectors, assert exact binary
+  output and one successful launch, reuse after handoff, active listing,
+  connected-peer SIGINT stop with another client still open, and stale recovery.
+  Both CLI tests pass five repetitions in Debug/Fast on macOS and static ARM64
+  Linux, with ten-second task and fifteen-second process deadlines. The test
+  does not force a specific startup-lock interleaving.
+- The signal scope uses the approved existing backend for local PID lookup,
+  Darwin handler wake writes and errno preservation. The supervisor races an
+  owned child wait, connector control and interruption, joins before handoff,
+  and retains group cleanup ownership when the wait is canceled. Its native
+  `WNOHANG` polling is removed. New Zig real-CLI cases cover exit before readiness
+  and pending-service termination/reaping after connector INT/TERM/KILL.
+  The three CLI tests plus saturated-pipe test pass 4/4, five repetitions each
+  in macOS/Linux Debug/Fast; existing detached handoff/closed-control regressions
+  pass 2/2 in all four combinations. General compilation also passes in each.
+  Legacy shell/fork regressions remain pending replacement.
+- The production socket connector uses the typed fixed-buffer relay, raced
+  against interruption and joined before its owned socket closes. Small input
+  chunks flush before the next read. Request EOF preserves response draining;
+  response EOF cancels/joins borrowed stdin. A held-input live proof verifies
+  streaming and that the next input owner can still read its bytes. CLI tests
+  verify INT/TERM with stdin open leave the service reusable and peer stop ends
+  a connector with stdin still open. All three CLI tests pass five repetitions
+  on macOS/static ARM64 Linux Debug/Fast. The live root passes five repetitions
+  per combination: macOS Debug 37 pass/3 established skips, other modes 40/40.
+  General compilation passes all four combinations; native connect retains its
+  existing deadline/signal/error behavior pending its separate migration.
+- A saturated-backlog live proof establishes that Linux typed blocking connect
+  cancels/joins on its deadline and the same listener remains usable. macOS
+  instead reports `ConnectionRefused` for the live full queue. Five repetitions
+  of the 41-test root pass per platform/mode (macOS Debug 38 pass/3 existing
+  skips; macOS Fast and static ARM64 Linux Debug/Fast 41/41).
+  Native cleanup treats refusal as absence; its inode check cannot distinguish
+  a live saturated listener from a stale socket. Typed-connect migration awaits
+  the policy choice between conservative refusal handling and a separate
+  lifetime-ownership mechanism for safe automatic stale recovery.
+- Next: finish pivotal gates 5/6 before wiring a replacement whose lifecycle
+  depends on them.
   In particular, neither a second EOF read nor owner-directed control messages
   are approved replacements for full-disconnect detection or peer SIGINT stop.
 
@@ -90,20 +152,29 @@ migration pass. The reviewed baseline contains 70 changed paths, approximately
 28,700 added lines, including a 13,929-line development conversation ledger.
 These counts describe review scope, not a performance or quality metric.
 
-- No new fetched, vendored, linked, runtime, or test dependency. Zio/Dusty/libxev
-  are architectural references only. A dependency requires a separately argued
-  proposal subjected to the user's review; implementation must not assume one.
+- No new fetched, vendored, linked, or product runtime dependency. Zio/Dusty/libxev
+  are architectural references only. The user approves installed OpenSSL solely
+  as a test TLS peer with Zig orchestration and checked-in certificate assets.
+  Other dependency proposals require the user's review.
 - Zero `std.c` references in application, fixtures, tests, probes, types, or
   constants. No aliases, renamed bindings, `@cImport`, new extern-C shim,
   copied syscall layer, or subprocess workaround to disguise the same boundary.
+  The user approves the existing `std.posix.system` backend for peer PID,
+  detached-session operations, existing filesystem-owner metadata (`geteuid`,
+  `fstat`/`fstatat`), creation-time `umask` permissions, and signal-scope local
+  PID lookup, nonblocking handler wake-pipe writes and Darwin errno preservation,
+  without new linkage, bindings, or shims. Filesystem access remains the authority
+  boundary; do not add peer UID authorization. This does not permit a native
+  compatibility layer; see the approach's authority section.
 - No Python files or Python execution introduced by this branch. Remove its
   Python fixtures and orchestration, rather than merely making them optional.
 - Preserve the provider-style default curl / `-Dno-curl-dep=true` choice. Curl is
   an existing, explicit transport choice, not permission to add test tools.
   The no-curl product and its acceptance path must not need curl.
 - Bash/jq remain operator-chosen tools in the documented resource composition,
-  not requirements of the Zig test driver. No OpenSSL CLI, `nc`, `socat`, or
-  other executable added as an implicit fixture dependency.
+  not requirements of the Zig test driver. The live TLS target explicitly
+  requires installed OpenSSL (`-Dtest-openssl`); no `nc`, `socat`, or other
+  executable is an implicit fixture dependency.
 - Rewrite production and tests as extensively as necessary; keep sound pure
   logic. Do not preserve mechanisms because many tests currently assert them.
 - No custom scheduler, stack-switching HTTP fibers, generic event framework,
@@ -215,7 +286,7 @@ impossibility conclusion. Land these proofs as useful tests, not probe products.
    replacement. Do not change the local wire contract silently. The user has
    approved a scoped timer-backed writable/HUP snapshot with cancelable 25ms
    sleeps, active only while client work/response delivery is outstanding. Five
-   lifecycle tests pass on macOS; Linux execution and owner integration remain.
+   lifecycle tests pass on macOS and ARM64 Linux; owner integration remains.
 4. **Ordinary HTTP.** Overlapping requests where one stalls; isolated cancel;
    absolute request deadline through connect, headers, and streaming body;
    fragmented/chunked JSON/SSE; matching response completion before stream EOF;
@@ -233,14 +304,18 @@ impossibility conclusion. Land these proofs as useful tests, not probe products.
    successful handoff. Verify cancellation wakes blocked operations and joins
    before resource release. A blocking child wait inside its own task may be
    appropriate; a wait that wedges the session owner is not.
-7. **TLS verification and fixture strategy.** Exercise certificate/hostname
-   rejection and valid HTTPS on the production stdlib path. Establish a compact
-   Zig-only fixture strategy with reviewed test certificate assets and no
-   OpenSSL/Python/package prerequisite. Do not casually implement a TLS stack
-   for tests, add an external TLS tool, or count HTTP-only tests as HTTPS proof.
+7. **TLS verification and fixture strategy.** Four live tests exercise valid
+   HTTPS with an exact RPC body, wrong hostname, absent issuer, and ordinary
+   system-trust rejection of the private fixture CA through the stdlib candidate.
+   The approved installed OpenSSL peer uses checked-in credentials and Zig-owned
+   orchestration/assertions/cleanup, not a new TLS implementation. Private-trust
+   tests use a fixed validation clock; production retains system trust. See
+   [fixture requirements](../tests/fixtures/tls/README.md). macOS and ARM64 Linux
+   TLS proofs pass; production-owner integration remains open.
 
-Gates 3, 5, 6, and 7 are real design questions, **not solved claims**. The task
-pattern alone does not answer them. If serious community investigation and
+Gates 5 and 6 remain design questions; gates 3 and 7 have passing foundation
+proofs, not completed production integration. The task pattern alone does not
+answer these obligations. If serious community investigation and
 executable attempts expose a pivotal conflict with no aligned design, present
 the exact behavior, evidence, and alternatives to the user. Do not weaken scope,
 reintroduce `std.c`, or add dependencies autonomously. Do not stop at a stdlib

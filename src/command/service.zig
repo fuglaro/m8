@@ -10,7 +10,7 @@ const api = @import("../api.zig");
 const config = @import("../config.zig");
 const Ctx = api.Ctx;
 const process = @import("service/process.zig");
-const pump = @import("service/pump.zig");
+const connection = @import("service/connection.zig");
 const child_exchange = @import("service/exchange.zig");
 
 pub const command_name = "service";
@@ -102,8 +102,8 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
                 return err;
             };
         }
-        const old_mask = std.c.umask(0o077);
-        defer _ = std.c.umask(old_mask);
+        const old_mask = std.posix.system.umask(0o077);
+        defer _ = std.posix.system.umask(old_mask);
         break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
             if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
             return err;
@@ -112,9 +112,9 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
     errdefer server.deinit(io);
     // If metadata cannot be established, leave the pathname alone rather than
     // guessing which endpoint to delete. A later launcher can recover staleness.
-    const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+    const at_fdcwd = std.posix.AT.FDCWD;
     const stat = try metadata(at_fdcwd, z.ptr);
-    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid: u32 = std.posix.system.geteuid();
     if (stat.mode & 0o170000 != 0o140000 or stat.uid != euid) return error.InvalidSocketEndpoint;
     const endpoint: Endpoint = .{ .path = z, .allocator = allocator, .stat = stat };
     errdefer endpoint.remove(io);
@@ -135,9 +135,9 @@ fn metadata(fd: c_int, path: ?[*:0]const u8) !Metadata {
         if (@as(u32, @bitCast(stat.mask)) & mask != mask) return error.FileMetadataFailed;
         return .{ .dev = (@as(u64, stat.dev_major) << 32) | stat.dev_minor, .ino = stat.ino, .mode = stat.mode, .uid = stat.uid, .nlink = stat.nlink };
     } else {
-        var stat: std.c.Stat = undefined;
-        const result = if (path) |p| std.c.fstatat(fd, p, &stat, std.c.AT.SYMLINK_NOFOLLOW) else std.c.fstat(fd, &stat);
-        if (result != 0) return error.FileMetadataFailed;
+        var stat: std.posix.system.Stat = undefined;
+        const result = if (path) |p| std.posix.system.fstatat(fd, p, &stat, std.posix.AT.SYMLINK_NOFOLLOW) else std.posix.system.fstat(fd, &stat);
+        if (std.posix.errno(result) != .SUCCESS) return error.FileMetadataFailed;
         return .{ .dev = @as(u32, @bitCast(stat.dev)), .ino = stat.ino, .mode = stat.mode, .uid = stat.uid, .nlink = stat.nlink };
     }
 }
@@ -158,7 +158,7 @@ pub const Endpoint = struct {
         // Cleanup must still attempt removal after an I/O cancellation.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+        const at_fdcwd = std.posix.AT.FDCWD;
         const current = metadata(at_fdcwd, self.path.ptr) catch return;
         if (current.dev == self.stat.dev and current.ino == self.stat.ino and current.mode & 0o170000 == 0o140000) {
             std.Io.Dir.cwd().deleteFile(io, self.path) catch {};
@@ -249,13 +249,34 @@ pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
     return fd;
 }
 
+/// Takes ownership of the connected socket; input/output remain borrowed.
+/// The native connector hands off a blocking socket. Like UnixAddress.connect,
+/// the stdlib stream carries a placeholder IP address for its Unix handle.
 pub fn relayFd(io: std.Io, fd: c_int, input_fd: c_int, output_fd: c_int) !void {
-    defer (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(io);
-    var streams = [_]pump.Stream{
-        .{ .source = .{ .fd = input_fd }, .sink = fd, .finish = .half_close },
-        .{ .source = .{ .fd = fd }, .sink = output_fd },
-    };
-    try pump.run(io, &streams);
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
+    defer stream.close(io);
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    try process.check();
+    const Event = union(enum) { relay: anyerror!void, interrupt: anyerror!void };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.relay, connection.relay, .{
+        io,                                                                    stream,
+        std.Io.File{ .handle = input_fd, .flags = .{ .nonblocking = false } }, std.Io.File{ .handle = output_fd, .flags = .{ .nonblocking = false } },
+    });
+    try tasks.concurrent(.interrupt, process.awaitInterrupt, .{io});
+    switch (try tasks.await()) {
+        .relay => |result| {
+            try result;
+            try process.check();
+        },
+        .interrupt => |result| {
+            try result;
+            return error.Interrupted;
+        },
+    }
 }
 
 fn help(ctx: Ctx, w: *std.Io.Writer) !void {
@@ -347,10 +368,11 @@ fn privateChild(ctx: Ctx, parent: std.Io.Dir, name: []const u8, create: bool, it
         error.PathAlreadyExists => {},
         else => return err,
     };
-    const dir = try parent.openDir(ctx.io, name, .{ .follow_symlinks = false, .iterate = iterate });
+    // Permission narrowing needs a chmod-capable handle, not Linux O_PATH.
+    const dir = try parent.openDir(ctx.io, name, .{ .follow_symlinks = false, .iterate = iterate or create });
     errdefer dir.close(ctx.io);
     const stat = try metadata(dir.handle, null);
-    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid: u32 = std.posix.system.geteuid();
     if (stat.uid != euid) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o700 != 0o700) return error.UnsafeServiceDirectory;
     if (stat.mode & 0o7777 != 0o700) {
@@ -454,7 +476,7 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
     defer lock_file.close(ctx.io);
     const lock_fd = lock_file.handle;
     const lock_stat = try metadata(lock_fd, null);
-    const euid: u32 = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid: u32 = std.posix.system.geteuid();
     if (lock_stat.uid != euid or lock_stat.mode & 0o170000 != 0o100000 or lock_stat.nlink != 1) {
         try ctx.err.print("m8 service: unsafe startup lock: uid={d} mode={o} links={d}\n", .{ lock_stat.uid, lock_stat.mode, lock_stat.nlink });
         return error.ServiceLockFailed;
@@ -734,20 +756,8 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
 fn peerPid(io: std.Io, path: []const u8) !?c_int {
     const fd = (try existingSocket(io, path)) orelse return null;
     defer std.Io.Threaded.closeFd(fd);
-    var pid: c_int = -1;
-    var length: u32 = @sizeOf(c_int);
-    if (builtin.os.tag == .linux) {
-        // Zig 0.17 exposes SO_PEERCRED but not its Linux ucred payload.
-        const Cred = extern struct { pid: c_int, uid: u32, gid: u32 };
-        var cred: Cred = undefined;
-        length = @sizeOf(Cred);
-        const result = std.os.linux.getsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.PEERCRED, @ptrCast(&cred), &length);
-        if (std.os.linux.errno(result) != .SUCCESS or cred.pid <= 0) return error.PeerIdentityUnavailable;
-        pid = cred.pid;
-    } else if (builtin.os.tag == .macos) {
-        if (std.c.getsockopt(fd, 0, 2, &pid, &length) != 0 or pid <= 0) return error.PeerIdentityUnavailable;
-    } else return null;
-    return pid;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
+    return try @import("service/connection.zig").peerPid(fd);
 }
 
 fn usage(ctx: Ctx, text: []const u8) !u8 {
@@ -862,7 +872,7 @@ test "typed Unix listener restricts access, accepts CLOEXEC streams, and preserv
     };
     var closed = false;
     defer if (!closed) listener.deinit(io);
-    const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+    const at_fdcwd = std.posix.AT.FDCWD;
     const stat = try metadata(at_fdcwd, listener.endpoint.path.ptr);
     try std.testing.expectEqual(@as(u32, 0o600), stat.mode & 0o7777);
     const listener_fd_flags: c_int = if (builtin.os.tag == .linux) blk: {
@@ -953,7 +963,7 @@ test "listener cleanup removes only its owned socket, not socket or symlink repl
             .owned => try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "socket", .{ .follow_symlinks = false })),
             .socket => {
                 const other = replacement.?;
-                const at_fdcwd: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.FDCWD else std.c.AT.FDCWD;
+                const at_fdcwd = std.posix.AT.FDCWD;
                 const current = try metadata(at_fdcwd, other.endpoint.path.ptr);
                 try std.testing.expectEqual(other.endpoint.stat.dev, current.dev);
                 try std.testing.expectEqual(other.endpoint.stat.ino, current.ino);
@@ -965,4 +975,105 @@ test "listener cleanup removes only its owned socket, not socket or symlink repl
             },
         }
     }
+}
+
+test "endpoint metadata distinguishes handles and no-follow paths" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "target", .{ .read = true });
+    defer file.close(io);
+    try tmp.dir.symLink(io, "target", "link", .{});
+    const opened = try metadata(file.handle, null);
+    const named = try metadata(tmp.dir.handle, "target");
+    const link = try metadata(tmp.dir.handle, "link");
+    try std.testing.expectEqual(opened, named);
+    try std.testing.expectEqual(std.posix.system.geteuid(), opened.uid);
+    try std.testing.expectEqual(@as(u32, 0o100000), opened.mode & 0o170000);
+    try std.testing.expectEqual(@as(u32, 0o120000), link.mode & 0o170000);
+    try std.testing.expect(link.ino != opened.ino);
+    try std.testing.expectError(error.FileMetadataFailed, metadata(-1, null));
+}
+
+test "private service directory narrows its owned inode and refuses symlinks" {
+    var invocation = try @import("../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    const ctx = invocation.ctx(&.{}, null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owned = try privateChild(ctx, tmp.dir, "owned", true, false);
+    defer owned.close(ctx.io);
+    const initial = try metadata(owned.handle, null);
+    try std.testing.expectEqual(std.posix.system.geteuid(), initial.uid);
+    try std.testing.expectEqual(@as(u32, 0o700), initial.mode & 0o7777);
+    try owned.setPermissions(ctx.io, .fromMode(0o755));
+    try std.testing.expectError(error.UnsafeServiceDirectory, privateChild(ctx, tmp.dir, "owned", false, false));
+    var narrowed = try privateChild(ctx, tmp.dir, "owned", true, false);
+    defer narrowed.close(ctx.io);
+    const after = try metadata(narrowed.handle, null);
+    try std.testing.expectEqual(initial.dev, after.dev);
+    try std.testing.expectEqual(initial.ino, after.ino);
+    try std.testing.expectEqual(@as(u32, 0o700), after.mode & 0o7777);
+
+    try owned.setPermissions(ctx.io, .fromMode(0o755));
+    try tmp.dir.symLink(ctx.io, "owned", "alias", .{ .is_directory = true });
+    if (privateChild(ctx, tmp.dir, "alias", true, false)) |followed| {
+        followed.close(ctx.io);
+        return error.FollowedServiceSymlink;
+    } else |_| {}
+    try std.testing.expectEqual(@as(u32, 0o755), (try metadata(owned.handle, null)).mode & 0o7777);
+}
+
+test "restricted listener is private at bind and restores creation mask on success and failure" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "socket" });
+    defer a.free(path);
+    const Observation = struct {
+        var original: @FieldType(std.Io.VTable, "netListenUnix") = undefined;
+        var at_bind: anyerror!Metadata = error.NoBindObserved;
+
+        fn listen(userdata: ?*anyopaque, addr: *const std.Io.net.UnixAddress, options: std.Io.net.UnixAddress.ListenOptions) std.Io.net.UnixAddress.ListenError!std.Io.net.Socket.Handle {
+            const handle = try original(userdata, addr, options);
+            var z: [std.Io.net.UnixAddress.max_len + 1]u8 = undefined;
+            @memcpy(z[0..addr.path.len], addr.path);
+            z[addr.path.len] = 0;
+            // Observe the real backend result before listenRestricted can chmod.
+            at_bind = metadata(std.posix.AT.FDCWD, z[0..addr.path.len :0].ptr);
+            return handle;
+        }
+
+        fn mask(value: u32) u32 {
+            if (builtin.os.tag == .linux) return @intCast(std.os.linux.syscall1(.umask, value));
+            return std.posix.system.umask(@intCast(value));
+        }
+    };
+    const previous = Observation.mask(0);
+    defer _ = Observation.mask(previous);
+    // Copy just the bind entry; all other operations retain the real userdata.
+    var vtable = io.vtable.*;
+    Observation.original = vtable.netListenUnix;
+    Observation.at_bind = error.NoBindObserved;
+    vtable.netListenUnix = Observation.listen;
+    const observed_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var listener = try listenRestricted(observed_io, a, path);
+    defer listener.deinit(io);
+    const created = try Observation.at_bind;
+    try std.testing.expectEqual(@as(u32, 0o700), created.mode & 0o7777);
+    try std.testing.expectEqual(std.posix.system.geteuid(), created.uid);
+    try std.testing.expectEqual(@as(u32, 0o600), (try metadata(std.posix.AT.FDCWD, listener.endpoint.path.ptr)).mode & 0o7777);
+    try std.testing.expectEqual(@as(u32, 0), Observation.mask(0o027));
+    if (listenRestricted(observed_io, a, path)) |extra| {
+        var unexpected = extra;
+        unexpected.deinit(io);
+        return error.ReplacedLiveEndpoint;
+    } else |err| try std.testing.expectEqual(error.AddressInUse, err);
+    try std.testing.expectEqual(@as(u32, 0o027), Observation.mask(0o027));
+    const remaining = try metadata(std.posix.AT.FDCWD, listener.endpoint.path.ptr);
+    try std.testing.expectEqual(created.dev, remaining.dev);
+    try std.testing.expectEqual(created.ino, remaining.ino);
 }

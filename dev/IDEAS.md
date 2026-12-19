@@ -3,7 +3,8 @@
 ## TODO (Upcoming and WIP)
 
 * On the next Zig toolchain update, remove the temporary debug-allocator guards
-  from the MCP nested-cancellation tests once the toolchain includes
+  from the MCP cold nested-cancellation and pending socket-read cancellation
+  tests once the toolchain includes
   [ziglang/zig@0aab22eb30a9 — std.debug: do not collect task cancellations](https://github.com/ziglang/zig/commit/0aab22eb30a9ead12a93cd967426637d8ff35a70).
   Rerun the cold-process cancellation regressions and live MCP tests in Debug
   and ReleaseSafe before considering the workaround retired.

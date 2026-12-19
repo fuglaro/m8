@@ -19,19 +19,20 @@ var saved_pipe: posix.Sigaction = undefined;
 var saved_chld: posix.Sigaction = undefined;
 
 fn onSignal(sig: posix.SIG) callconv(.c) void {
-    const saved_errno: c_int = if (@import("builtin").os.tag == .linux) 0 else @intCast(@backingInt(std.c.errno(-1)));
+    const saved_errno: c_int = if (@import("builtin").os.tag == .linux) 0 else posix.system._errno().*;
     if (sig == .INT or sig == .TERM) {
         interrupted.store(@intCast(@backingInt(sig)), .seq_cst);
     }
     if (wake_pipe[1] >= 0) {
         const byte: [1]u8 = .{@intCast(@backingInt(sig))};
         if (@import("builtin").os.tag == .linux) {
+            // Raw Linux writes leave libc errno untouched in either build mode.
             _ = std.os.linux.write(wake_pipe[1], &byte, 1);
         } else {
-            _ = std.c.write(wake_pipe[1], &byte, 1);
+            _ = posix.system.write(wake_pipe[1], &byte, 1);
         }
     }
-    if (@import("builtin").os.tag != .linux) std.c._errno().* = saved_errno;
+    if (@import("builtin").os.tag != .linux) posix.system._errno().* = saved_errno;
 }
 
 fn signalAction(handler: anytype) posix.Sigaction {
@@ -60,14 +61,14 @@ fn resetInheritedScope(pid: c_int) void {
 
 /// Call in a fork child that will continue running rather than exec immediately.
 pub fn afterForkChild() void {
-    resetInheritedScope((if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid()));
+    resetInheritedScope(posix.system.getpid());
 }
 
 pub const Signals = struct {
     owner: c_int,
 
     pub fn init() Signals {
-        const pid = (if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid());
+        const pid = posix.system.getpid();
         resetInheritedScope(pid);
         if (scope_depth == 0) {
             scope_pid = pid;
@@ -83,7 +84,7 @@ pub const Signals = struct {
     }
 
     pub fn deinit(self: Signals) void {
-        if (self.owner != (if (@import("builtin").os.tag == .linux) std.os.linux.getpid() else std.c.getpid()) or scope_pid != self.owner or scope_depth == 0) return;
+        if (self.owner != posix.system.getpid() or scope_pid != self.owner or scope_depth == 0) return;
         scope_depth -= 1;
         if (scope_depth != 0) return;
         // Restore dispositions before closing the handler's write descriptor.
@@ -320,10 +321,8 @@ pub fn supervise(ctx: api.Ctx, argv: []const []const u8, path: []const u8) !u8 {
     const signals = Signals.init();
     defer signals.deinit();
     if (wakeFd() < 0) return error.WakeUnavailable;
-    if (@import("builtin").os.tag == .linux) {
-        const raw = std.os.linux.setsid();
-        if (@as(isize, @bitCast(raw)) < 0) return error.DetachFailed;
-    } else if (std.c.setsid() < 0) return error.DetachFailed;
+    const session_result = posix.system.setsid();
+    if (posix.errno(session_result) != .SUCCESS) return error.DetachFailed;
     const spawned = blk: {
         defaultPipeSignal();
         defer ignorePipeSignal();
@@ -339,8 +338,7 @@ pub fn supervise(ctx: api.Ctx, argv: []const []const u8, path: []const u8) !u8 {
     var child = try spawned;
     const pid = child.id.?;
     var keep = false;
-    var reaped = false;
-    defer if (!keep) stopGroup(ctx.io, pid, !reaped);
+    defer if (!keep) stopGroup(ctx.io, pid, child.id != null);
     defer if (child.stdin) |input| input.close(ctx.io);
     // A fresh, exclusively written pipe holds the complete bounded endpoint.
     const endpoint = try std.fmt.allocPrint(ctx.arena, "{s}\n", .{path});
@@ -350,48 +348,56 @@ pub fn supervise(ctx: api.Ctx, argv: []const []const u8, path: []const u8) !u8 {
     try ctx.out.writeByte('1');
     try ctx.out.flush();
 
-    var storage: [2]std.Io.Operation.Storage = undefined;
-    var batch = std.Io.Batch.init(&storage);
-    defer batch.cancel(ctx.io);
+    const Event = union(enum) {
+        child: std.process.Child.WaitError!std.process.Child.Term,
+        control: anyerror!bool,
+        interrupt: anyerror!void,
+    };
+    var storage: [3]Event = undefined;
+    var tasks = std.Io.Select(Event).init(ctx.io, &storage);
+    // Child identity is inspected only after its sole wait task has joined.
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.child, @import("exchange.zig").wait, .{ ctx.io, &child });
+    try tasks.concurrent(.control, startupControl, .{ctx.io});
+    try tasks.concurrent(.interrupt, awaitInterrupt, .{ctx.io});
+    const released = switch (try tasks.await()) {
+        .child => |result| {
+            _ = result catch return error.WaitFailed;
+            return 1;
+        },
+        .interrupt => |result| {
+            try result;
+            return error.Interrupted;
+        },
+        .control => |result| result catch return 1,
+    };
+    // A reap or real wait failure that races the release is not a handoff.
+    // Canceling the wait retains the unreaped child's identity for cleanup.
+    var wait_failed = false;
+    while (tasks.cancel()) |completion| switch (completion) {
+        .child => |result| {
+            if (result) |_| {} else |err| {
+                if (err != error.Canceled) wait_failed = true;
+            }
+        },
+        .interrupt => |result| result catch |err| {
+            if (err != error.Canceled) return err;
+        },
+        .control => unreachable,
+    };
+    if (wait_failed) return error.WaitFailed;
+    try check();
+    keep = released and child.id != null;
+    return if (keep) 0 else 1;
+}
+
+fn startupControl(io: std.Io) !bool {
     var action: [1]u8 = undefined;
-    const vectors = [1][]u8{&action};
-    batch.addAt(0, .{ .file_read_streaming = .{ .file = .stdin(), .data = &vectors } });
-    var wake_vectors: [1][]u8 = undefined;
-    var wake_byte: [1]u8 = undefined;
-    if (!addWake(&batch, 1, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
-    while (true) {
-        try check();
-        // SIGCHLD wakes the batch; only this supervisor reaps its direct child.
-        var status: c_int = 0;
-        if (@import("builtin").os.tag == .linux) {
-            const raw = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
-            const result: isize = @bitCast(raw);
-            if (result == pid) {
-                reaped = true;
-                return 1;
-            }
-            if (result < 0 and std.os.linux.errno(raw) != .INTR) return error.WaitFailed;
-        } else {
-            const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-            if (result == pid) {
-                reaped = true;
-                return 1;
-            }
-            if (result < 0 and std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
-        }
-        try batch.awaitConcurrent(ctx.io, .none);
-        try check();
-        while (batch.next()) |completion| {
-            if (completion.index == 1) {
-                try consumeWake();
-                if (!addWake(&batch, 1, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
-                continue;
-            }
-            const n = completion.result.file_read_streaming catch return 1;
-            keep = n == 1 and action[0] == 'r';
-            return if (keep) 0 else 1;
-        }
-    }
+    const n = std.Io.File.stdin().readStreaming(io, &.{&action}) catch |err| switch (err) {
+        error.EndOfStream => return false,
+        else => return err,
+    };
+    return n == 1 and action[0] == 'r';
 }
 
 test "saturated wake pipe preserves errno and interruption state" {
@@ -411,12 +417,12 @@ test "saturated wake pipe preserves errno and interruption state" {
         }
         onSignal(.INT);
     } else {
-        while (std.c.write(wake_pipe[1], &bytes, bytes.len) > 0) {}
+        while (posix.system.write(wake_pipe[1], &bytes, bytes.len) > 0) {}
         // Fill any remaining capacity down to one byte.
-        while (std.c.write(wake_pipe[1], &bytes, 1) > 0) {}
-        std.c._errno().* = 22;
+        while (posix.system.write(wake_pipe[1], &bytes, 1) > 0) {}
+        posix.system._errno().* = 22;
         onSignal(.INT);
-        try std.testing.expectEqual(@as(c_int, 22), std.c._errno().*);
+        try std.testing.expectEqual(@as(c_int, 22), posix.system._errno().*);
     }
     try std.testing.expectError(error.Interrupted, check());
     drainWake();

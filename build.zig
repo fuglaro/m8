@@ -105,6 +105,7 @@ pub fn build(b: *std.Build) void {
     }) });
     const io_options = b.addOptions();
     io_options.addOptionPath("fixture", fixture.getEmittedBin());
+    io_options.addOption([]const u8, "openssl", b.option([]const u8, "test-openssl", "OpenSSL s_server executable for live TLS tests") orelse "openssl");
     io_tests.root_module.addOptions("test_options", io_options);
     const run_io_tests = b.addRunArtifact(io_tests);
     b.step("test-mcp-io", "Run stdlib-only concurrent MCP I/O contracts").dependOn(&run_io_tests.step);
@@ -117,6 +118,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     live_io_tests.root_module.addOptions("test_options", io_options);
+    live_io_tests.root_module.addAnonymousImport("tls_assets", .{
+        .root_source_file = b.path("tests/fixtures/tls/assets.zig"),
+    });
     // The live contracts test cancellation itself. A process-level deadline
     // must remain effective even when an in-task cancel/join proof wedges.
     const live_runner = b.addExecutable(.{ .name = "mcp-live-test-runner", .root_module = b.createModule(.{
@@ -126,7 +130,7 @@ pub fn build(b: *std.Build) void {
     }) });
     const run_live = b.addRunArtifact(live_runner);
     run_live.addArtifactArg(live_io_tests);
-    b.step("test-mcp-live", "Run bounded live stdlib I/O contracts (requires Unix and loopback sockets)").dependOn(&run_live.step);
+    b.step("test-mcp-live", "Run bounded live I/O contracts (requires Unix/loopback sockets and openssl s_server)").dependOn(&run_live.step);
     const live_compile_step = b.step("test-mcp-live-compile", "Compile live stdlib I/O contracts without running");
     live_compile_step.dependOn(&live_io_tests.step);
     live_compile_step.dependOn(&live_runner.step);
