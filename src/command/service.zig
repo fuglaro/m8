@@ -23,10 +23,7 @@ pub const command: api.Command = .{
     .help = help,
 };
 
-const SockAddrUn = std.c.sockaddr.un;
-
-const af_unix = std.c.AF.UNIX;
-const sock_stream = std.c.SOCK.STREAM;
+const SockAddrUn = std.posix.sockaddr.un;
 const path_capacity: usize = @typeInfo(@FieldType(SockAddrUn, "path")).array.len;
 /// Validate a single filesystem component (service name or instance).
 pub fn validComponent(value: []const u8) bool {
@@ -47,26 +44,9 @@ pub fn socketPath(allocator: std.mem.Allocator, mob_dir: []const u8, name: []con
     return path;
 }
 
-fn socketAddressLength(path: []const u8) u32 {
-    // Darwin's SUN_LEN macro excludes the terminating NUL; Linux's pathname
-    // sockaddr length convention includes it.
-    const terminator: usize = if (builtin.os.tag == .macos) 0 else 1;
-    return @intCast(@offsetOf(SockAddrUn, "path") + path.len + terminator);
-}
-
 fn validateSocketPath(path: []const u8) !void {
     if (path.len == 0 or path.len >= path_capacity) return error.SocketPathTooLong;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidSocketPath;
-}
-
-fn address(path: []const u8) !SockAddrUn {
-    try validateSocketPath(path);
-    var addr: SockAddrUn = undefined;
-    addr.family = @intCast(af_unix);
-    if (builtin.os.tag == .macos) addr.len = @intCast(socketAddressLength(path));
-    @memset(&addr.path, 0);
-    @memcpy(addr.path[0..path.len], path);
-    return addr;
 }
 
 /// A listener keeps its filesystem identity alive until guarded cleanup runs.
@@ -97,14 +77,14 @@ pub fn listenRestricted(io: std.Io, allocator: std.mem.Allocator, path: []const 
             const linux = std.os.linux;
             const old_mask = linux.syscall1(.umask, 0o077);
             defer _ = linux.syscall1(.umask, old_mask);
-            break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
+            break :blk addr.listen(io, .{}) catch |err| {
                 if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
                 return err;
             };
         }
         const old_mask = std.posix.system.umask(0o077);
         defer _ = std.posix.system.umask(old_mask);
-        break :blk addr.listen(io, .{ .kernel_backlog = 64 }) catch |err| {
+        break :blk addr.listen(io, .{}) catch |err| {
             if (err == error.PermissionDenied or err == error.AccessDenied) return error.SocketsUnavailable;
             return err;
         };
@@ -166,91 +146,47 @@ pub const Endpoint = struct {
     }
 };
 
-/// Connect with a bounded, interruptible readiness wait. The returned socket
-/// is blocking and close-on-exec; the caller owns it until relay or close.
+/// Connect before the existing one-second deadline or interruption. The returned
+/// socket is blocking and close-on-exec; the caller owns it until relay or close.
 pub fn connectSocket(io: std.Io, path: []const u8) !c_int {
-    const addr = try address(path);
-    const linux = std.os.linux;
-    const is_linux = builtin.os.tag == .linux;
-    const fd: c_int = if (is_linux) blk: {
-        const result = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-        if (linux.errno(result) != .SUCCESS) return error.SocketFailed;
-        break :blk @intCast(result);
-    } else std.c.socket(af_unix, sock_stream, 0);
-    if (fd < 0) return error.SocketFailed;
-    errdefer std.Io.Threaded.closeFd(fd);
-    var flags: c_int = 0;
-    if (!is_linux) {
-        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.SocketFailed;
-        flags = std.c.fcntl(fd, std.c.F.GETFL);
-        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
-        if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) != 0) return error.FcntlFailed;
-    }
-    defer if (!is_linux) {
-        _ = std.c.fcntl(fd, std.c.F.SETFL, flags);
-    };
-    var connect_errno: std.posix.E = .SUCCESS;
-    const connect_result = if (is_linux) linux.connect(fd, @ptrCast(&addr), socketAddressLength(path)) else @as(usize, @bitCast(@as(isize, std.c.connect(fd, @ptrCast(&addr), socketAddressLength(path)))));
-    if (is_linux) {
-        connect_errno = linux.errno(connect_result);
-    } else if (connect_result != 0) {
-        connect_errno = std.c.errno(@as(c_int, -1));
-    }
-    if (connect_errno != .SUCCESS) {
-        switch (connect_errno) {
-            .NOENT, .CONNREFUSED => return error.ConnectFailed,
-            .ACCES, .PERM => return error.PermissionDenied,
-            .AGAIN => return error.ServiceBusy,
-            .INPROGRESS => {
-                const signals = process.Signals.init();
-                defer signals.deinit();
-                if (process.wakeFd() < 0) return error.WakeUnavailable;
-                const deadline = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
-                var fds = [_]std.posix.pollfd{
-                    .{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 },
-                    .{ .fd = process.wakeFd(), .events = std.c.POLL.IN, .revents = 0 },
-                };
-                while (true) {
-                    try process.check();
-                    const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
-                    if (remaining <= 0) return error.ServiceBusy;
-                    const timeout: c_int = @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
-                    _ = std.posix.poll(&fds, timeout) catch |err| {
-                        if (err == error.Interrupted) {
-                            try process.check();
-                            continue;
-                        }
-                        return error.PollFailed;
-                    };
-                    if (fds[1].revents != 0) try process.consumeWake();
-                    try process.check();
-                    if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.ServiceBusy;
-                    if (fds[0].revents == 0) continue;
-                    var socket_error: c_int = 0;
-                    var len: u32 = @sizeOf(c_int);
-                    const level = std.c.SOL.SOCKET;
-                    const option = std.c.SO.ERROR;
-                    if (is_linux) {
-                        const result = linux.getsockopt(fd, level, option, @ptrCast(&socket_error), &len);
-                        if (linux.errno(result) != .SUCCESS) return error.ConnectProbeFailed;
-                    } else if (std.c.getsockopt(fd, level, option, &socket_error, &len) != 0) return error.ConnectProbeFailed;
-                    if (socket_error == 0) {
-                        if (is_linux and linux.errno(linux.fcntl(fd, linux.F.SETFL, 0)) != .SUCCESS) return error.FcntlFailed;
-                        return fd;
-                    }
-                    if (socket_error == @backingInt(std.c.E.CONNREFUSED) or socket_error == @backingInt(std.c.E.NOENT)) return error.ConnectFailed;
-                    return error.ConnectProbeFailed;
-                }
+    try validateSocketPath(path);
+    const addr = try std.Io.net.UnixAddress.init(path);
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    try process.check();
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(1), .clock = .awake });
+    const stream = connected: {
+        const Event = union(enum) { stream: anyerror!std.Io.net.Stream, interrupt: anyerror!void };
+        var storage: [2]Event = undefined;
+        var tasks = std.Io.Select(Event).init(io, &storage);
+        // An interrupt can win after connect has already acquired its socket.
+        // Join before returning and close any unclaimed successful completion.
+        defer while (tasks.cancel()) |completion| switch (completion) {
+            .stream => |result| if (result) |late| late.close(io) else |_| {},
+            .interrupt => {},
+        };
+        try tasks.concurrent(.stream, connection.connect, .{ io, addr, deadline });
+        try tasks.concurrent(.interrupt, process.awaitInterrupt, .{io});
+        break :connected switch (try tasks.await()) {
+            .stream => |result| result catch |err| switch (err) {
+                error.FileNotFound, error.ConnectionRefused => return error.ConnectFailed,
+                error.Timeout, error.WouldBlock => return error.ServiceBusy,
+                error.AccessDenied, error.PermissionDenied => return error.PermissionDenied,
+                else => return err,
             },
-            else => return error.ConnectProbeFailed,
-        }
-    }
-    if (is_linux and linux.errno(linux.fcntl(fd, linux.F.SETFL, 0)) != .SUCCESS) return error.FcntlFailed;
-    return fd;
+            .interrupt => |result| {
+                try result;
+                return error.Interrupted;
+            },
+        };
+    };
+    errdefer stream.close(io);
+    try process.check();
+    return stream.socket.handle;
 }
 
 /// Takes ownership of the connected socket; input/output remain borrowed.
-/// The native connector hands off a blocking socket. Like UnixAddress.connect,
+/// The connector hands off a blocking socket. Like UnixAddress.connect,
 /// the stdlib stream carries a placeholder IP address for its Unix handle.
 pub fn relayFd(io: std.Io, fd: c_int, input_fd: c_int, output_fd: c_int) !void {
     const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
@@ -1076,4 +1012,91 @@ test "restricted listener is private at bind and restores creation mask on succe
     const remaining = try metadata(std.posix.AT.FDCWD, listener.endpoint.path.ptr);
     try std.testing.expectEqual(created.dev, remaining.dev);
     try std.testing.expectEqual(created.ino, remaining.ino);
+}
+
+test "typed service connect preserves absent busy permission and unrelated failures" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Failure = struct {
+        var value: std.Io.net.UnixAddress.ConnectError = error.FileNotFound;
+        fn connect(_: ?*anyopaque, _: *const std.Io.net.UnixAddress) std.Io.net.UnixAddress.ConnectError!std.Io.net.Socket.Handle {
+            return value;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.netConnectUnix = Failure.connect;
+    const observed_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const Case = struct { source: std.Io.net.UnixAddress.ConnectError, result: anyerror };
+    for ([_]Case{
+        .{ .source = error.FileNotFound, .result = error.ConnectFailed },
+        .{ .source = error.ConnectionRefused, .result = error.ConnectFailed },
+        .{ .source = error.WouldBlock, .result = error.ServiceBusy },
+        .{ .source = error.AccessDenied, .result = error.PermissionDenied },
+        .{ .source = error.PermissionDenied, .result = error.PermissionDenied },
+        .{ .source = error.NotDir, .result = error.NotDir },
+        .{ .source = error.SystemResources, .result = error.SystemResources },
+        .{ .source = error.Canceled, .result = error.Canceled },
+    }) |case| {
+        Failure.value = case.source;
+        try std.testing.expectError(case.result, connectSocket(observed_io, "/unused"));
+    }
+}
+
+test "typed service connect joins and closes late streams on deadline and interruption" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "socket" });
+    defer std.testing.allocator.free(path);
+    const addr = try std.Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const Late = struct {
+        var original: std.Io = undefined;
+        var ready: std.Io.Queue(u8) = undefined;
+        var closed: std.atomic.Value(usize) = .init(0);
+        fn connect(userdata: ?*anyopaque, address_: *const std.Io.net.UnixAddress) std.Io.net.UnixAddress.ConnectError!std.Io.net.Socket.Handle {
+            const handle = try original.vtable.netConnectUnix(userdata, address_);
+            // Return a real acquired socket only after cancellation, simulating
+            // a successful syscall that races its caller's deadline/interrupt.
+            ready.putOneUncancelable(original, 1) catch unreachable;
+            original.sleep(.fromSeconds(30), .awake) catch |err| switch (err) {
+                error.Canceled => return handle,
+            };
+            std.Io.Threaded.closeFd(handle);
+            return error.Unexpected;
+        }
+        fn close(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
+            _ = closed.fetchAdd(sockets.len, .seq_cst);
+            original.vtable.netClose(userdata, sockets);
+        }
+    };
+    var ready_storage: [1]u8 = undefined;
+    Late.original = io;
+    Late.ready = .init(&ready_storage);
+    Late.closed = .init(0);
+    var vtable = io.vtable.*;
+    vtable.netConnectUnix = Late.connect;
+    vtable.netClose = Late.close;
+    const observed_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const signals = process.Signals.init();
+    defer signals.deinit();
+    for ([_]bool{ false, true }, 1..) |interrupt, expected_closed| {
+        var task = try io.concurrent(connectSocket, .{ observed_io, path });
+        defer if (task.cancel(io)) |fd| std.Io.Threaded.closeFd(fd) else |_| {};
+        _ = try Late.ready.getOne(io);
+        if (interrupt) try std.posix.kill(std.posix.system.getpid(), .INT);
+        try std.testing.expectError(if (interrupt) error.Interrupted else error.ServiceBusy, task.await(io));
+        try std.testing.expectEqual(expected_closed, Late.closed.load(.seq_cst));
+        const peer = try server.accept(io);
+        defer peer.close(io);
+        var byte: [1]u8 = undefined;
+        var vectors: [1][]u8 = .{&byte};
+        try std.testing.expectEqual(@as(usize, 0), try peer.read(io, &vectors));
+    }
 }

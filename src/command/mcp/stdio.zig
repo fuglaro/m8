@@ -3,7 +3,6 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const broker = @import("broker.zig");
 const service = @import("../service.zig");
-const Disconnect = @import("disconnect.zig").Watcher;
 const process = @import("../service/process.zig");
 
 const frame_limit = 64 * 1024 * 1024;
@@ -12,9 +11,6 @@ const client_limit = 64;
 const PollFd = std.posix.pollfd;
 const is_linux = @import("builtin").os.tag == .linux;
 const poll_in: i16 = std.posix.POLL.IN;
-const poll_out: i16 = std.posix.POLL.OUT;
-const poll_err: i16 = std.posix.POLL.ERR;
-const poll_hup: i16 = std.posix.POLL.HUP;
 const o_nonblock: c_int = if (is_linux) @bitCast(std.os.linux.O{ .NONBLOCK = true }) else @bitCast(std.c.O{ .NONBLOCK = true });
 const fd_cloexec: c_int = if (is_linux) @intCast(std.os.linux.FD_CLOEXEC) else @intCast(std.c.FD_CLOEXEC);
 fn configureClient(fd: c_int) !void {
@@ -54,6 +50,12 @@ const Client = struct {
     received: usize = 0,
     eof: bool = false,
     close_after_output: bool = false,
+    generation: u64 = 0,
+    read_chunk: [8192]u8 = undefined,
+    read_running: bool = false,
+    write_running: bool = false,
+    write_inflight: usize = 0,
+    retiring: bool = false,
 
     fn allocator(self: *Client) std.mem.Allocator {
         return if (self.arena) |*a| a.allocator() else std.heap.page_allocator;
@@ -73,10 +75,10 @@ const Client = struct {
     }
 };
 
-// Initialization writes have a single writer to the spawned server's stdin.
+// Initialization writes finish before the single upstream session writer starts.
 fn writePipe(io: std.Io, fd: c_int, bytes: []const u8) !void {
-    var streams = [_]@import("../service/pump.zig").Stream{.{ .source = .{ .bytes = bytes }, .sink = fd, .pipe_sink = true }};
-    try @import("../service/pump.zig").run(io, &streams);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    try file.writeStreamingAll(io, bytes);
 }
 fn json(a: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value, .{});
@@ -131,6 +133,7 @@ fn routeClientLine(ctx: api.Ctx, c: *Client, line: []const u8, next_id: *i64, up
             if (cancelled != null and equal(ctxv.arena, cancelled.?, pending.original_id)) {
                 const cancel = try std.fmt.allocPrint(ctxv.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{pending.wrapped_id});
                 try queueControl(std.heap.page_allocator, upstream_queue, cancel);
+                c.pending = null;
                 return true;
             }
         }
@@ -186,20 +189,27 @@ fn readClient(ctx: api.Ctx, client: *Client, next_id: *i64, upstream_queue: *std
     return if (n == 0) .eof else .active;
 }
 
+const InitRead = union(enum) { read: anyerror!usize, interrupted: anyerror!void };
+
+fn initializationRead(io: std.Io, fd: c_int, buffer: []u8) anyerror!usize {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return file.readStreaming(io, &.{buffer});
+}
+
+fn readInitializationOrInterrupt(io: std.Io, fd: c_int, buffer: []u8) !InitRead {
+    var storage: [2]InitRead = undefined;
+    var tasks = std.Io.Select(InitRead).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.read, initializationRead, .{ io, fd, buffer });
+    try tasks.concurrent(.interrupted, process.awaitInterrupt, .{io});
+    return tasks.await();
+}
+
 fn frameInit(ctx: api.Ctx, upstream_stdout: c_int, upstream_stdin: c_int, buffer: *std.ArrayList(u8)) !std.json.Value {
     const signals = process.Signals.init();
     defer signals.deinit();
     if (process.wakeFd() < 0) return error.WakeUnavailable;
     var chunk: [4096]u8 = undefined;
-    const vectors = [1][]u8{&chunk};
-    var storage: [2]std.Io.Operation.Storage = undefined;
-    var batch = std.Io.Batch.init(&storage);
-    var wake_byte: [1]u8 = undefined;
-    var wake_vectors: [1][]u8 = undefined;
-    if (!process.addWake(&batch, 1, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
-    // The caller owns the pipe; settle its operation before the read buffer
-    // expires or upstream teardown can close/reuse the descriptor.
-    defer batch.cancel(ctx.io);
     while (true) {
         try process.check();
         if (std.mem.indexOfScalar(u8, buffer.items, '\n')) |at| {
@@ -235,31 +245,23 @@ fn frameInit(ctx: api.Ctx, upstream_stdout: c_int, upstream_stdin: c_int, buffer
             }
             return broker.validEnvelope(ctx.arena, line);
         }
-        batch.addAt(0, .{ .file_read_streaming = .{
-            .file = .{ .handle = upstream_stdout, .flags = .{ .nonblocking = false } },
-            .data = &vectors,
-        } });
-        while (true) {
-            try process.check();
-            try batch.awaitConcurrent(ctx.io, .none);
-            // Check before accepting a completion too: an interrupt must not
-            // masquerade as a closed/invalid upstream initialization response.
-            try process.check();
-            const completion = batch.next() orelse continue;
-            if (completion.index == 1) {
-                _ = completion.result.file_read_streaming catch 0;
-                try process.consumeWake();
-                if (!process.addWake(&batch, 1, &wake_vectors, &wake_byte)) return error.WakeUnavailable;
-                continue;
-            }
-            const n = completion.result.file_read_streaming catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => return error.UpstreamClosedDuringInitialize,
-            };
-            if (n == 0) return error.UpstreamClosedDuringInitialize;
-            if (n > frame_limit -| buffer.items.len) return error.FrameLimit;
-            try buffer.appendSlice(std.heap.page_allocator, chunk[0..n]);
-            break;
+        const completion = try readInitializationOrInterrupt(ctx.io, upstream_stdout, &chunk);
+        // An interrupt must not masquerade as a closed/invalid initialization response.
+        try process.check();
+        switch (completion) {
+            .interrupted => |result| {
+                result catch |err| return err;
+                unreachable;
+            },
+            .read => |result| {
+                const n = result catch |err| switch (err) {
+                    error.WouldBlock => continue,
+                    else => return error.UpstreamClosedDuringInitialize,
+                };
+                if (n == 0) return error.UpstreamClosedDuringInitialize;
+                if (n > frame_limit -| buffer.items.len) return error.FrameLimit;
+                try buffer.appendSlice(std.heap.page_allocator, chunk[0..n]);
+            },
         }
     }
 }
@@ -280,7 +282,7 @@ fn initializeSession(ctx: api.Ctx, upstream_stdout: c_int, upstream_stdin: c_int
     return init_result;
 }
 
-fn adoptClientConfigured(clients: []Client, fd: c_int, configured: bool) !void {
+fn adoptClientConfigured(clients: []Client, fd: c_int, comptime configured: bool) !void {
     errdefer std.Io.Threaded.closeFd(fd);
     for (clients) |*slot| if (slot.fd < 0) {
         if (!configured) try configureClient(fd);
@@ -301,13 +303,6 @@ fn releaseClient(client: *Client) void {
     if (client.fd >= 0) std.Io.Threaded.closeFd(client.fd);
     if (client.arena) |*arena| arena.deinit();
     client.* = .{};
-}
-fn disconnectClient(client: *Client, upstream_pending: *std.ArrayList(u8)) !void {
-    if (client.pending) |pending| {
-        const cancel = try std.fmt.allocPrint(client.allocator(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"caller disconnected\"}}}}", .{pending.wrapped_id});
-        try queueControl(std.heap.page_allocator, upstream_pending, cancel);
-    }
-    releaseClient(client);
 }
 const WriteOutcome = union(enum) { written: usize, would_block, interrupted, failed };
 fn writeClientSocket(fd: c_int, bytes: []const u8) WriteOutcome {
@@ -360,8 +355,6 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
     if (endpoint_path.len == 0 or std.mem.indexOfAny(u8, endpoint_path, "\r\n") != null) return error.InvalidSocketEndpoint;
     var owned_listener = try service.listenRestricted(ctx.io, ctx.arena, endpoint_path);
     defer owned_listener.deinit(ctx.io);
-    const listener = owned_listener.server.socket.handle;
-    try setNonblocking(listener);
     var child = try std.process.spawn(ctx.io, .{
         .argv = argv[sep + 1 ..],
         .pgid = 0,
@@ -396,146 +389,155 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
     var upstream_buffer: std.ArrayList(u8) = .empty;
     defer upstream_buffer.deinit(std.heap.page_allocator);
     const init_result = try initializeSession(ctx, out_fd, in_fd, &upstream_buffer);
-    try setNonblocking(in_fd);
-    try setNonblocking(out_fd);
     var clients: [client_limit]Client = @splat(.{});
     defer for (&clients) |*c| releaseClient(c);
-    return sessionLoop(ctx, listener, in_fd, out_fd, init_result, &upstream_buffer, &clients);
+    return taskSessionLoop(ctx, &owned_listener.server, in_fd, out_fd, init_result, &upstream_buffer, &clients);
 }
 
-// Owns readiness/state transitions; callers retain descriptors and fixed client slots.
-// A negative listener permits preaccepted clients without a second test loop.
-fn sessionLoop(ctx: api.Ctx, listener: c_int, in_fd: c_int, out_fd: c_int, init_result: std.json.Value, upstream_buffer: *std.ArrayList(u8), clients: []Client) !u8 {
+const OwnerRead = struct { slot: usize, generation: u64, result: anyerror!usize };
+const OwnerWrite = struct { slot: usize, generation: u64, bytes: []u8, result: anyerror!void };
+const UpstreamWrite = struct { bytes: []u8, result: anyerror!void };
+const PeerClosed = struct { slot: usize, generation: u64 };
+const OwnerCompletion = union(enum) {
+    accept: anyerror!std.Io.net.Stream,
+    upstream_read: anyerror!usize,
+    upstream_write: UpstreamWrite,
+    client_read: OwnerRead,
+    client_write: OwnerWrite,
+    interrupted: anyerror!void,
+    peer_closed: anyerror!PeerClosed,
+};
+
+fn watchPeer(io: std.Io, fd: c_int, slot: usize, generation: u64, events: *std.Io.Queue(PeerClosed)) std.Io.Cancelable!void {
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = undefined } } };
+    @import("../service/connection.zig").waitForFullClose(io, stream) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+    };
+    events.putOne(io, .{ .slot = slot, .generation = generation }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => {},
+    };
+}
+fn waitPeer(io: std.Io, events: *std.Io.Queue(PeerClosed)) !PeerClosed {
+    return events.getOne(io);
+}
+
+fn ownerAccept(server: *std.Io.net.Server, io: std.Io) anyerror!std.Io.net.Stream {
+    return server.accept(io);
+}
+fn ownerRead(io: std.Io, fd: c_int, buffer: []u8) anyerror!usize {
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return file.readStreaming(io, &.{buffer});
+}
+fn ownerClientRead(io: std.Io, fd: c_int, slot: usize, generation: u64, buffer: []u8) OwnerRead {
+    const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = undefined } } };
+    var vectors = [1][]u8{buffer};
+    return .{ .slot = slot, .generation = generation, .result = stream.read(io, &vectors) };
+}
+fn ownerWritePipe(io: std.Io, fd: c_int, bytes: []u8) UpstreamWrite {
+    const result = writePipe(io, fd, bytes);
+    return .{ .bytes = bytes, .result = result };
+}
+fn retireOwnerClient(io: std.Io, client: *Client, upstream_pending: *std.ArrayList(u8), cancel_pending: bool) !void {
+    if (cancel_pending) {
+        if (client.pending) |pending| {
+            const cancel = try std.fmt.allocPrint(client.allocator(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"caller disconnected\"}}}}", .{pending.wrapped_id});
+            try queueControl(std.heap.page_allocator, upstream_pending, cancel);
+            client.pending = null;
+        }
+    }
+    client.eof = true;
+    client.close_after_output = true;
+    client.retiring = true;
+    client.output.clearRetainingCapacity();
+    client.output_offset = 0;
+    if (client.read_running or client.write_running) {
+        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = client.fd, .address = .{ .ip4 = undefined } } };
+        stream.shutdown(io, .both) catch {};
+    } else releaseClient(client);
+}
+
+fn ownerWriteClient(io: std.Io, fd: c_int, slot: usize, generation: u64, bytes: []u8) OwnerWrite {
+    var writer_buffer: [4096]u8 = undefined;
+    var writer = (std.Io.net.Stream{ .socket = .{ .handle = fd, .address = .{ .ip4 = undefined } } }).writer(io, &writer_buffer);
+    writer.interface.writeAll(bytes) catch |err| return .{ .slot = slot, .generation = generation, .bytes = bytes, .result = writer.err orelse err };
+    const flushed: anyerror!void = writer.interface.flush() catch |err| (writer.err orelse err);
+    return .{ .slot = slot, .generation = generation, .bytes = bytes, .result = flushed };
+}
+
+// One coordinator owns every protocol identity and schedules typed operations.
+// Each socket has at most one read and one write in flight; upstream writes are
+// snapshots drained by one serialized task at a time.
+fn stopOwner(ctx: api.Ctx, clients: []Client, tasks: *std.Io.Select(OwnerCompletion), groups: []std.Io.Group, watching: []bool, message: []const u8) !void {
+    for (groups, 0..) |*group, i| if (watching[i]) {
+        group.cancel(ctx.io);
+        watching[i] = false;
+    };
+    while (tasks.cancel()) |completion| switch (completion) {
+        .accept => |result| if (result) |stream| stream.close(ctx.io) else |_| {},
+        .upstream_write => |write| std.heap.page_allocator.free(write.bytes),
+        .client_write => |write| std.heap.page_allocator.free(write.bytes),
+        else => {},
+    };
+    for (clients) |client| if (client.fd >= 0) setNonblocking(client.fd) catch {};
+    try failPending(ctx, clients, message);
+}
+
+fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_fd: c_int, init_result: std.json.Value, upstream_buffer: *std.ArrayList(u8), clients: []Client) !u8 {
+    const capacity = 2 * client_limit + 6;
+    var peer_storage: [client_limit]PeerClosed = undefined;
+    var peer_events: std.Io.Queue(PeerClosed) = .init(&peer_storage);
+    defer peer_events.close(ctx.io);
+    var peer_groups: [client_limit]std.Io.Group = @splat(.init);
+    var watching: [client_limit]bool = @splat(false);
+    defer for (&peer_groups, 0..) |*group, i| {
+        if (watching[i]) group.cancel(ctx.io);
+    };
+    var storage: [capacity]OwnerCompletion = undefined;
+    var tasks = std.Io.Select(OwnerCompletion).init(ctx.io, &storage);
+    defer while (tasks.cancel()) |completion| switch (completion) {
+        .accept => |result| if (result) |stream| stream.close(ctx.io) else |_| {},
+        .upstream_write => |write| std.heap.page_allocator.free(write.bytes),
+        .client_write => |write| std.heap.page_allocator.free(write.bytes),
+        else => {},
+    };
     var upstream_pending: std.ArrayList(u8) = .empty;
     defer upstream_pending.deinit(std.heap.page_allocator);
-
-    std.debug.assert(clients.len <= client_limit);
-    var poll_fds: [client_limit + 5]PollFd = undefined;
-    const fds = poll_fds[0 .. clients.len + 5];
-    var disconnects = try Disconnect.init();
-    defer disconnects.deinit();
+    var upstream_chunk: [8192]u8 = undefined;
+    var accept_running = false;
+    var upstream_read_running = false;
+    var upstream_write_running = false;
+    var upstream_write_inflight: usize = 0;
     var next_id: i64 = 1;
+    var generation: [client_limit]u64 = @splat(0);
+    std.debug.assert(clients.len <= client_limit);
+
+    if (server) |listener| {
+        try tasks.concurrent(.accept, ownerAccept, .{ listener, ctx.io });
+        accept_running = true;
+    }
+    try tasks.concurrent(.upstream_read, ownerRead, .{ ctx.io, out_fd, &upstream_chunk });
+    upstream_read_running = true;
+    try tasks.concurrent(.interrupted, process.awaitInterrupt, .{ctx.io});
+    try tasks.concurrent(.peer_closed, waitPeer, .{ ctx.io, &peer_events });
+
     while (true) {
-        var queued: usize = upstream_pending.items.len + upstream_buffer.items.len;
+        var queued = upstream_pending.items.len + upstream_buffer.items.len + upstream_write_inflight;
         var arena_capacity: usize = 0;
         for (clients) |c| {
-            queued += c.input.items.len + c.output.items.len - c.output_offset;
+            queued += c.input.items.len + c.output.items.len - c.output_offset + c.write_inflight;
             if (c.arena) |arena| arena_capacity += arena.queryCapacity();
         }
         if (queued > aggregate_limit or arena_capacity > aggregate_limit) return error.QueueLimit;
-        fds[0] = .{ .fd = listener, .events = poll_in, .revents = 0 };
-        fds[1] = .{ .fd = out_fd, .events = poll_in, .revents = 0 };
-        fds[2] = .{ .fd = in_fd, .events = if (upstream_pending.items.len > 0) poll_out else 0, .revents = 0 };
-        for (clients, 0..) |client, i| fds[i + 3] = .{ .fd = if (client.eof and client.output.items.len == client.output_offset) -1 else client.fd, .events = (if (client.fd >= 0 and !client.eof) poll_in else 0) | (if (client.fd >= 0 and (client.output.items.len > client.output_offset or client.close_after_output)) poll_out else 0), .revents = 0 };
-        fds[fds.len - 2] = .{ .fd = process.wakeFd(), .events = poll_in, .revents = 0 };
-        fds[fds.len - 1] = .{ .fd = disconnects.waitableFd(), .events = poll_in, .revents = 0 };
-        // Initialization may have read ahead into a complete server request.
-        // Buffered work is already runnable; do not wait for another fd edge.
-        const polled = std.posix.poll(fds, if (std.mem.indexOfScalar(u8, upstream_buffer.items, '\n') != null) 0 else -1) catch |err| {
-            // Preserve poll's decoded errno before draining the wake descriptor.
-            process.drainWake();
-            if (process.isInterrupted()) {
-                try failPending(ctx, clients, "service is shutting down");
-                return 0;
-            }
-            if (err == error.Interrupted) continue;
-            return error.PollFailed;
-        };
-        _ = polled;
-        process.drainWake();
-        if (process.isInterrupted()) {
-            try failPending(ctx, clients, "service is shutting down");
-            return 0;
-        }
-        var disconnected: [client_limit]c_int = undefined;
-        const disconnected_count = try disconnects.drain(&disconnected);
-        for (disconnected[0..disconnected_count]) |fd| {
-            for (clients) |*client| {
-                if (client.fd != fd) continue;
-                try disconnectClient(client, &upstream_pending);
-                break;
-            }
-        }
-        if ((fds[1].revents & (poll_in | poll_hup | poll_err)) != 0) {
-            var chunk: [8192]u8 = undefined;
-            const n = std.posix.read(out_fd, &chunk) catch |err| switch (err) {
-                error.WouldBlock => continue,
-                else => 0, // Keep terminal read failures on the upstream-exit path.
-            };
-            if (n == 0) {
-                try failPending(ctx, clients, "upstream process exited");
-                try ctx.err.writeAll("mcp stdio: upstream process exited\n");
-                return 1;
-            }
-            if (n > frame_limit -| upstream_buffer.items.len) return error.FrameLimit;
-            try upstream_buffer.appendSlice(std.heap.page_allocator, chunk[0..n]);
-        }
-        if ((fds[2].revents & (poll_hup | poll_err)) != 0) {
-            try failPending(ctx, clients, "upstream input closed");
-            return 1;
-        }
-        if ((fds[2].revents & poll_out) != 0 and upstream_pending.items.len > 0) {
-            const pipe: std.Io.File = .{ .handle = in_fd, .flags = .{ .nonblocking = true } };
-            const n = pipe.writeStreaming(ctx.io, "", &.{upstream_pending.items}, 1) catch |err| switch (err) {
-                error.WouldBlock => 0,
-                else => {
-                    try failPending(ctx, clients, "upstream input failed");
-                    return 1;
-                },
-            };
-            if (n > 0) {
-                const used: usize = n;
-                std.mem.copyForwards(u8, upstream_pending.items[0 .. upstream_pending.items.len - used], upstream_pending.items[used..]);
-                upstream_pending.items.len -= used;
-            }
-        }
-        for (clients, 0..) |*client, i| {
-            if (client.fd < 0) continue;
-            if ((fds[i + 3].revents & poll_out) != 0 and client.output_offset < client.output.items.len) {
-                switch (writeClientSocket(client.fd, client.output.items[client.output_offset..])) {
-                    .written => |n| client.output_offset += n,
-                    .would_block, .interrupted => {},
-                    .failed => {
-                        try disconnectClient(client, &upstream_pending);
-                        continue;
-                    },
-                }
-                if (client.output_offset == client.output.items.len) {
-                    client.output.clearRetainingCapacity();
-                    client.output_offset = 0;
-                    if (client.close_after_output) {
-                        releaseClient(client);
-                        continue;
-                    }
-                }
-            }
-            if ((fds[i + 3].revents & (poll_in | poll_hup | poll_err)) == 0) continue;
-            const state = readClient(ctx, client, &next_id, &upstream_pending, init_result) catch |err| switch (err) {
-                error.ReadFailed, error.FrameLimit => {
-                    try disconnectClient(client, &upstream_pending);
-                    continue;
-                },
-                else => return err,
-            };
-            switch (state) {
-                .eof => {
-                    // Write-half EOF retains a pending call through response delivery.
-                    client.finishInput();
-                    if (client.fd >= 0) try disconnects.add(client.fd);
-                },
-                .cancelled => releaseClient(client),
-                .active => {},
-            }
-        }
-        // Process buffered upstream lines after reading. This routes arbitrarily
-        // reordered responses by private ID, independent of connection order.
+
+        // Initialization can leave complete requests buffered before the first read.
         while (std.mem.indexOfScalar(u8, upstream_buffer.items, '\n')) |at| {
             const line = std.mem.trimEnd(u8, upstream_buffer.items[0..at], "\r");
             if (line.len != 0) {
                 var line_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer line_arena.deinit();
                 const msg = broker.validEnvelope(line_arena.allocator(), line) catch {
-                    try failPending(ctx, clients, "upstream sent invalid JSON-RPC");
+                    try stopOwner(ctx, clients, &tasks, &peer_groups, &watching, "upstream sent invalid JSON-RPC");
                     try ctx.err.writeAll("mcp stdio: upstream sent invalid JSON-RPC\n");
                     return 1;
                 };
@@ -553,13 +555,16 @@ fn sessionLoop(ctx: api.Ctx, listener: c_int, in_fd: c_int, out_fd: c_int, init_
                         try queueControl(std.heap.page_allocator, &upstream_pending, reply);
                     }
                 } else if (get(msg, "id")) |sid| {
-                    if (sid == .integer) for (clients) |*client| {
+                    if (sid == .integer) for (clients, 0..) |*client, i| {
                         const pending = client.pending orelse continue;
                         if (client.fd < 0 or pending.wrapped_id != sid.integer) continue;
+                        if (watching[i]) {
+                            peer_groups[i].cancel(ctx.io);
+                            watching[i] = false;
+                        }
                         var restored = msg.object;
                         try restored.put(line_arena.allocator(), "id", pending.original_id);
-                        const out = try json(line_arena.allocator(), .{ .object = restored });
-                        try client.finishResponse(out);
+                        try client.finishResponse(try json(line_arena.allocator(), .{ .object = restored }));
                         break;
                     };
                 }
@@ -568,20 +573,170 @@ fn sessionLoop(ctx: api.Ctx, listener: c_int, in_fd: c_int, out_fd: c_int, init_
             std.mem.copyForwards(u8, upstream_buffer.items[0..remaining], upstream_buffer.items[at + 1 ..]);
             upstream_buffer.items.len = remaining;
         }
-        // Reuse released slots only after consuming this turn's readiness.
-        // Otherwise old poll flags can be applied to a replacement client.
-        if ((fds[0].revents & poll_in) != 0) {
-            // Keep this readiness-driven accept until interruption is wired to
-            // Io cancellation: Threaded's blocking Server.accept retries EINTR
-            // without observing process.isInterrupted().
-            if (is_linux) {
-                const linux = std.os.linux;
-                const accepted = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
-                if (linux.errno(accepted) == .SUCCESS) adoptClientConfigured(clients, @intCast(accepted), true) catch {};
-            } else {
-                const fd = std.c.accept(listener, null, null);
-                if (fd >= 0) adoptClient(clients, fd) catch {};
+
+        if (!upstream_write_running and upstream_pending.items.len != 0) {
+            if (queued + upstream_pending.items.len > aggregate_limit) return error.QueueLimit;
+            const bytes = try std.heap.page_allocator.dupe(u8, upstream_pending.items);
+            tasks.concurrent(.upstream_write, ownerWritePipe, .{ ctx.io, in_fd, bytes }) catch |err| {
+                std.heap.page_allocator.free(bytes);
+                return err;
+            };
+            upstream_write_inflight = bytes.len;
+            queued += bytes.len;
+            upstream_write_running = true;
+        }
+        for (clients, 0..) |*client, i| {
+            if (client.fd < 0) continue;
+            if (!client.read_running and !client.eof and !client.close_after_output) {
+                try tasks.concurrent(.client_read, ownerClientRead, .{ ctx.io, client.fd, i, generation[i], &client.read_chunk });
+                client.read_running = true;
             }
+            if (!client.write_running and client.output_offset < client.output.items.len) {
+                const bytes_len = client.output.items.len - client.output_offset;
+                if (queued + bytes_len > aggregate_limit) return error.QueueLimit;
+                const bytes = try std.heap.page_allocator.dupe(u8, client.output.items[client.output_offset..]);
+                tasks.concurrent(.client_write, ownerWriteClient, .{ ctx.io, client.fd, i, generation[i], bytes }) catch |err| {
+                    std.heap.page_allocator.free(bytes);
+                    return err;
+                };
+                client.write_inflight = bytes.len;
+                queued += bytes.len;
+                client.write_running = true;
+            }
+        }
+        if (!accept_running) if (server) |listener| {
+            try tasks.concurrent(.accept, ownerAccept, .{ listener, ctx.io });
+            accept_running = true;
+        };
+        if (!upstream_read_running) {
+            try tasks.concurrent(.upstream_read, ownerRead, .{ ctx.io, out_fd, &upstream_chunk });
+            upstream_read_running = true;
+        }
+
+        switch (try tasks.await()) {
+            .peer_closed => |result| {
+                const peer = result catch continue;
+                try tasks.concurrent(.peer_closed, waitPeer, .{ ctx.io, &peer_events });
+                if (peer.slot >= clients.len or !watching[peer.slot] or generation[peer.slot] != peer.generation) continue;
+                try peer_groups[peer.slot].await(ctx.io);
+                watching[peer.slot] = false;
+                const client = &clients[peer.slot];
+                if (client.fd >= 0 and client.pending != null) try retireOwnerClient(ctx.io, client, &upstream_pending, true);
+            },
+            .interrupted => |result| {
+                result catch {};
+                try stopOwner(ctx, clients, &tasks, &peer_groups, &watching, "service is shutting down");
+                return 0;
+            },
+            .accept => |result| {
+                accept_running = false;
+                const stream = result catch |err| switch (err) {
+                    error.Canceled => continue,
+                    else => return err,
+                };
+                const fd: c_int = @intCast(stream.socket.handle);
+                adoptClientConfigured(clients, fd, true) catch continue;
+                for (clients, 0..) |*client, i| if (client.fd == fd) {
+                    generation[i] +%= 1;
+                    client.generation = generation[i];
+                    break;
+                };
+            },
+            .upstream_read => |result| {
+                upstream_read_running = false;
+                const n = result catch |err| switch (err) {
+                    error.Canceled => continue,
+                    else => 0,
+                };
+                if (n == 0) {
+                    try stopOwner(ctx, clients, &tasks, &peer_groups, &watching, "upstream process exited");
+                    try ctx.err.writeAll("mcp stdio: upstream process exited\n");
+                    return 1;
+                }
+                if (n > frame_limit -| upstream_buffer.items.len) return error.FrameLimit;
+                try upstream_buffer.appendSlice(std.heap.page_allocator, upstream_chunk[0..n]);
+            },
+            .upstream_write => |write| {
+                upstream_write_running = false;
+                upstream_write_inflight = 0;
+                defer std.heap.page_allocator.free(write.bytes);
+                write.result catch {
+                    try stopOwner(ctx, clients, &tasks, &peer_groups, &watching, "upstream input failed");
+                    return 1;
+                };
+                const used = write.bytes.len;
+                std.mem.copyForwards(u8, upstream_pending.items[0 .. upstream_pending.items.len - used], upstream_pending.items[used..]);
+                upstream_pending.items.len -= used;
+            },
+            .client_read => |read| {
+                if (read.slot >= clients.len) continue;
+                var client = &clients[read.slot];
+                if (client.fd < 0 or generation[read.slot] != read.generation) continue;
+                client.read_running = false;
+                if (client.retiring) {
+                    if (!client.write_running) releaseClient(client);
+                    continue;
+                }
+                const n = read.result catch {
+                    try retireOwnerClient(ctx.io, client, &upstream_pending, true);
+                    continue;
+                };
+                if (n > frame_limit -| client.input.items.len) {
+                    try retireOwnerClient(ctx.io, client, &upstream_pending, true);
+                    continue;
+                }
+                try client.input.appendSlice(client.allocator(), client.read_chunk[0..n]);
+                while (true) {
+                    const newline = std.mem.indexOfScalar(u8, client.input.items, '\n');
+                    const end = newline orelse if (n == 0 and client.input.items.len != 0) client.input.items.len else break;
+                    const line = std.mem.trimEnd(u8, client.input.items[0..end], "\r");
+                    const cancelled = line.len != 0 and try routeClientLine(ctx, client, line, &next_id, &upstream_pending, init_result);
+                    const consumed = if (newline != null) end + 1 else end;
+                    const remaining = client.input.items.len - consumed;
+                    std.mem.copyForwards(u8, client.input.items[0..remaining], client.input.items[consumed..]);
+                    client.input.items.len = remaining;
+                    if (cancelled) {
+                        try retireOwnerClient(ctx.io, client, &upstream_pending, false);
+                        break;
+                    }
+                }
+                if (client.fd < 0 or client.retiring) continue;
+                if (n == 0) {
+                    client.finishInput();
+                    if (client.fd >= 0 and client.pending != null and !watching[read.slot]) {
+                        try peer_groups[read.slot].concurrent(ctx.io, watchPeer, .{ ctx.io, client.fd, read.slot, read.generation, &peer_events });
+                        watching[read.slot] = true;
+                    }
+                } else if (client.close_after_output and client.output.items.len == client.output_offset and !client.write_running) releaseClient(client);
+            },
+            .client_write => |write| {
+                defer std.heap.page_allocator.free(write.bytes);
+                if (write.slot >= clients.len) continue;
+                var client = &clients[write.slot];
+                if (client.fd < 0 or generation[write.slot] != write.generation) continue;
+                client.write_running = false;
+                client.write_inflight = 0;
+                if (client.retiring) {
+                    if (!client.read_running) releaseClient(client);
+                    continue;
+                }
+                write.result catch {
+                    try retireOwnerClient(ctx.io, client, &upstream_pending, true);
+                    continue;
+                };
+                const consumed = @min(write.bytes.len, client.output.items.len - client.output_offset);
+                client.output_offset += consumed;
+                if (client.output_offset == client.output.items.len) {
+                    client.output.clearRetainingCapacity();
+                    client.output_offset = 0;
+                    if (client.close_after_output) {
+                        if (client.read_running) {
+                            const stream: std.Io.net.Stream = .{ .socket = .{ .handle = client.fd, .address = .{ .ip4 = undefined } } };
+                            stream.shutdown(ctx.io, .recv) catch {};
+                        } else releaseClient(client);
+                    }
+                }
+            },
         }
     }
 }
@@ -589,6 +744,55 @@ fn sessionLoop(ctx: api.Ctx, listener: c_int, in_fd: c_int, out_fd: c_int, init_
 fn writeAll(io: std.Io, fd: c_int, bytes: []const u8) !void {
     var streams = [_]@import("../service/pump.zig").Stream{.{ .source = .{ .bytes = bytes }, .sink = fd }};
     try @import("../service/pump.zig").run(io, &streams);
+}
+
+test "owner retirement joins a stalled socket writer and read before releasing its slot" {
+    var pair: [2]c_int = undefined;
+    try makeFixtureSocketPair(&pair);
+    defer std.Io.Threaded.closeFd(pair[1]);
+    var client: Client = .{
+        .fd = pair[0],
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .pending = .{ .original_id = .{ .integer = 7 }, .wrapped_id = 1 },
+    };
+    defer releaseClient(&client);
+    var upstream_pending: std.ArrayList(u8) = .empty;
+    defer upstream_pending.deinit(std.heap.page_allocator);
+    const bytes = try std.heap.page_allocator.alloc(u8, 16 * 1024 * 1024);
+    @memset(bytes, 'x');
+    client.read_running = true;
+    client.write_running = true;
+    client.write_inflight = bytes.len;
+    var reader_task = try std.testing.io.concurrent(ownerClientRead, .{ std.testing.io, client.fd, 0, 1, &client.read_chunk });
+    defer _ = reader_task.cancel(std.testing.io);
+    var writer_task = std.testing.io.concurrent(ownerWriteClient, .{ std.testing.io, client.fd, 0, 1, bytes }) catch |err| {
+        std.heap.page_allocator.free(bytes);
+        return err;
+    };
+    var writer_joined = false;
+    defer if (!writer_joined) {
+        const result = writer_task.cancel(std.testing.io);
+        std.heap.page_allocator.free(result.bytes);
+    };
+    std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+
+    try retireOwnerClient(std.testing.io, &client, &upstream_pending, true);
+    try std.testing.expect(client.fd >= 0);
+    try std.testing.expect(client.retiring);
+    try std.testing.expect(client.pending == null);
+
+    const read_result = reader_task.cancel(std.testing.io);
+    _ = read_result.result catch {};
+    const write_result = writer_task.cancel(std.testing.io);
+    writer_joined = true;
+    defer std.heap.page_allocator.free(write_result.bytes);
+    _ = write_result.result catch {};
+    client.read_running = false;
+    client.write_running = false;
+    client.write_inflight = 0;
+    releaseClient(&client);
+    try std.testing.expectEqual(@as(c_int, -1), client.fd);
+    try std.testing.expect(std.mem.indexOf(u8, upstream_pending.items, "\"requestId\":1") != null);
 }
 
 fn makeFixtureSocketPair(fds: *[2]c_int) !void {
@@ -724,129 +928,6 @@ test "socketpair write-half close still permits the pending response direction" 
     try std.testing.expectEqual(@as(usize, 8), try std.posix.read(pair[0], &byte)); // response write remains viable after peer EOF
 }
 
-test "stdio broker initializes once and routes concurrent callers by wrapped ID" {
-    var invocation = try @import("../../command_input_test.zig").Invocation.init();
-    defer invocation.deinit();
-    try invocation.env.put("M8_MOB_DIR", "/tmp/mob root");
-    try invocation.env.put("TMPDIR", "/tmp/tool-temp");
-    const endpoint = try std.fmt.allocPrint(invocation.arena.allocator(), "/tmp/mcp-stdio-test-{d}.sock", .{if (is_linux) std.os.linux.getpid() else std.c.getpid()});
-    const endpoint_line = try std.fmt.allocPrint(invocation.arena.allocator(), "{s}\n", .{endpoint});
-    var probe = service.listenRestricted(std.testing.io, invocation.arena.allocator(), endpoint) catch |err| {
-        if (err == error.SocketsUnavailable) return error.SkipZigTest;
-        return err;
-    };
-    probe.deinit(std.testing.io);
-    var reader = std.Io.Reader.fixed(endpoint_line);
-    const script =
-        \\IFS= read -r init
-        \\printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}'
-        \\IFS= read -r initialized
-        \\IFS= read -r one
-        \\IFS= read -r two
-        \\a=$(printf '%s' "$one" | sed -E 's/.*"id":([0-9]+).*/\1/')
-        \\b=$(printf '%s' "$two" | sed -E 's/.*"id":([0-9]+).*/\1/')
-        \\printf '{"jsonrpc":"2.0","id":%s,"result":{"which":2}}\n' "$b"
-        \\printf '{"jsonrpc":"2.0","id":%s,"result":{"which":1}}\n' "$a"
-        \\IFS= read -r three
-        \\IFS= read -r cancellation
-        \\c=$(printf '%s' "$three" | sed -E 's/.*"id":([0-9]+).*/\\1/')
-        \\printf '{"jsonrpc":"2.0","id":%s,"result":{"late":true}}\n' "$c"
-        \\IFS= read -r keepalive
-    ;
-    const launch = [_][]const u8{ "--", "/bin/sh", "-c", script };
-    const child_ctx = invocation.ctx(&launch, &reader);
-    const pid = if (is_linux) blk: {
-        const r = std.os.linux.fork();
-        break :blk if (std.os.linux.errno(r) == .SUCCESS) @as(c_int, @intCast(r)) else -1;
-    } else std.c.fork();
-    try std.testing.expect(pid >= 0);
-    if (pid == 0) {
-        const status = run(child_ctx, &launch) catch 1;
-        std.process.exit(status);
-    }
-    defer {
-        std.posix.kill(pid, .INT) catch {};
-        var status: c_int = 0;
-        _ = if (is_linux) blk: {
-            const linux = std.os.linux;
-            while (true) {
-                const raw = linux.wait4(pid, &status, @intCast(0), null);
-                switch (linux.errno(raw)) {
-                    .SUCCESS => break :blk @as(c_int, @intCast(raw)),
-                    .INTR => continue,
-                    else => break :blk -1,
-                }
-            }
-        } else std.c.waitpid(pid, &status, @intCast(0));
-        const z = invocation.arena.allocator().dupeSentinel(u8, endpoint, 0) catch unreachable;
-        if (is_linux) {
-            _ = std.os.linux.unlinkat(std.os.linux.AT.FDCWD, z, 0);
-        } else {
-            _ = std.c.unlink(z);
-        }
-    }
-
-    const endpoint_address = try std.Io.net.UnixAddress.init(endpoint);
-    var first: ?c_int = null;
-    for (0..200) |_| {
-        const stream = endpoint_address.connect(std.testing.io) catch {
-            std.Io.sleep(std.testing.io, .fromMicroseconds(10_000), .awake) catch {};
-            continue;
-        };
-        first = @intCast(stream.socket.handle);
-        break;
-    }
-    const fd1 = first orelse return error.ServiceDidNotStart;
-    defer std.Io.Threaded.closeFd(fd1);
-    var second: ?c_int = null;
-    for (0..200) |_| {
-        const stream = endpoint_address.connect(std.testing.io) catch {
-            std.Io.sleep(std.testing.io, .fromMicroseconds(10_000), .awake) catch {};
-            continue;
-        };
-        second = @intCast(stream.socket.handle);
-        break;
-    }
-    const fd2 = second orelse return error.ServiceDidNotStart;
-    defer std.Io.Threaded.closeFd(fd2);
-    try writeAll(std.testing.io, fd1, "{\"jsonrpc\":\"2.0\",\"id\":\"alpha\",\"method\":\"tools/list\"}\n");
-    std.testing.io.vtable.netShutdown(std.testing.io.userdata, fd1, .send) catch {}; // A write-half close is not request cancellation.
-    try writeAll(std.testing.io, fd2, "{\"jsonrpc\":\"2.0\",\"id\":\"alpha\",\"method\":\"tools/list\"}\n");
-    var b1: std.ArrayList(u8) = .empty;
-    var b2: std.ArrayList(u8) = .empty;
-    const out1 = (try broker.readLine(invocation.arena.allocator(), fd1, &b1)).?;
-    const out2 = (try broker.readLine(invocation.arena.allocator(), fd2, &b2)).?;
-    try std.testing.expect(std.mem.indexOf(u8, out1, "\"id\":\"alpha\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, "\"id\":\"alpha\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out1, "\"which\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, "\"which\":2") != null);
-
-    const cancelled_stream = try endpoint_address.connect(std.testing.io);
-    const cancelled_fd: c_int = @intCast(cancelled_stream.socket.handle);
-    defer std.Io.Threaded.closeFd(cancelled_fd);
-    try writeAll(std.testing.io, cancelled_fd, "{\"jsonrpc\":\"2.0\",\"id\":\"cancel-me\",\"method\":\"tools/call\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"cancel-me\"}}\n");
-    var bc: std.ArrayList(u8) = .empty;
-    try std.testing.expect((try broker.readLine(invocation.arena.allocator(), cancelled_fd, &bc)) == null);
-
-    const ping_stream = try endpoint_address.connect(std.testing.io);
-    const ping_fd: c_int = @intCast(ping_stream.socket.handle);
-    defer std.Io.Threaded.closeFd(ping_fd);
-    try writeAll(std.testing.io, ping_fd, "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}\n");
-    var bp: std.ArrayList(u8) = .empty;
-    const ping_result = (try broker.readLine(invocation.arena.allocator(), ping_fd, &bp)).?;
-    try std.testing.expect(std.mem.indexOf(u8, ping_result, "\"id\":\"p\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ping_result, "\"result\":{}") != null);
-
-    const roots_stream = try endpoint_address.connect(std.testing.io);
-    const roots_fd: c_int = @intCast(roots_stream.socket.handle);
-    defer std.Io.Threaded.closeFd(roots_fd);
-    try writeAll(std.testing.io, roots_fd, "{\"jsonrpc\":\"2.0\",\"id\":\"r\",\"method\":\"roots/list\"}\n");
-    var br: std.ArrayList(u8) = .empty;
-    const roots = (try broker.readLine(invocation.arena.allocator(), roots_fd, &br)).?;
-    try std.testing.expect(std.mem.indexOf(u8, roots, "file:///tmp/mob%20root") != null);
-    try std.testing.expect(std.mem.indexOf(u8, roots, "file:///tmp/tool-temp") != null);
-}
-
 test "queued responses survive write-half EOF until output is drained" {
     var pair: [2]c_int = undefined;
     try makeFixtureSocketPair(&pair);
@@ -871,6 +952,30 @@ test "queued responses survive write-half EOF until output is drained" {
     client.output_offset = client.output.items.len;
     client.finishInput();
     try std.testing.expectEqual(@as(c_int, -1), client.fd);
+}
+
+test "failure shutdown reports pending RPC errors" {
+    var invocation = try @import("../../command_input_test.zig").Invocation.init();
+    defer invocation.deinit();
+    var pair: [2]c_int = undefined;
+    try makeFixtureSocketPair(&pair);
+    defer std.Io.Threaded.closeFd(pair[1]);
+    var clients = [_]Client{.{
+        .fd = pair[0],
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .pending = .{ .original_id = .{ .string = "caller" }, .wrapped_id = 42 },
+    }};
+    defer for (&clients) |*slot| releaseClient(slot);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(invocation.arena.allocator());
+    try failPending(invocation.ctx(&.{}, null), &clients, "upstream process exited");
+    const line = (try broker.readLine(invocation.arena.allocator(), pair[1], &buffer)).?;
+    try std.testing.expectEqual(@as(c_int, -1), clients[0].fd);
+    const message = try broker.validEnvelope(invocation.arena.allocator(), line);
+    try std.testing.expectEqualStrings("caller", get(message, "id").?.string);
+    const failure = get(message, "error").?;
+    try std.testing.expectEqual(@as(i64, -32000), get(failure, "code").?.integer);
+    try std.testing.expectEqualStrings("upstream process exited", get(failure, "message").?.string);
 }
 
 test "initialize reads upstream stdout and answers server requests on stdin" {
@@ -1326,7 +1431,7 @@ fn testRecord(fd: c_int, storage: []u8) ![]const u8 {
     return error.BrokerTestRecordTooLarge;
 }
 
-test "shared stdio loop retains pending calls and isolates disconnects and terminal read faults" {
+test "stdio task owner retains pending calls and isolates disconnects and terminal read faults" {
     inline for (.{ false, true }) |read_fault| {
         var request_pipe = try std.Io.Threaded.pipe2(.{});
         defer for (request_pipe) |fd| {
@@ -1369,14 +1474,13 @@ test "shared stdio loop retains pending calls and isolates disconnects and termi
                 adoptClient(&clients, broken[1]) catch std.process.exit(91);
                 clients[0].pending = .{ .wrapped_id = 99, .original_id = .{ .integer = 7 } };
             } else {
-                adoptClient(&clients, first[1]) catch std.process.exit(91);
+                adoptClientConfigured(&clients, first[1], true) catch std.process.exit(91);
             }
-            adoptClient(&clients, second[1]) catch std.process.exit(92);
-            setNonblocking(request_pipe[1]) catch std.process.exit(93);
-            setNonblocking(response_pipe[0]) catch std.process.exit(93);
+            adoptClientConfigured(&clients, second[1], true) catch std.process.exit(92);
             var buffer: std.ArrayList(u8) = .empty;
             buffer.appendSlice(std.heap.page_allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"queued\",\"method\":\"ping\"}\n") catch std.process.exit(96);
-            const code = sessionLoop(invocation.ctx(&.{}, null), -1, request_pipe[1], response_pipe[0], .{ .object = .empty }, &buffer, &clients) catch 94;
+            const test_ctx = invocation.ctx(&.{}, null);
+            const code = taskSessionLoop(test_ctx, null, request_pipe[1], response_pipe[0], .{ .object = .empty }, &buffer, &clients) catch 94;
             for (&clients) |*c| releaseClient(c);
             signals.deinit();
             std.process.exit(code);
@@ -1417,12 +1521,20 @@ test "shared stdio loop retains pending calls and isolates disconnects and termi
         if (!read_fault) {
             try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":\"queued\",\"result\":{}}", queued_ping);
         } else {
-            // The deliberately faulted client is also ready at startup; its
-            // cancellation can precede the buffered ping on the control queue.
-            try std.testing.expect(std.mem.indexOf(u8, queued_ping, "notifications/cancelled") != null);
-            try std.testing.expect(std.mem.indexOf(u8, queued_ping, "\"requestId\":99") != null);
-            const ping = try testRecord(request_pipe[0], &storage);
-            try std.testing.expect(std.mem.indexOf(u8, ping, "\"id\":\"queued\"") != null);
+            // The faulted client and read-ahead request run independently, so
+            // either upstream control frame may be written first.
+            var second_storage: [2048]u8 = undefined;
+            const second_control = try testRecord(request_pipe[0], &second_storage);
+            const controls = [_][]const u8{ queued_ping, second_control };
+            var saw_cancel = false;
+            var saw_ping = false;
+            for (controls) |control| {
+                if (std.mem.indexOf(u8, control, "notifications/cancelled") != null and
+                    std.mem.indexOf(u8, control, "\"requestId\":99") != null) saw_cancel = true;
+                if (std.mem.indexOf(u8, control, "\"id\":\"queued\"") != null) saw_ping = true;
+            }
+            try std.testing.expect(saw_cancel);
+            try std.testing.expect(saw_ping);
         }
         if (!read_fault) {
             // Both frames arrive in one read; the local ping must not abandon id 7.

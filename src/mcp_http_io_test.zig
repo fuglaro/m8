@@ -495,3 +495,482 @@ const PolicyCase = struct {
 test "ordinary stdlib HTTP enforces shared response policy without draining or replay" {
     try runLive(PolicyCase.run);
 }
+
+// Curl-runner integration fixtures are deliberately separate from the ordinary
+// stdlib-client cases above: they exercise the scoped process-backed runner.
+const curl_exchange = @import("command/mcp/http_exchange.zig");
+const api = @import("api.zig");
+const curl_payload = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
+const curl_answer = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}";
+
+fn curlContext(arena: std.mem.Allocator, env: *std.process.Environ.Map, out: *std.Io.Writer, err: *std.Io.Writer, io: Io) api.Ctx {
+    return .{ .arena = arena, .io = io, .mode = .md, .env = env, .args = &.{}, .in = "", .out = out, .err = err, .tty = null };
+}
+
+// Test-local deterministic clock race: actual response bytes matching `marker`
+// advance the observed clock beyond the explicit deadline. The real timer is
+// held in a cancelable long sleep, so a successful worker completion must
+// enforce the absolute deadline itself rather than win via the deadline task.
+const LateResponseIo = struct {
+    var original: Io = undefined;
+    var marker: []const u8 = "";
+    var matched: std.atomic.Value(bool) = .init(false);
+    var expired: std.atomic.Value(bool) = .init(false);
+    var deadline_ns: i96 = 0;
+    var history: [128]u8 = undefined;
+    var history_len: usize = 0;
+
+    fn wrap(io: Io, vtable: *Io.VTable, expected: []const u8, deadline: Io.Clock.Timestamp) Io {
+        original = io;
+        marker = expected;
+        matched.store(false, .seq_cst);
+        expired.store(false, .seq_cst);
+        deadline_ns = deadline.raw.nanoseconds;
+        history_len = 0;
+        vtable.* = io.vtable.*;
+        vtable.operate = operate;
+        vtable.now = now;
+        vtable.sleep = sleep;
+        return .{ .userdata = io.userdata, .vtable = vtable };
+    }
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        if (expired.load(.seq_cst)) return .{ .nanoseconds = deadline_ns + 1 };
+        return original.vtable.now(userdata, clock);
+    }
+
+    fn sleep(_: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {
+        try original.sleep(.fromSeconds(30), .awake);
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const result = try original.vtable.operate(userdata, operation);
+        switch (operation) {
+            .net_read => |read| if (result.net_read) |bytes| consume(read.data, bytes.data_len) else |_| {},
+            .file_read_streaming => |read| if (result.file_read_streaming) |count| consume(read.data, count) else |_| {},
+            .net_receive => |read| {
+                const received = result.net_receive;
+                if (received[0] == null) consume(&.{read.data_buffer}, received[1]);
+            },
+            else => {},
+        }
+        return result;
+    }
+
+    fn consume(vectors: []const []u8, count: usize) void {
+        var remaining = count;
+        for (vectors) |vector| {
+            const n = @min(remaining, vector.len);
+            for (vector[0..n]) |byte| {
+                if (history_len == marker.len) {
+                    std.mem.copyForwards(u8, history[0 .. marker.len - 1], history[1..marker.len]);
+                    history_len -= 1;
+                }
+                history[history_len] = byte;
+                history_len += 1;
+                if (history_len == marker.len and std.mem.eql(u8, history[0..history_len], marker)) {
+                    matched.store(true, .seq_cst);
+                    expired.store(true, .seq_cst);
+                }
+            }
+            remaining -= n;
+            if (remaining == 0) break;
+        }
+    }
+};
+
+const CurlJsonPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    response_body: []const u8,
+
+    fn serve(self: *CurlJsonPeer) !void {
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var rb: [4096]u8 = undefined;
+        var reader = stream.reader(self.io, &rb);
+        var wb: [1024]u8 = undefined;
+        var writer = stream.writer(self.io, &wb);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        if (request.head.method != .POST or !std.mem.eql(u8, request.head.target, "/curl-json")) return error.UnexpectedRequest;
+        var body_buffer: [256]u8 = undefined;
+        const body_reader = request.readerExpectNone(&body_buffer);
+        const body = try body_reader.allocRemaining(std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(curl_payload, body);
+        try request.respond(self.response_body, .{
+            .keep_alive = false,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "MCP-Session-Id", .value = "curl-session" },
+            },
+        });
+    }
+};
+
+test "ordinary HTTP worker completion enforces late absolute deadline with timer held" {
+    try runCurlLive(lateOrdinaryDeadlineScenario);
+}
+
+test "curl worker completion enforces late absolute deadline with timer held" {
+    if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
+    try runCurlLive(lateCurlDeadlineScenario);
+}
+
+fn lateOrdinaryDeadlineScenario(io: Io, server: *Io.net.Server) !void {
+    var peer: CurlJsonPeer = .{ .io = io, .server = server, .response_body = curl_answer };
+    var peer_task = try io.concurrent(CurlJsonPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-json", .{server.socket.address});
+    defer std.testing.allocator.free(url);
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    var io_vtable = io.vtable.*;
+    const observed_io = LateResponseIo.wrap(io, &io_vtable, curl_answer, deadline);
+    try std.testing.expectError(error.Timeout, http_request.run(std.testing.allocator, observed_io, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
+    try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
+    _ = peer_task.cancel(io) catch {};
+}
+
+fn lateCurlDeadlineScenario(io: Io, server: *Io.net.Server) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var peer: CurlJsonPeer = .{ .io = io, .server = server, .response_body = curl_answer };
+    var peer_task = try io.concurrent(CurlJsonPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-json", .{server.socket.address});
+    defer std.testing.allocator.free(url);
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    var io_vtable = io.vtable.*;
+    const observed_io = LateResponseIo.wrap(io, &io_vtable, curl_answer, deadline);
+    const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, observed_io);
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
+    try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
+    _ = peer_task.cancel(io) catch {};
+}
+
+test "curl runner drains stdout after child exit and preserves large JSON status and body" {
+    if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
+    try runCurlLive(curlJsonScenario);
+}
+
+fn curlJsonScenario(io: Io, server: *Io.net.Server) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    const blob = try std.testing.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer std.testing.allocator.free(blob);
+    @memset(blob, 'x');
+    const large_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{\"blob\":\"{s}\"}}}}", .{blob});
+    defer std.testing.allocator.free(large_body);
+    var peer: CurlJsonPeer = .{ .io = io, .server = server, .response_body = large_body };
+    var task = try io.concurrent(CurlJsonPeer.serve, .{&peer});
+    defer _ = task.cancel(io) catch {};
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-json", .{server.socket.address});
+    defer std.testing.allocator.free(url);
+    const ctx = curlContext(arena.allocator(), &env, &output.writer, &diagnostics.writer, io);
+    var result = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 4 }, .{ .payload = curl_payload });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u16, 200), result.reply.status);
+    try std.testing.expectEqualStrings(large_body, result.reply.final.?);
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), result.reply.final.?.len - (large_body.len - 2 * 1024 * 1024));
+    try std.testing.expectEqualStrings("curl-session", result.reply.session.?);
+    _ = task.cancel(io) catch {};
+}
+
+const CurlCancelPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    headers: Io.Queue(u8),
+    release: Io.Queue(u8),
+
+    fn serve(self: *CurlCancelPeer) !void {
+        const stalled = try self.server.accept(self.io);
+        var rb: [4096]u8 = undefined;
+        var reader = stalled.reader(self.io, &rb);
+        var wb: [1024]u8 = undefined;
+        var writer = stalled.writer(self.io, &wb);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        _ = try http.receiveHead();
+        try self.headers.putOne(self.io, 1);
+        _ = try self.release.getOne(self.io);
+        stalled.close(self.io);
+
+        const timed = try self.server.accept(self.io);
+        var timed_rb: [4096]u8 = undefined;
+        var timed_reader = timed.reader(self.io, &timed_rb);
+        var timed_wb: [1024]u8 = undefined;
+        var timed_writer = timed.writer(self.io, &timed_wb);
+        var timed_http = std.http.Server.init(&timed_reader.interface, &timed_writer.interface);
+        _ = try timed_http.receiveHead();
+        try self.headers.putOne(self.io, 2);
+        _ = try self.release.getOne(self.io);
+        timed.close(self.io);
+
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var next_rb: [4096]u8 = undefined;
+        var next_reader = stream.reader(self.io, &next_rb);
+        var next_wb: [1024]u8 = undefined;
+        var next_writer = stream.writer(self.io, &next_wb);
+        var next_http = std.http.Server.init(&next_reader.interface, &next_writer.interface);
+        var request = try next_http.receiveHead();
+        if (!std.mem.eql(u8, request.head.target, "/curl-json")) return error.UnexpectedTarget;
+        var body_buffer: [256]u8 = undefined;
+        const body_reader = request.readerExpectNone(&body_buffer);
+        const body = try body_reader.allocRemaining(std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(curl_payload, body);
+        try request.respond(curl_answer, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+    }
+};
+
+test "curl runner cancellation cleans child before subsequent exchange" {
+    if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
+    try runCurlLive(curlCancellationScenario);
+}
+
+fn curlCancellationScenario(io: Io, server: *Io.net.Server) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var headers_storage: [1]u8 = undefined;
+    var release_storage: [1]u8 = undefined;
+    var peer: CurlCancelPeer = .{ .io = io, .server = server, .headers = .init(&headers_storage), .release = .init(&release_storage) };
+    defer {
+        peer.headers.close(io);
+        peer.release.close(io);
+    }
+    var peer_task = try io.concurrent(CurlCancelPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-stall", .{server.socket.address});
+    defer std.testing.allocator.free(url);
+    const next_url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-json", .{server.socket.address});
+    defer std.testing.allocator.free(next_url);
+    const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, io);
+    const CallResult = union(enum) { result: anyerror!*http_request.Result, headers: anyerror!u8 };
+    var storage: [2]CallResult = undefined;
+    var tasks = Io.Select(CallResult).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = url, .token = null, .timeout = 6 }, .request = .{ .payload = curl_payload } }});
+    try tasks.concurrent(.headers, Io.Queue(u8).getOne, .{ &peer.headers, io });
+    switch (try tasks.await()) {
+        .headers => |value| _ = try value,
+        .result => |value| {
+            const result = try value;
+            result.deinit();
+            return error.ExchangeCompletedBeforeHeaders;
+        },
+    }
+    const completed = tasks.cancel().?;
+    switch (completed) {
+        .result => |value| try std.testing.expectError(error.Canceled, value),
+        .headers => unreachable,
+    }
+    try peer.release.putOne(io, 1);
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 1 }, .{ .payload = curl_payload }));
+    _ = try peer.headers.getOne(io);
+    try peer.release.putOne(io, 1);
+    var next = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = next_url, .token = null, .timeout = 4 }, .{ .payload = curl_payload });
+    defer next.deinit();
+    try std.testing.expectEqualStrings(curl_answer, next.reply.final.?);
+    _ = peer_task.cancel(io) catch {};
+}
+
+const CurlStreamPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    arrived: Io.Queue(u8),
+    release: Io.Queue(u8),
+
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":\"queued-call\",\"method\":\"ping\"}";
+    const call_answer = "{\"jsonrpc\":\"2.0\",\"id\":\"queued-call\",\"result\":{}}";
+
+    fn serve(self: *CurlStreamPeer) !void {
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var rb: [4096]u8 = undefined;
+        var reader = stream.reader(self.io, &rb);
+        var wb: [1024]u8 = undefined;
+        var writer = stream.writer(self.io, &wb);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        if (request.head.method != .POST or !std.mem.eql(u8, request.head.target, "/curl-events")) return error.UnexpectedRequest;
+        var body_buf: [256]u8 = undefined;
+        const body = request.readerExpectNone(&body_buf);
+        const payload_bytes = try body.allocRemaining(std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(payload_bytes);
+        try std.testing.expectEqualStrings(curl_payload, payload_bytes);
+        var stream_buf: [256]u8 = undefined;
+        var response = try request.respondStreaming(&stream_buf, .{ .respond_options = .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+        } });
+        try response.writer.writeAll("data: ");
+        try response.writer.writeAll(call);
+        try response.writer.writeAll("\n\n");
+        try response.writer.flush();
+        try response.flush();
+        try self.arrived.putOne(self.io, 1);
+
+        // The original SSE response remains open while a completely separate
+        // curl exchange answers the server-originated request.
+        const answer_stream = try self.server.accept(self.io);
+        defer answer_stream.close(self.io);
+        var answer_rb: [4096]u8 = undefined;
+        var answer_reader = answer_stream.reader(self.io, &answer_rb);
+        var answer_wb: [1024]u8 = undefined;
+        var answer_writer = answer_stream.writer(self.io, &answer_wb);
+        var answer_http = std.http.Server.init(&answer_reader.interface, &answer_writer.interface);
+        var answer_request = try answer_http.receiveHead();
+        if (answer_request.head.method != .POST or !std.mem.eql(u8, answer_request.head.target, "/curl-answer")) return error.UnexpectedAnswer;
+        var answer_body_buf: [256]u8 = undefined;
+        const answer_body = answer_request.readerExpectNone(&answer_body_buf);
+        const answer_bytes = try answer_body.allocRemaining(std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(answer_bytes);
+        try std.testing.expectEqualStrings(call_answer, answer_bytes);
+        try answer_request.respond("", .{ .status = .accepted, .keep_alive = false });
+
+        // Deliberately split the matching event and never send a terminating
+        // chunk. Completion must occur on the match, before EOF.
+        try response.writer.writeAll("data: {\"jsonrpc\":\"2.0\",\"id\":7,");
+        try response.writer.flush();
+        try response.flush();
+        try response.writer.writeAll("\"result\":{}}\n\n");
+        try response.writer.flush();
+        try response.flush();
+        _ = try self.release.getOne(self.io);
+        return error.StreamMustStayOpen;
+    }
+};
+
+test "curl runner answers queued server request and completes fragmented SSE before EOF" {
+    if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
+    try runCurlLive(curlStreamScenario);
+}
+
+const CurlCall = struct {
+    ctx: api.Ctx,
+    cfg: curl_exchange.Config,
+    request: http_request.Request,
+};
+fn curlCall(call: CurlCall) !*http_request.Result {
+    return curl_exchange.run(call.ctx, std.testing.allocator, call.cfg, call.request);
+}
+
+fn curlStreamScenario(io: Io, server: *Io.net.Server) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var arrived_storage: [1]u8 = undefined;
+    var release_storage: [1]u8 = undefined;
+    var events_storage: [1]http_request.Message = undefined;
+    var peer: CurlStreamPeer = .{ .io = io, .server = server, .arrived = .init(&arrived_storage), .release = .init(&release_storage) };
+    var events: Io.Queue(http_request.Message) = .init(&events_storage);
+    defer {
+        peer.arrived.close(io);
+        peer.release.close(io);
+        events.close(io);
+        while (events.getOne(io)) |message| message.deinit() else |_| {}
+    }
+    var peer_task = try io.concurrent(CurlStreamPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const event_url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-events", .{server.socket.address});
+    defer std.testing.allocator.free(event_url);
+    const answer_url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-answer", .{server.socket.address});
+    defer std.testing.allocator.free(answer_url);
+    const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, io);
+    const Completion = union(enum) { result: anyerror!*http_request.Result, event: anyerror!http_request.Message, arrived: anyerror!u8 };
+    var storage: [3]Completion = undefined;
+    var tasks = Io.Select(Completion).init(io, &storage);
+    defer while (tasks.cancel()) |completion| switch (completion) {
+        .result => |value| if (value) |result| result.deinit() else |_| {},
+        .event => |value| if (value) |message| message.deinit() else |_| {},
+        .arrived => {},
+    };
+    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = event_url, .token = null, .timeout = 6 }, .request = .{ .payload = curl_payload, .events = &events, .exchange_id = 29 } }});
+    try tasks.concurrent(.event, Io.Queue(http_request.Message).getOne, .{ &events, io });
+    try tasks.concurrent(.arrived, Io.Queue(u8).getOne, .{ &peer.arrived, io });
+    var got_event = false;
+    var got_arrival = false;
+    while (!got_event or !got_arrival) switch (try tasks.await()) {
+        .event => |message_result| {
+            const message = try message_result;
+            try std.testing.expectEqual(@as(u64, 29), message.exchange_id);
+            try std.testing.expectEqualStrings(CurlStreamPeer.call, message.json);
+            message.deinit();
+            got_event = true;
+        },
+        .arrived => |arrived_result| {
+            _ = try arrived_result;
+            got_arrival = true;
+        },
+        .result => |result| {
+            const value = try result;
+            value.deinit();
+            return error.CompletedBeforeQueuedRequest;
+        },
+    };
+    var ack = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = answer_url, .token = null, .timeout = 4 }, .{ .payload = CurlStreamPeer.call_answer });
+    defer ack.deinit();
+    try std.testing.expectEqual(@as(u16, 202), ack.reply.status);
+    switch (try tasks.await()) {
+        .result => |result| {
+            var value = try result;
+            defer value.deinit();
+            try std.testing.expectEqual(@as(u16, 200), value.reply.status);
+            try std.testing.expectEqualStrings(curl_answer, value.reply.final.?);
+        },
+        .event => unreachable,
+        .arrived => unreachable,
+    }
+    try peer.release.putOne(io, 1);
+    _ = peer_task.cancel(io) catch |cancel_err| {
+        try std.testing.expectEqual(error.StreamMustStayOpen, cancel_err);
+    };
+}
+
+fn runCurlLive(comptime scenario_fn: fn (Io, *Io.net.Server) anyerror!void) !void {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const address = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = address.listen(io, .{}) catch |err| {
+        std.debug.print("\\ncurl live test requires loopback bind permission: {s}; no runtime pass claimed\\n", .{@errorName(err)});
+        return err;
+    };
+    defer server.deinit(io);
+    const Completion = union(enum) { scenario: anyerror!void, timeout: Io.Cancelable!void };
+    var storage: [2]Completion = undefined;
+    var tasks = Io.Select(Completion).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.scenario, scenario_fn, .{ io, &server });
+    try tasks.concurrent(.timeout, timer, .{io});
+    switch (try tasks.await()) {
+        .scenario => |result| try result,
+        .timeout => return error.TestTimedOut,
+    }
+}

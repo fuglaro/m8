@@ -3,7 +3,53 @@
 Status: roughout with an initial executable foundation slice in progress; not
 final architecture or runtime acceptance.
 
-### Current execution checkpoint (Zig 0.17.1)
+### Latest checkpoint: both persistent owners migrated; final cleanup remains
+
+- Production `http_session` now has one protocol state owner consuming typed
+  socket, interruption, message and exchange completions. Each client and HTTP
+  transfer has a private cancel/join group. Transfer identities and wrapped IDs
+  are monotonic, not reusable slot or descriptor identities. Both concrete
+  exchange choices are used in production; there is no native/fiber HTTP owner.
+- Precompletion server events own their JSON and session-header metadata, allowing
+  separate answer POSTs during initialize SSE, before the final result arrives.
+  Worker scopes serialize events before terminal completion. Stale events/results
+  are disposed rather than routed to reused slots. A session-local thread-safe
+  allocator budget retains the existing 256 MiB aggregate cap across arenas,
+  queued messages/results and in-flight downstream write copies.
+- Public Zig CLI tests (`mcp_http_owner_test.zig`) cover cached initialize and ID
+  restoration; initialize SSE ping/roots/unsupported answers with exact roots;
+  concurrent same-ID reversed results; full-disconnect cancellation and late
+  results; 404 expiry/recovery without replay and original profile retention;
+  slow-reader independence; and SIGTERM/DELETE with both 204 and expired 404.
+  DELETE errors are best effort and cannot change stopping into failed/recovery.
+- Latest macOS and static ARM64 Linux Debug/Fast, curl/no-curl matrices each pass
+  seven public cases plus eight inline policy/budget/event-ownership cases five
+  times per configuration (300 test invocations per platform). Compile-only full
+  roots pass in all choices. Independent review found no remaining consequential
+  HTTP ownership/cancellation defects. Earlier macOS Debug/curl root-five had one
+  bounded timeout of undetermined cause; do not erase it. Subsequent root-five
+  stress passed 20/20 and the final root-seven matrix passed all repetitions.
+- Removed obsolete HTTP native/fiber/disconnect implementations, two probe source
+  products/build targets, and their two Python probe drivers. Remaining Python
+  acceptance suites/fixtures still require replacement before final acceptance.
+- Production stdio uses the typed task owner, not the removed legacy session
+  loop. Initialization and upstream writes now use typed file streaming, and
+  production accepts use typed accepted descriptors. Remaining fork/native tests
+  still need behavioral replacement; failure-reply shutdown still uses the prior
+  native nonblocking best-effort send. A proposed new 50 ms typed flush deadline
+  was reverted: timeout tuning requires user review, not unilateral replacement.
+- Legacy process tests no longer use fork/wait/handwritten session-query bindings;
+  detached process outcomes are exercised by spawned service CLI and group-cleanup
+  fixtures. Pure signal tests and startup control-pipe refusal remain. A delegate
+  accidentally ran the full general suite directly (760 pass/1 skip); those
+  unbounded runs are not independent-deadline acceptance. Focused bounded reruns
+  of the retained process and related service CLI cases passed in both modes.
+- Next: resolve bounded stdio shutdown-failure delivery without adding native
+  bindings or silently changing timeout policy; finish stdio/service legacy test
+  and pump retirement and replace remaining branch Python suites with Zig
+  behavioral coverage. This is not final no-C/no-Python acceptance.
+
+### Foundation history (Zig 0.17.1; latest checkpoint supersedes earlier status)
 
 - Added stdlib-only task/queue tests and a scoped child-pipe exchange
   (`src/command/service/exchange.zig`), with a private Zig child fixture and
@@ -22,7 +68,8 @@ final architecture or runtime acceptance.
   and joined interruption cleanup. Twelve real-CLI cases cover literal/empty/
   stdin EOF, diagnostics/status including input refusal, both interruption phases,
   large duplex output, and either output ending first. Signal installation, the
-  socket connector pump, and detached startup are still old native code.
+  socket connector and detached supervisor use typed operations described below;
+  remaining legacy process tests still need behavioral replacement.
 - Added the ordinary stdlib HTTP exchange candidate `mcp/http_request.zig`:
   per-task client/TLS ownership, shared `Reply` parsing, absolute deadline,
   no redirects/replay, pre-completion owned server events, and joined cleanup.
@@ -125,17 +172,32 @@ final architecture or runtime acceptance.
   a connector with stdin still open. All three CLI tests pass five repetitions
   on macOS/static ARM64 Linux Debug/Fast. The live root passes five repetitions
   per combination: macOS Debug 37 pass/3 established skips, other modes 40/40.
-  General compilation passes all four combinations; native connect retains its
-  existing deadline/signal/error behavior pending its separate migration.
+  General compilation passes all four combinations. Typed connect retains the
+  deadline/signal/error behavior as described below.
 - A saturated-backlog live proof establishes that Linux typed blocking connect
   cancels/joins on its deadline and the same listener remains usable. macOS
   instead reports `ConnectionRefused` for the live full queue. Five repetitions
   of the 41-test root pass per platform/mode (macOS Debug 38 pass/3 existing
   skips; macOS Fast and static ARM64 Linux Debug/Fast 41/41).
   Native cleanup treats refusal as absence; its inode check cannot distinguish
-  a live saturated listener from a stale socket. Typed-connect migration awaits
-  the policy choice between conservative refusal handling and a separate
-  lifetime-ownership mechanism for safe automatic stale recovery.
+  a live saturated listener from a stale socket. The user accepts preserving
+  current refusal/stale-recovery semantics without extra lifetime machinery.
+  Production listeners use stdlib backlog defaults rather than overriding 64.
+- Production connect uses the typed operation raced against interruption, with
+  joined ownership transfer and closure of late successful streams. Error
+  mappings preserve absence/busy/permission distinctions and other failures.
+  Successful streams also check the absolute deadline independently of timer
+  scheduling. New injected-backend and live-clock tests prove these races.
+  Five repetitions per macOS/static ARM64 Linux Debug/Fast pass CLI 3/3,
+  endpoint 7/7 and live 42/42 (macOS Debug 39 pass/3 established skips).
+  General compilation passes all four; portable I/O passes. An earlier macOS
+  raw-stdlib snapshot timeout remains unexplained; focused ten repetitions and
+  final five full-root repetitions pass without a new guard or test change.
+- The closed startup-control regression uses a Zig fixture, not a shell snippet.
+  It verifies failed release with default SIGPIPE and relinquished child/pipes.
+  Five repetitions plus independent verification pass per macOS/static ARM64
+  Linux Debug/Fast; general compilation passes in each. Fork-based detach/session
+  and inherited-signal tests remain pending behavioral replacement.
 - Next: finish pivotal gates 5/6 before wiring a replacement whose lifecycle
   depends on them.
   In particular, neither a second EOF read nor owner-directed control messages
@@ -334,7 +396,7 @@ cannot sign off live acceptance; in-task deadlines cannot bound a stuck join.
 | `src/command/service/process.zig` | Replace poll wake/global/fork-repair machinery with the smallest proved child/signal ownership design. Keep startup, detach, interruption, group cleanup and status semantics; don't transplant old internals. |
 | `src/command/service/pump.zig` | Replace manual Batch readiness/nonblocking mutations with scoped independent typed stream operations. Share only actual relay/child exchange needs. Remove module if callers become clearer without it. |
 | `src/command/service/exchange.zig` (new consolidation slice) | Retain the bounded child exchange used by the one-shot client, the fixed-buffer streaming relay used by `service send`, and the ownership-preserving wait. Revalidate cold nested cancellation before acceptance; don't turn persistent stdio into collect-all output. |
-| `src/command/service/connection.zig` (new gated candidate) | Typed connect/deadline and borrowed duplex socket relay. Not wired into production: cold nested-cancellation proof fails; resolve that before replacing connector glue. |
+| `src/command/service/connection.zig` | Production typed connect/deadline and borrowed duplex socket relay. Retain joined cancellation, absolute deadlines, late-stream closure and request-EOF/response-EOF distinctions. The three narrowly established allocator-diagnostic guards remain test-only. |
 | `src/command/mcp.zig` | Keep command dispatch/help; correct architectural claims after consolidation. |
 | `src/command/mcp/broker.zig` | Become the small shared protocol/session core or split only pure framing from owner if necessary. Remove fd-based framing/writing and import cycles with transport dispatch. |
 | `src/command/mcp/stdio.zig` | Rewrite around persistent upstream I/O tasks, local connection scopes, and shared session owner. Remove poller, descriptor tables, duplicated policy, and embedded fork/alarm fixtures. |

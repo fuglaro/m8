@@ -27,8 +27,6 @@ zig build test --summary all
 zig build test -Dno-curl-dep=true --summary all
 python3 tests/fixtures/mcp_session.py --self-check
 python3 tests/mcp_http_fixture_test.py -v
-zig build mcp-http-native-probe -Dsmall=true --prefix "$BASE/native-probe" --summary all
-python3 tests/mcp_http_native.py "$BASE/native-probe/bin/mcp-http-native-probe"
 for variant in mono-curl mono-stdlib split-curl split-stdlib; do
     echo "=== MCP acceptance: $variant ==="
     set -- -Dsmall=true

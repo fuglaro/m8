@@ -14,9 +14,11 @@ pub const Message = struct {
     allocator: std.mem.Allocator,
     exchange_id: u64,
     json: []const u8,
+    session: ?[]const u8 = null,
 
     pub fn deinit(self: Message) void {
         self.allocator.free(self.json);
+        if (self.session) |sid| self.allocator.free(sid);
     }
 };
 
@@ -81,7 +83,17 @@ fn runUsingTrust(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Reque
     try tasks.concurrent(.exchange, exchange, .{ allocator, io, cfg, input, trust });
     try tasks.concurrent(.deadline, Io.Clock.Timestamp.wait, .{ deadline, io });
     switch (try tasks.await()) {
-        .exchange => |result| return result,
+        .exchange => |result| {
+            const value = try result;
+            // The exchange may have completed before the deadline while its
+            // task result sat unscheduled. The timer completion is not the
+            // authority for the absolute deadline.
+            if (deadline.raw.nanoseconds <= Io.Clock.awake.now(io).nanoseconds) {
+                value.deinit();
+                return error.Timeout;
+            }
+            return value;
+        },
         .deadline => |result| {
             try result;
             return error.Timeout;
@@ -186,15 +198,17 @@ fn exchange(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request, t
 fn publish(allocator: std.mem.Allocator, io: Io, input: Request, reply: *response.Reply) !void {
     const queue = input.events orelse return;
     for (reply.events.items) |json| {
-        const message: Message = .{
-            .allocator = allocator,
-            .exchange_id = input.exchange_id,
-            .json = try allocator.dupe(u8, json),
-        };
+        const message = try ownMessage(allocator, input.exchange_id, json, reply.session);
         try sendOwned(io, queue, message);
         reply.allocator.free(json);
     }
     reply.events.clearRetainingCapacity();
+}
+
+pub fn ownMessage(allocator: std.mem.Allocator, identity: u64, bytes: []const u8, session: ?[]const u8) !Message {
+    const json = try allocator.dupe(u8, bytes);
+    errdefer allocator.free(json);
+    return .{ .allocator = allocator, .exchange_id = identity, .json = json, .session = if (session) |sid| try allocator.dupe(u8, sid) else null };
 }
 
 fn sendOwned(io: Io, queue: *Io.Queue(Message), message: Message) !void {
@@ -243,7 +257,7 @@ fn exerciseEventOwnership(allocator: std.mem.Allocator) !void {
     const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}";
     const event = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"server\"}";
     var reply = try response.Reply.init(arena.allocator(), payload, "POST", false);
-    try reply.begin(200, null, "text/event-stream");
+    try reply.begin(200, "precompletion-session", "text/event-stream");
     try reply.feed("data: " ++ event ++ "\n\n", false);
     var storage: [1]Message = undefined;
     var queue: Io.Queue(Message) = .init(&storage);
@@ -254,6 +268,7 @@ fn exerciseEventOwnership(allocator: std.mem.Allocator) !void {
     defer message.deinit();
     try std.testing.expectEqual(@as(u64, 0x5eed), message.exchange_id);
     try std.testing.expectEqualStrings(event, message.json);
+    try std.testing.expectEqualStrings("precompletion-session", message.session.?);
     try std.testing.expectEqual(@as(usize, 0), reply.events.items.len);
     try std.testing.expect(!reply.complete);
     queue.close(io);

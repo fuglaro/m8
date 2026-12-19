@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     live_io_tests.root_module.addOptions("test_options", io_options);
+    live_io_tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin));
     live_io_tests.root_module.addAnonymousImport("tls_assets", .{
         .root_source_file = b.path("tests/fixtures/tls/assets.zig"),
     });
@@ -134,24 +135,6 @@ pub fn build(b: *std.Build) void {
     const live_compile_step = b.step("test-mcp-live-compile", "Compile live stdlib I/O contracts without running");
     live_compile_step.dependOn(&live_io_tests.step);
     live_compile_step.dependOn(&live_runner.step);
-
-    const socket_probe = b.addExecutable(.{ .name = "socket-io-probe", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/socket_io_probe.zig"),
-        .target = target,
-        .optimize = optimize,
-        .single_threaded = true,
-    }) });
-    b.step("socket-io-probe", "Build the no-libc Linux socket composition proof (do not run)").dependOn(install(b, socket_probe));
-
-    // Compile the native HTTP regression client; this step never runs it.
-    const native_probe = b.addExecutable(.{ .name = "mcp-http-native-probe", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mcp_http_native_probe.zig"),
-        .target = target,
-        .optimize = optimize,
-        .single_threaded = true,
-    }) });
-    native_probe.root_module.addOptions("build_options", options(b, "mcp", every, true, formats, split, layout, version, output_margin));
-    b.step("mcp-http-native-probe", "Build native HTTP adapter regression (do not run)").dependOn(install(b, native_probe));
 
     // A story file run straight through the machine, for working on the
     // machine itself rather than on m8 around it.

@@ -599,7 +599,7 @@ existing independent fifteen-second process runner. The two CLI tests (twelve
 send cases plus this lifecycle) pass five repetitions each in Debug and
 ReleaseFast on macOS and static ARM64 Linux. These launches overlap process
 lifetimes; they do not force a particular startup-lock interleaving. The socket
-connector uses the typed relay described below; native connect remains separate.
+connector uses the typed connect and relay described below.
 
 ### Signal boundary and task-owned startup wait
 
@@ -631,9 +631,8 @@ shell/fork process regressions remain pending behavioral replacement.
 
 The connector transfers its owned, blocking Unix socket into the stdlib stream
 relay and races it against the existing interrupt task. All tasks join before
-the socket closes; stdin/stdout remain borrowed. Native connect and its current
-one-second deadline, signal wake and absent/busy error distinctions remain in
-place pending separate typed-connect acceptance.
+the socket closes; stdin/stdout remain borrowed. Typed connect retains the
+one-second deadline, signal wake and absent/busy error distinctions.
 
 Each input chunk flushes before another stdin read, so small interactive writes
 reach the peer before request EOF. Input EOF half-closes only the send side and
@@ -670,16 +669,171 @@ the portable I/O target also passes. No new skip or backend exception is added.
   macOS Debug 38 pass/3 established skips, ReleaseFast 41/41;
   static ARM64 Linux Debug and ReleaseFast 41/41. Each uses the independent
   fifteen-second runner. No new guard or backend exception is needed.
-- Production typed-connect migration remains blocked on refusal policy, not
-  cancellation. Native `connectSocket` collapses `ECONNREFUSED` into
+- Typed-connect cancellation is proved. The accepted migration preserves current
+  refusal/stale-recovery behavior rather than adding lifetime machinery.
+  `connectSocket` maps `ConnectionRefused` into
   `ConnectFailed`; `existingSocket` treats that as absent. `removeStale` repeats
   the probe and checks inode identity, but a live saturated macOS listener can
   keep refusing at the same inode. This source path can unlink its live name.
 - Connect refusal alone cannot prove staleness on macOS. Failing closed would
   preserve live endpoints but disable automatic recovery from ambiguous stale
   sockets. Preserving both behaviors requires a separate lifetime-ownership
-  mechanism. That policy choice remains open; no production connect or cleanup
-  behavior is changed by this proof.
+  mechanism. The user accepts the existing rare saturation ambiguity rather
+  than adding that mechanism. Production listeners use stdlib backlog defaults;
+  no production connect or cleanup behavior is changed by this proof.
+
+### Typed production connect
+
+- `connectSocket` uses the proved typed connect/deadline operation, raced against
+  the signal wake task. All tasks join before ownership transfers to the caller;
+  unclaimed streams close even if connect succeeds while interruption wins.
+- Missing/refused endpoints remain `ConnectFailed`; timeout/would-block remains
+  `ServiceBusy`; access/permission failures remain `PermissionDenied`. Other
+  errors stay visible rather than becoming evidence of absence.
+- A successful completion also checks the absolute clock deadline, so delayed
+  scheduling of the timer task cannot admit an expired connection. A controlled
+  live test advances the observed clock after a real connect while withholding
+  the timer completion, then verifies timeout and peer EOF.
+- Inline tests inject backend errors and return real acquired sockets after
+  cancellation. They verify timeout/interruption, exact close counts, joined
+  completion and peer EOF. Existing listener tests retain blocking/CLOEXEC,
+  replacement cleanup and startup-lock contracts.
+- Focused CLI 3/3 and endpoint 7/7 pass five repetitions in macOS and static ARM64
+  Linux Debug/Fast. The live root passes five final repetitions: macOS Debug
+  39 pass/3 established skips, all other combinations 42/42. General compilation
+  passes all four combinations; portable I/O tests pass.
+- One earlier macOS Debug full-root run times out in the existing raw-stdlib
+  half/full-close snapshot test. That path does not call the typed connector.
+  Ten focused repetitions and five final full-root repetitions pass; the
+  intermittent timeout remains unexplained, not fixed or suppressed.
+
+### Failed startup-release fixture
+
+- The closed-control regression uses a Zig child that closes stdin before
+  publishing readiness, replacing its shell snippet. `Startup.finish(true)`
+  must report failure with SIGPIPE at its default disposition and leave no
+  child identity or pipe ownership behind.
+- The focused case passes five repetitions in macOS and static ARM64 Linux
+  Debug/Fast, plus an independent parent verification in each combination.
+  General test compilation passes in all four combinations. The remaining
+  fork-based detach/session and inherited-signal regressions are still pending
+  replacement; this fixture does not claim to replace them.
+
+## Persistent stdio owner and HTTP exchange preparation
+
+### Production stdio
+
+- `mcp stdio` initializes with typed reads raced against interruption, then runs
+  one task coordinator for routing, client slots and serialized upstream writes.
+- Local reads/writes and accept make independent progress. Write snapshots are
+  freed after completion; retired slots remain owned until active operations join.
+- Outstanding write-half-closed clients use the proved scoped full-close watcher.
+  Generations isolate late completion events from reused slots.
+- The old `legacySessionLoop` has no callers and is removed. Its deterministic
+  pipe-read-fault case now exercises the task owner. A completed read failure
+  retires without socket shutdown when no operation remains outstanding.
+- Public Zig CLI tests cover initialization/server requests and the local barrier,
+  exact escaped root URIs, duplicate IDs with reversed replies, slow-reader
+  independence, fragmented/coalesced/unterminated frames, half-close, cancellation
+  and late-result isolation, full close, and invalid/closed upstreams.
+- Fixture request identity and marker acknowledgements replace scheduling-order
+  assumptions that caused earlier intermittent Linux failures. The removed
+  redundant shell routing fixture also emitted a literal `\\1` instead of an ID.
+- Fresh CLI and migrated read-fault cases pass five repetitions per macOS/static
+  ARM64 Linux Debug/Fast combination. The macOS explicit inline stdio root passes
+  20 tests per run, five repetitions in both modes; this includes a transitive
+  import test. The deterministic pipe read fault emits the expected ENOTSOCK
+  diagnostic in Debug while the owner handles the recoverable error.
+- macOS endpoint coverage passes 13 tests per run, five repetitions per mode;
+  service CLI passes 3/3 and the prior live root passes 39/3 established skips in
+  Debug and 42/42 in Fast, five repetitions each. General compilation passes on
+  both platforms/modes. Inline stdio tests require an explicit module import;
+  the general root's `stdio` filter alone does not discover them.
+- This is not final no-native acceptance: remaining fork fixtures, shutdown
+  error delivery, and the upstream pipe pump still need consolidation.
+
+### HTTP exchange preparation, not owner integration
+
+- `http_exchange.run` adds a scoped curl exchange alongside the old adapter API
+  still required by the unmigrated HTTP owner. It shares the ordinary HTTP
+  request/result/event types and response policy, not a new transport framework.
+- Independent input, incremental output, owned child wait and absolute deadline
+  tasks join before pipe/parser storage is released. Buffered stdout remains
+  authoritative when curl exits before the reader completes. Unscheduled pipes
+  retain cleanup ownership; expired work is rejected before request transmission.
+- Both concrete exchange APIs recheck the absolute deadline after worker
+  completion, rather than relying on timer completion ordering. The ordinary
+  HTTP path destroys a late result before reporting timeout.
+- Three default-curl live cases prove a 2 MiB JSON result after child exit,
+  cancellation/deadline cleanup and subsequent reuse, and an actual server request
+  answered via a second POST while fragmented SSE completes before EOF.
+- These cases pass five repetitions in macOS and static ARM64 Linux Debug/Fast.
+  Curl-only cases are explicitly skipped in no-curl builds, which do not invoke
+  curl. The three established macOS Debug allocator-diagnostic guards are unchanged.
+- Deterministic delayed-timer tests advance the observed clock only after the
+  complete response marker is read, hold timer completion, and require timeout
+  from both concrete APIs. They pass five repetitions per platform/mode.
+  Final Linux no-curl live roots pass 43 tests/4 curl-choice skips; macOS default
+  full roots pass 157/3 established skips in Debug and 160/160 in Fast, five times
+  each, including transitive inline tests. Independent review finds no remaining
+  consequential exchange/late-deadline ownership defects.
+- The live root receives the selected build options. On macOS use the explicitly
+  approved OpenSSL executable, not the incompatible default LibreSSL command.
+  Earlier attempts with that default failed TLS setup and are not passing runs.
+- This exchange-preparation checkpoint is historical. The production HTTP owner
+  is now migrated and separately proved as described below.
+
+## Production HTTP owner checkpoint
+
+`command/mcp/http_session.zig` now uses the concrete stdlib/curl exchange functions
+in production. One task mutates protocol/session/client state; scoped workers
+perform typed accept/read/write/full-disconnect observation, interruption and HTTP
+exchanges. A client's group owns its borrowed read buffer and in-flight write
+snapshot until cancellation/join. Each exchange has a separate group and stable
+payload/session storage. Monotonic exchange identities reject stale completions
+and events; monotonic wrapped request IDs restore each caller's original ID even
+when same-ID callers finish in reverse order.
+
+An exchange-local task select forwards precompletion messages before its terminal
+result into the owner queue. Messages own JSON **and session-header metadata**,
+so an upstream initialize SSE request can receive a separate POST answer before
+initialize completes. Both concrete APIs allocate these messages through their
+caller allocator. A local thread-safe allocator budget preserves the existing
+256 MiB aggregate cap across exchange/result arenas, event-queue allocations and
+write snapshots, rather than counting only arenas currently visible to the owner.
+Absolute transfer/client deadlines are also rechecked by the owner at dispatch
+and completion, not only by timer-task scheduling.
+
+The original profile validation/recovery policy remains structural. Expiry fails
+in-flight uncertain calls without replay, reinitializes for future calls and
+retains original server identity when capabilities still match. Shutdown DELETE
+is best effort even for 404: it cannot move a stopping owner into failed/recovery
+and leave shutdown waiting forever.
+
+Seven public CLI scenarios in `mcp_http_owner_test.zig` prove the production path:
+initialize caching and ID restoration; initialize SSE server ping/roots/unsupported
+answers with session/protocol headers and exact roots; same-ID reverse completion;
+disconnect cancellation with late-result isolation; 404 no-replay recovery/profile
+retention; slow-reader independence; SIGTERM and DELETE 204/404. Eight inline
+policy/budget/event allocation/ownership tests complement that public proof.
+Each root passed five repetitions for macOS and static ARM64 Linux, Debug/Fast,
+curl/no-curl. Full compile-only roots pass all choices. Independent review found
+no remaining consequential HTTP owner lifetime/cancellation issues.
+
+One earlier macOS Debug/curl root-five run timed out under the independent runner;
+its buffered log did not identify a test, and the cause remains undetermined.
+Twenty subsequent root-five stress runs and the final root-seven matrix passed.
+A timeout bypassed test cleanup and left one launcher, which was explicitly
+terminated/reaped; final platform process scans found no matching processes.
+Do not count retries as eliminating the historical timeout.
+
+The obsolete native HTTP/fiber/disconnect stack, socket/native probe products and
+two Python probe drivers are removed. Remaining stdio/service native fixtures,
+legacy pump tests and branch Python acceptance suites still preclude final merge
+acceptance. StdIO upstream writes/initialization now use typed file streaming;
+pending-failure shutdown still uses the old immediate nonblocking native send.
+A proposed 50 ms typed flush deadline was reverted because it would introduce
+new production timeout policy without the user's deferred tuning review.
 
 ## Target design
 

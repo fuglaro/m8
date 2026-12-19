@@ -23,6 +23,193 @@ fn consume(io: Io) !usize {
 
 fn catchTermination(_: std.posix.SIG) callconv(.c) void {}
 
+fn readLine(reader: *Io.File.Reader, allocator: std.mem.Allocator) ![]u8 {
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(allocator);
+    while (true) {
+        const byte = reader.interface.takeByte() catch |err| switch (err) {
+            error.EndOfStream => if (line.items.len == 0) return error.EndOfStream else return line.toOwnedSlice(allocator),
+            else => return err,
+        };
+        if (byte == '\n') return line.toOwnedSlice(allocator);
+        try line.append(allocator, byte);
+    }
+}
+
+fn writeRpc(io: Io, id: std.json.Value, result: anytype) !void {
+    const bytes = try std.json.Stringify.valueAlloc(std.heap.page_allocator, .{ .jsonrpc = "2.0", .id = id, .result = result }, .{});
+    defer std.heap.page_allocator.free(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+    try Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+fn writeLargeRpc(io: Io, id: std.json.Value) !void {
+    const allocator = std.heap.page_allocator;
+    const padding = try allocator.alloc(u8, 512 * 1024);
+    defer allocator.free(padding);
+    @memset(padding, 's');
+    const bytes = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .result = .{ .which = "slow", .padding = padding } }, .{});
+    defer allocator.free(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+    try Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+fn writeRpcError(io: Io, id: std.json.Value) !void {
+    const bytes = try std.json.Stringify.valueAlloc(std.heap.page_allocator, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = @as(i64, -32601), .message = "Method not found" } }, .{});
+    defer std.heap.page_allocator.free(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+    try Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+fn expectInitReply(reader: *Io.File.Reader, allocator: std.mem.Allocator, expected_id: []const u8) !std.json.Parsed(std.json.Value) {
+    const line = try readLine(reader, allocator);
+    defer allocator.free(line);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    const id = parsed.value.object.get("id") orelse return error.MissingInitReplyId;
+    if (id != .string or !std.mem.eql(u8, id.string, expected_id)) return error.BadInitReplyOrder;
+    return parsed;
+}
+
+fn waitForMarker(io: Io, path: ?[]const u8) !void {
+    const marker_path = path orelse return;
+    for (0..500) |_| {
+        if (Io.Dir.cwd().readFileAlloc(io, marker_path, std.heap.page_allocator, .limited(16))) |contents| {
+            std.heap.page_allocator.free(contents);
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound => try Io.sleep(io, .fromMilliseconds(2), .awake),
+            else => return err,
+        }
+    }
+    return error.TestMarkerTimeout;
+}
+
+fn initServerRequests(io: Io, reader: *Io.File.Reader, allocator: std.mem.Allocator, clients_marker: ?[]const u8) !void {
+    try Io.File.stdout().writeStreamingAll(io,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"during-ping\",\"method\":\"ping\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"during-roots\",\"method\":\"roots/list\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"during-unsupported\",\"method\":\"not-supported\"}\n");
+    var ping = try expectInitReply(reader, allocator, "during-ping");
+    defer ping.deinit();
+    if (ping.value.object.get("result") == null) return error.MissingInitPingResult;
+    var roots = try expectInitReply(reader, allocator, "during-roots");
+    defer roots.deinit();
+    const root_list = roots.value.object.get("result") orelse return error.MissingInitRootsResult;
+    const root_items = root_list.object.get("roots").?.array.items;
+    if (root_items.len != 2) return error.BadInitRootsResult;
+    const expected_names = [_][]const u8{ "m8-mob", "temporary" };
+    const expected_uris = [_][]const u8{ "file:///tmp/mob%20root", "file:///tmp/tool-temp" };
+    for (root_items, expected_names, expected_uris) |item, name, uri| {
+        const actual_name = item.object.get("name") orelse return error.MissingInitRootName;
+        const actual_uri = item.object.get("uri") orelse return error.MissingInitRootUri;
+        if (actual_name != .string or !std.mem.eql(u8, actual_name.string, name)) return error.BadInitRootName;
+        if (actual_uri != .string or !std.mem.eql(u8, actual_uri.string, uri)) return error.BadInitRootUri;
+    }
+    var unsupported = try expectInitReply(reader, allocator, "during-unsupported");
+    defer unsupported.deinit();
+    const err = unsupported.value.object.get("error") orelse return error.MissingInitUnsupportedError;
+    if (err.object.get("code").?.integer != -32601) return error.BadInitUnsupportedError;
+    try waitForMarker(io, clients_marker);
+}
+
+fn writeMarker(io: Io, path: ?[]const u8) !void {
+    const marker_path = path orelse return;
+    const marker = try Io.Dir.createFileAbsolute(io, marker_path, .{});
+    defer marker.close(io);
+    try marker.writeStreamingAll(io, "seen");
+}
+
+fn mcpUpstream(io: Io, mode: []const u8, init_clients_marker: ?[]const u8, explicit_cancel_marker: ?[]const u8, fullclose_marker: ?[]const u8, fullclose_cancel_marker: ?[]const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buffer);
+    const allocator = std.heap.page_allocator;
+    const init_line = try readLine(&input, allocator);
+    defer allocator.free(init_line);
+    const init = try std.json.parseFromSlice(std.json.Value, allocator, init_line, .{});
+    defer init.deinit();
+    if (!std.mem.eql(u8, init.value.object.get("method").?.string, "initialize")) return error.ExpectedInitialize;
+    // Exercise server-originated requests while initialize remains outstanding.
+    // The owner must answer these and continue waiting for the initialize reply.
+    try initServerRequests(io, &input, allocator, init_clients_marker);
+    try Io.sleep(io, .fromMilliseconds(120), .awake);
+    try writeRpc(io, init.value.object.get("id").?, .{ .protocolVersion = "2025-03-26", .capabilities = .{}, .serverInfo = .{ .name = "fixture", .version = "1" } });
+    const initialized_line = try readLine(&input, allocator);
+    defer allocator.free(initialized_line);
+    const initialized = try std.json.parseFromSlice(std.json.Value, allocator, initialized_line, .{});
+    defer initialized.deinit();
+    if (!std.mem.eql(u8, initialized.value.object.get("method").?.string, "notifications/initialized")) return error.ExpectedInitialized;
+    if (std.mem.eql(u8, mode, "mcp-upstream-eof")) return;
+    if (std.mem.eql(u8, mode, "mcp-upstream-invalid")) {
+        try Io.File.stdout().writeStreamingAll(io, "not-json\n");
+        return;
+    }
+
+    while (true) {
+        const first_line = readLine(&input, allocator) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+        defer allocator.free(first_line);
+        const first = try std.json.parseFromSlice(std.json.Value, allocator, first_line, .{});
+        defer first.deinit();
+        const first_method = first.value.object.get("method") orelse continue;
+        if (first_method != .string) return error.InvalidMethod;
+        if (std.mem.eql(u8, first_method.string, "initialize")) return error.RepeatedUpstreamInitialize;
+        if (std.mem.eql(u8, first_method.string, "notifications/cancelled")) continue;
+        if (std.mem.eql(u8, first_method.string, "tools/call")) {
+            const first_params = first.value.object.get("params") orelse .null;
+            const first_call_name = if (first_params == .object) first_params.object.get("name") orelse .null else .null;
+            if (first_call_name == .string and std.mem.eql(u8, first_call_name.string, "fullclose")) try writeMarker(io, fullclose_marker);
+            // The first call is deliberately left outstanding so another client
+            // can be issued; the next call is answered first, then the original.
+            const second_line = try readLine(&input, allocator);
+            defer allocator.free(second_line);
+            const second = try std.json.parseFromSlice(std.json.Value, allocator, second_line, .{});
+            defer second.deinit();
+            const first_name = first_call_name.string;
+            if (std.mem.eql(u8, second.value.object.get("method").?.string, "notifications/cancelled")) {
+                if (!std.mem.eql(u8, first_name, "cancel") and !std.mem.eql(u8, first_name, "fullclose")) return error.UnexpectedCancellation;
+                const cancel_params = second.value.object.get("params").?.object;
+                const request_id = cancel_params.get("requestId").?;
+                if (request_id != .integer or request_id.integer != first.value.object.get("id").?.integer) return error.BadWrappedCancel;
+                if (cancel_params.get("reason")) |reason| {
+                    if (reason == .string and std.mem.eql(u8, reason.string, "caller disconnected")) try writeMarker(io, fullclose_cancel_marker);
+                } else try writeMarker(io, explicit_cancel_marker);
+                const third_line = try readLine(&input, allocator);
+                defer allocator.free(third_line);
+                const third = try std.json.parseFromSlice(std.json.Value, allocator, third_line, .{});
+                defer third.deinit();
+                if (!std.mem.eql(u8, third.value.object.get("method").?.string, "tools/call")) return error.ExpectedSurvivingCall;
+                const third_params = third.value.object.get("params") orelse .null;
+                const third_name = if (third_params == .object) third_params.object.get("name") orelse .null else .null;
+                if (third_name != .string or !std.mem.eql(u8, third_name.string, "survivor")) return error.WrongSurvivorIdentity;
+                try writeRpc(io, first.value.object.get("id").?, .{ .late = true });
+                try writeRpc(io, third.value.object.get("id").?, .{ .which = "survivor" });
+            } else {
+                if (!std.mem.eql(u8, second.value.object.get("method").?.string, "tools/call")) return error.ExpectedConcurrentCall;
+                const second_params = second.value.object.get("params") orelse .null;
+                const second_name_value = if (second_params == .object) second_params.object.get("name") orelse .null else .null;
+                if (second_name_value != .string) return error.MissingSecondRequestIdentity;
+                const second_name = second_name_value.string;
+                if (std.mem.eql(u8, first_name, "slow") or std.mem.eql(u8, second_name, "slow")) {
+                    if (!((std.mem.eql(u8, first_name, "slow") and std.mem.eql(u8, second_name, "independent")) or (std.mem.eql(u8, second_name, "slow") and std.mem.eql(u8, first_name, "independent")))) return error.BadSlowPair;
+                    try writeLargeRpc(io, if (std.mem.eql(u8, first_name, "slow")) first.value.object.get("id").? else second.value.object.get("id").?);
+                    try writeRpc(io, if (std.mem.eql(u8, first_name, "independent")) first.value.object.get("id").? else second.value.object.get("id").?, .{ .which = "independent-survivor" });
+                } else {
+                    if (!((std.mem.eql(u8, first_name, "first") and std.mem.eql(u8, second_name, "second")) or (std.mem.eql(u8, first_name, "second") and std.mem.eql(u8, second_name, "first")))) return error.BadConcurrentPair;
+                    try writeRpc(io, if (std.mem.eql(u8, first_name, "second")) first.value.object.get("id").? else second.value.object.get("id").?, .{ .which = "second" });
+                    try writeRpc(io, if (std.mem.eql(u8, first_name, "first")) first.value.object.get("id").? else second.value.object.get("id").?, .{ .which = "first" });
+                }
+            }
+        } else if (std.mem.eql(u8, first_method.string, "not-supported")) {
+            try writeRpcError(io, first.value.object.get("id").?);
+        } else {
+            try writeRpc(io, first.value.object.get("id").?, .{ .ok = true });
+        }
+    }
+}
+
+
 fn pendingTask(io: Io, entered: *Io.Queue(u8), pending: *Io.Queue(u8)) !u8 {
     try entered.putOne(io, 1);
     return pending.getOne(io);
@@ -165,6 +352,15 @@ pub fn main(init: std.process.Init) !u8 {
             try writer.interface.writeAll(buffer[0..n]);
             try writer.interface.flush();
         }
+    } else if (std.mem.eql(u8, mode, "mcp-upstream") or std.mem.eql(u8, mode, "mcp-upstream-eof") or std.mem.eql(u8, mode, "mcp-upstream-invalid")) {
+        try mcpUpstream(
+            io,
+            mode,
+            init.environ_map.get("M8_TEST_MCP_INIT_CLIENTS_MARKER"),
+            init.environ_map.get("M8_TEST_MCP_CANCEL_MARKER"),
+            init.environ_map.get("M8_TEST_MCP_FULLCLOSE_MARKER"),
+            init.environ_map.get("M8_TEST_MCP_FULLCLOSE_CANCEL_MARKER"),
+        );
     } else if (std.mem.eql(u8, mode, "echo")) {
         var buffer: [16384]u8 = undefined;
         while (true) {
@@ -221,6 +417,9 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, mode, "terminate")) {
         try std.posix.raise(.TERM);
         return error.SignalDidNotTerminateFixture;
+    } else if (std.mem.eql(u8, mode, "startup-control-closed")) {
+        Io.File.stdin().close(io);
+        try Io.File.stdout().writeStreamingAll(io, "x");
     } else if (std.mem.eql(u8, mode, "reject")) {
         Io.File.stdin().close(io);
     } else if (std.mem.eql(u8, mode, "reject-diagnostics")) {

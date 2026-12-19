@@ -49,7 +49,16 @@ pub fn connect(io: Io, address: Io.net.UnixAddress, deadline: Io.Clock.Timestamp
     try tasks.concurrent(.stream, connectTask, .{ io, &address });
     try tasks.concurrent(.deadline, Io.Clock.Timestamp.wait, .{ deadline, io });
     return switch (try tasks.await()) {
-        .stream => |value| try value,
+        .stream => |value| blk: {
+            const stream = try value;
+            // Timer scheduling must not admit a connect completed past its
+            // absolute deadline merely because the stream is dequeued first.
+            if (deadline.raw.nanoseconds <= Io.Clock.awake.now(io).nanoseconds) {
+                stream.close(io);
+                break :blk error.Timeout;
+            }
+            break :blk stream;
+        },
         .deadline => |wait_result| blk: {
             try wait_result;
             break :blk error.Timeout;

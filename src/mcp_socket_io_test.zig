@@ -582,3 +582,52 @@ test "saturated Unix backlog settles bounded connect and preserves listener for 
     defer threaded.deinit();
     try boundedScenario(threaded.io(), saturatedConnect, .{threaded.io()});
 }
+
+fn lateConnectBeforeTimer(io: Io) !void {
+    const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-late-connect");
+    defer {
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+        allocator.free(dir);
+    }
+    const path = try std.fs.path.join(allocator, &.{ dir, "peer.sock" });
+    defer allocator.free(path);
+    const address = try Io.net.UnixAddress.init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const Clock = struct {
+        var original: Io = undefined;
+        var expired: std.atomic.Value(bool) = .init(false);
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .{ .nanoseconds = if (expired.load(.seq_cst)) 2 else 0 };
+        }
+        fn connect(userdata: ?*anyopaque, addr: *const Io.net.UnixAddress) Io.net.UnixAddress.ConnectError!Io.net.Socket.Handle {
+            const handle = try original.vtable.netConnectUnix(userdata, addr);
+            expired.store(true, .seq_cst);
+            return handle;
+        }
+        fn sleep(_: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {
+            // Hold the timer completion back even though the observed clock
+            // has expired: the connect result itself must enforce the deadline.
+            try original.sleep(.fromSeconds(30), .awake);
+        }
+    };
+    Clock.original = io;
+    Clock.expired = .init(false);
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    vtable.netConnectUnix = Clock.connect;
+    vtable.sleep = Clock.sleep;
+    const observed_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try std.testing.expectError(error.Timeout, connection.connect(observed_io, address, .{ .raw = .{ .nanoseconds = 1 }, .clock = .awake }));
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var byte: [1]u8 = undefined;
+    var vectors: [1][]u8 = .{&byte};
+    try std.testing.expectEqual(@as(usize, 0), try peer.read(io, &vectors));
+}
+
+test "Unix connect closes a late successful stream even when timer completion is delayed" {
+    var threaded: Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    try boundedScenario(threaded.io(), lateConnectBeforeTimer, .{threaded.io()});
+}
