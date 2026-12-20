@@ -238,6 +238,9 @@ fn command(
             .strip = if (small) true else null,
         }),
     });
+    // Mach-O retains local symbols with .strip alone. Drop them at link time
+    // without requiring a host strip tool or removing unwind tables.
+    exe.discard_local_symbols = small and target.result.os.tag == .macos;
     exe.root_module.addOptions("build_options", options(b, which, every, no_curl_dep, formats, split, layout, version, output_margin));
     return exe;
 }
