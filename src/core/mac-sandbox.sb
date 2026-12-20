@@ -167,6 +167,9 @@
   (remote ip "localhost:*")           ;;!! !no-loop
   (local unix-socket)                 ;;!! !no-loop
   (remote unix-socket))               ;;!! !no-loop
+;; A listener is checked against its local endpoint before it has a peer.
+(deny network-bind network-inbound (local ip "localhost:*"))
+(allow network-bind network-inbound (local ip "localhost:*")) ;;!! !no-loop
 
 ;; --- name resolution ---
 ;; Allow mDNSResponder after no-loop's deny so internet DNS still works.

@@ -367,6 +367,22 @@ test "a restriction takes away only the lines it is tagged on" {
     try testing.expect(std.mem.indexOf(u8, out, "(allow process-exec)") != null);
 }
 
+test "airgap retains loopback listeners unless no-loop is active" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const grant = "(allow network-bind network-inbound (local ip \"localhost:*\"))";
+    const deny = "(deny network-bind network-inbound (local ip \"localhost:*\"))";
+    const airgap = try res(arena, &.{"airgap"});
+    try testing.expect(std.mem.indexOf(u8, airgap, grant) != null);
+    try testing.expect(std.mem.indexOf(u8, airgap, "(allow network*)") == null);
+    for ([_][]const []const u8{ &.{"no-loop"}, &.{ "airgap", "no-loop" } }) |restrictions| {
+        const profile = try res(arena, restrictions);
+        try testing.expect(std.mem.indexOf(u8, profile, grant) == null);
+        try testing.expect(std.mem.indexOf(u8, profile, deny) != null);
+    }
+}
+
 test "restrictions only subtract, so combining them commutes" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
