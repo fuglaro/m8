@@ -16,7 +16,6 @@ fn expectReplyJson(expected: []const u8, actual: std.json.Value) !void {
 comptime {
     _ = @import("mcp_disconnect_test.zig");
     _ = @import("mcp_socket_io_test.zig");
-    _ = @import("mcp_runtime_test.zig");
     _ = @import("mcp_tls_io_test.zig");
 }
 

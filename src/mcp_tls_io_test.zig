@@ -34,6 +34,18 @@ fn respond(io: Io, output: Io.File, input: Io.File) !void {
 
 const Case = enum { trusted, wrong_host, untrusted, system_trust };
 
+fn openssl(io: Io) []const u8 {
+    if (@import("test_options").openssl) |path| return path;
+    if (@import("builtin").os.tag == .macos) {
+        // Apple's LibreSSL cannot bind s_server to HOST:PORT.
+        for ([_][]const u8{ "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl" }) |path| {
+            Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch continue;
+            return path;
+        }
+    }
+    return "openssl";
+}
+
 fn scenario(io: Io, case: Case) !void {
     const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-tls");
     defer {
@@ -55,11 +67,21 @@ fn scenario(io: Io, case: Case) !void {
     reservation.deinit(io);
     const endpoint = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port});
     defer allocator.free(endpoint);
+    const executable = openssl(io);
+    const diagnostics = try directory.createFile(io, "openssl.stderr", .{});
+    defer diagnostics.close(io);
+    errdefer {
+        std.debug.print("TLS test peer: {s}\n", .{executable});
+        if (directory.readFileAlloc(io, "openssl.stderr", allocator, .limited(8192))) |text| {
+            defer allocator.free(text);
+            std.debug.print("{s}", .{text});
+        } else |_| {}
+    }
     var child = try std.process.spawn(io, .{
-        .argv = &.{ @import("test_options").openssl, "s_server", "-accept", endpoint, "-cert", certificate, "-key", key, "-tls1_2" },
+        .argv = &.{ executable, "s_server", "-accept", endpoint, "-cert", certificate, "-key", key, "-tls1_2" },
         .stdin = .pipe,
         .stdout = .pipe,
-        .stderr = .inherit,
+        .stderr = .{ .file = diagnostics },
     });
     defer child.kill(io);
     // A port replacement race fails visibly at readiness, never passes or skips.

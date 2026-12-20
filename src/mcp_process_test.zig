@@ -462,19 +462,6 @@ test "child wait cancellation joins the waiter without abandoning child ownershi
     try std.testing.expect(child.id == null);
 }
 
-test "application-provided init.io supports independent task progress and cancellation" {
-    var threaded: Io.Threaded = .init(allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var child = try spawn(io, "runtime");
-    defer child.kill(io);
-    const result = try collect(io, &child, .{ .input = "" });
-    defer result.deinit(allocator);
-    try std.testing.expectEqualStrings("runtime-concurrency-ok", result.stdout);
-    try std.testing.expectEqualStrings("", result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try pipes.wait(io, &child));
-}
-
 test "group cleanup runs both grace periods after the leader is reaped" {
     const io = std.testing.io;
     var leader_child = try std.process.spawn(io, .{

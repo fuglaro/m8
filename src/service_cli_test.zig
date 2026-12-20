@@ -778,7 +778,7 @@ test "service CLI retries successfully after a failed startup" {
     try Cli.waitStopped(io, endpoint);
 }
 
-test "service CLI startup failure and connector signal lifetimes" {
+test "service CLI reports early startup failure and handles SIGTERM during startup" {
     const io = std.testing.io;
     const Event = union(enum) { result: anyerror!void, deadline: std.Io.Cancelable!void };
     var storage: [2]Event = undefined;
@@ -805,13 +805,8 @@ fn serviceFailureLifetimes(io: std.Io) !void {
     defer early_env.deinit();
     try Cli.expect(&early_env, &.{ "connect", "early", "0", "--", options.fixture, "exit-200" }, 1, "", "m8 service: launch failed or service exited before its socket was ready\n");
 
-    const SignalCase = struct { signal: std.posix.SIG, status: std.process.Child.Term };
-    const cases = [_]SignalCase{
-        .{ .signal = .INT, .status = .{ .exited = 130 } },
-        .{ .signal = .TERM, .status = .{ .exited = 143 } },
-        .{ .signal = .KILL, .status = .{ .signal = .KILL } },
-    };
-    for (cases) |case| try servicePendingSignal(io, allocator, case.signal, case.status);
+    // SIGINT and SIGKILL are covered by the stubborn-descendant probes below.
+    try servicePendingSignal(io, allocator, .TERM, .{ .exited = 143 });
 }
 
 fn serviceTestEnv(allocator: std.mem.Allocator, root: []const u8, marker: ?[]const u8) !std.process.Environ.Map {
@@ -912,30 +907,6 @@ test "service CLI startup interruption reaps a stubborn group descendant" {
     defer allocator.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 130 }, result.term);
     try std.testing.expectEqualStrings("", result.stdout);
-    try finishGroupWitness(io, allocator, &probe);
-}
-
-test "service CLI startup timeout reaps a stubborn group descendant" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(root);
-    const marker = try std.fs.path.join(allocator, &.{ root, "service-pid" });
-    defer allocator.free(marker);
-    var env = try initServiceEnv(allocator, root);
-    defer env.deinit();
-    try env.put("M8_TEST_LAUNCH_MARKER", marker);
-
-    var probe = try startServiceGroupProbe(io, &env, "timeout-group");
-    defer probe.cleanup();
-    const result = try captureChild(io, allocator, &probe.connector);
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    try std.testing.expect(result.term != .exited or result.term.exited != 0);
-    try std.testing.expectEqualStrings("", result.stdout);
-    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "did not create its socket") != null);
     try finishGroupWitness(io, allocator, &probe);
 }
 

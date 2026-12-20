@@ -3,6 +3,8 @@
 * :toolbox::bash
   > > Run a bash command.
   > > Use $TMPDIR instead of /tmp.
+  > :shield:workbench
+  > :shield:secure airgap
   >
   > ```bash
   > set -m

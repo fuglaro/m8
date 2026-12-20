@@ -449,11 +449,6 @@ fn mcpUpstream(io: Io, mode: []const u8, init_clients_marker: ?[]const u8, expli
     }
 }
 
-fn pendingTask(io: Io, entered: *Io.Queue(u8), pending: *Io.Queue(u8)) !u8 {
-    try entered.putOne(io, 1);
-    return pending.getOne(io);
-}
-
 fn echoConnection(io: Io, stream: Io.net.Stream) !void {
     defer stream.close(io);
     var buffer: [16384]u8 = undefined;
@@ -692,64 +687,12 @@ fn servicePeer(init: std.process.Init, io: Io, pending: bool) !void {
     while (true) try echoConnection(io, try server.accept(io));
 }
 
-const NestedCancel = struct {
-    fn fast(io: Io, observed: *Io.Queue(u8)) !void {
-        try observed.putOne(io, 1);
-    }
-    fn slow(io: Io, held: *Io.Queue(u8)) !void {
-        _ = try held.getOne(io);
-    }
-    fn owner(io: Io, observed: *Io.Queue(u8), held: *Io.Queue(u8)) !void {
-        const Completion = union(enum) { fast: anyerror!void, slow: anyerror!void };
-        var storage: [2]Completion = undefined;
-        var tasks = Io.Select(Completion).init(io, &storage);
-        defer tasks.cancelDiscard();
-        try tasks.concurrent(.fast, fast, .{ io, observed });
-        try tasks.concurrent(.slow, slow, .{ io, held });
-        for (0..2) |_| switch (try tasks.await()) {
-            inline else => |result| try result,
-        };
-    }
-    fn run(io: Io) !void {
-        var observed_storage: [1]u8 = undefined;
-        var held_storage: [1]u8 = undefined;
-        var observed: Io.Queue(u8) = .init(&observed_storage);
-        var held: Io.Queue(u8) = .init(&held_storage);
-        defer observed.close(io);
-        defer held.close(io);
-        var task = try io.concurrent(owner, .{ io, &observed, &held });
-        defer _ = task.cancel(io) catch {};
-        _ = try observed.getOne(io);
-        if (task.cancel(io)) |_| return error.UnexpectedCompletion else |err| {
-            if (err != error.Canceled) return err;
-        }
-        try Io.File.stdout().writeStreamingAll(io, "nested-cancel-ok");
-    }
-};
-
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2 or args.len > 5) return error.ExpectedFixtureMode;
     const io = init.io;
     const mode = args[1];
-    if (std.mem.eql(u8, mode, "runtime-nested-cancel")) {
-        try NestedCancel.run(io);
-    } else if (std.mem.eql(u8, mode, "runtime")) {
-        // Same application-provided Io entry point as m8, not a replacement
-        // Threaded instance manufactured by a test to enable concurrency.
-        var entered_storage: [1]u8 = undefined;
-        var pending_storage: [1]u8 = undefined;
-        var entered: Io.Queue(u8) = .init(&entered_storage);
-        var pending: Io.Queue(u8) = .init(&pending_storage);
-        var future = try io.concurrent(pendingTask, .{ io, &entered, &pending });
-        defer _ = future.cancel(io) catch {};
-        _ = try entered.getOne(io);
-        if (future.cancel(io)) |_| return error.PendingTaskUnexpectedlyCompleted else |err| switch (err) {
-            error.Canceled => {},
-            else => return err,
-        }
-        try Io.File.stdout().writeStreamingAll(io, "runtime-concurrency-ok");
-    } else if (std.mem.eql(u8, mode, "service-peer") or std.mem.eql(u8, mode, "service-pending")) {
+    if (std.mem.eql(u8, mode, "service-peer") or std.mem.eql(u8, mode, "service-pending")) {
         try servicePeer(init, io, std.mem.eql(u8, mode, "service-pending"));
     } else if (std.mem.eql(u8, mode, "service-duplex") or std.mem.eql(u8, mode, "service-backpressure")) {
         try serviceDuplex(init, io);

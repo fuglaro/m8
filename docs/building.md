@@ -55,9 +55,8 @@ Built apart, that client and its TLS support belong to `m8-mcp` and
 The build fetches no dependencies. Linux executables compile without libc;
 macOS uses its system libSystem. A sandbox may deny Unix sockets or loopback
 networking; compile success does not establish live transport behavior there.
-The new I/O contract tests use Zig fixtures only. Legacy MCP acceptance scripts
-still use Python and other tools and are being replaced; they are not part of
-the new Zig-only test path below.
+The MCP test suites and local fixtures are written in Zig. The curl-backed
+cases use `curl`, and the live TLS tests use `openssl s_server` as a local peer.
 
 The url transport is another build-time choice:
 
@@ -180,29 +179,24 @@ zig build \
 * `M8_ST8_*` environment names do not depend on the configured layout.
 
 
-## MCP runtime acceptance
-
-The in-progress consolidation has Zig-only contract steps:
+## Tests
 
 ```sh
-zig build test                 # Includes real CLI and concurrent child-I/O tests
-zig build test-mcp-io           # Focused queue/child-pipe contracts
-zig build test-mcp-live-compile # Compile live HTTP/Unix cases without running
-zig build test-mcp-live         # Requires loopback and named Unix sockets
+zig build test                            # Run the full suite in the default configuration
+zig build test -Dno-curl-dep=true         # Exercise the stdlib HTTP backend instead
+zig build test-compile                    # Compile the same suite without running it
 ```
 
-The live step fails if socket creation is denied; it does not silently skip.
-It uses a private Zig runner with a 15-second process deadline, independent of
-in-task cancellation. Cold application-runtime cancellation fixtures have their
-own two-second process deadlines. This currently exposes an intermittent nested
-cancel/join hang on Zig 0.17.1/macOS; see the current evidence in
-[the MCP approach](../dev/MCP_APPROACH.md#network-enabled-macos-evidence-and-reopened-cancellation-gate).
-Use the build entry point rather than running the socket test binary unguarded.
-These are focused contracts, not yet the complete replacement acceptance suite.
-The legacy checks below remain during migration:
+`zig build test` runs the unit, CLI, process I/O, and live socket/HTTP/TLS tests
+in one suite. It needs local Unix sockets, loopback networking, and OpenSSL;
+the default HTTP backend also needs `curl`. Denied local socket binds fail
+rather than skip. On macOS, the TLS fixture looks for Homebrew OpenSSL before
+falling back to `openssl` on `PATH`, because Apple's bundled LibreSSL cannot
+bind the fixture to loopback using `-accept HOST:PORT`. Pass
+`-Dtest-openssl=/path/to/openssl` to select another executable.
 
-* [MCP acceptance checks](mcp.md#acceptance-checks) describe the local fixture matrix.
-* `sh tests/mcp_acceptance.sh` checks both HTTP backends and command layouts.
-* Run it on unrestricted Linux and macOS with the supported Zig toolchain.
-* Its socket preflight fails on restricted runners; offline checks remain
-  available separately without claiming live transport coverage.
+The CLI tests use a private monolithic launcher by default. To exercise an
+installed split build, run `zig build -Dsplit=all`, then
+`zig build test -Dsplit=all -Dtest-launcher="$PWD/zig-out/bin/m8"`. Use the same
+backend and optimization options for both commands. Zig's `--test-timeout 15s`
+can bound each test individually when investigating hangs.

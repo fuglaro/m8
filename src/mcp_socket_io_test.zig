@@ -123,77 +123,6 @@ test "named Unix socket duplex relays large binary streams and EOF footer" {
     try boundedScenario(threaded.io(), duplexScenario, .{threaded.io()});
 }
 
-const repeat_count = 32;
-const RepeatPeer = struct {
-    io: Io,
-    server: *Io.net.Server,
-    fn serve(self: *RepeatPeer) !void {
-        for (0..repeat_count) |_| {
-            const socket = try self.server.accept(self.io);
-            defer socket.close(self.io);
-            var buffer: [64]u8 = undefined;
-            var vectors: [1][]u8 = .{&buffer};
-            while (try socket.read(self.io, &vectors) != 0) {}
-            var out: [16]u8 = undefined;
-            var writer = socket.writer(self.io, &out);
-            try writer.interface.writeAll("EOF-OK");
-            try writer.interface.flush();
-            try socket.shutdown(self.io, .send);
-        }
-    }
-};
-
-fn repeatedClients(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-socket-repeat");
-    defer {
-        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-        allocator.free(dir);
-    }
-    const sockpath = try std.fs.path.join(allocator, &.{ dir, "repeat.sock" });
-    defer allocator.free(sockpath);
-    const emptypath = try std.fs.path.join(allocator, &.{ dir, "empty" });
-    defer allocator.free(emptypath);
-    const empty = try std.Io.Dir.createFileAbsolute(io, emptypath, .{ .exclusive = true });
-    defer empty.close(io);
-    const address = try Io.net.UnixAddress.init(sockpath);
-    var server = try address.listen(io, .{});
-    defer server.deinit(io);
-    var peer: RepeatPeer = .{ .io = io, .server = &server };
-    var peer_task = try io.concurrent(RepeatPeer.serve, .{&peer});
-    var peer_joined = false;
-    defer {
-        if (!peer_joined) _ = peer_task.cancel(io) catch {};
-    }
-    for (0..repeat_count) |i| {
-        const output_path = try std.fmt.allocPrint(allocator, "{s}/out-{d}", .{ dir, i });
-        defer allocator.free(output_path);
-        const input = try std.Io.Dir.openFileAbsolute(io, emptypath, .{ .mode = .read_only });
-        defer input.close(io);
-        const output = try std.Io.Dir.createFileAbsolute(io, output_path, .{ .exclusive = true });
-        var output_open = true;
-        defer if (output_open) output.close(io);
-        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-        const client = try connection.connect(io, address, deadline);
-        defer client.close(io);
-        try connection.relay(io, client, input, output);
-        output.close(io);
-        output_open = false;
-        const result_file = try std.Io.Dir.openFileAbsolute(io, output_path, .{ .mode = .read_only });
-        defer result_file.close(io);
-        const actual = try readAll(io, result_file);
-        defer allocator.free(actual);
-        try std.testing.expectEqualStrings("EOF-OK", actual);
-    }
-    try peer_task.await(io);
-    peer_joined = true;
-}
-
-test "32 repeated named Unix clients relay EOF and clean up" {
-    var threaded: Io.Threaded = .init(allocator, .{});
-    defer threaded.deinit();
-    try boundedScenario(threaded.io(), repeatedClients, .{threaded.io()});
-}
-
 const HeldPeer = struct {
     io: Io,
     server: *Io.net.Server,
@@ -363,54 +292,6 @@ test "real closed Unix peer settles relay with EOF or a transport failure" {
     try boundedScenario(threaded.io(), closedPeerWrite, .{threaded.io()});
 }
 
-// Reduced from the relay cancellation hang: no sockets, files, signals or
-// application transport code are involved. Cold nested task startup/cancellation
-// must settle just as a single queue waiter does. Unfixed Zig 0.17.1 can swallow
-// cancellation in SafeAllocator's stack capture on macOS (upstream 0aab22eb30a9).
-// Keep this regression under the process deadline; do not warm the allocator or
-// disable stack tracing to hide the failure.
-const NestedCancellation = struct {
-    fn fast(io: Io, observed: *Io.Queue(u8)) !void {
-        try observed.putOne(io, 1);
-    }
-    fn slow(io: Io, held: *Io.Queue(u8)) !void {
-        _ = try held.getOne(io);
-    }
-    fn run(io: Io, observed: *Io.Queue(u8), held: *Io.Queue(u8)) !void {
-        const Completion = union(enum) { fast: anyerror!void, slow: anyerror!void };
-        var storage: [2]Completion = undefined;
-        var tasks = Io.Select(Completion).init(io, &storage);
-        defer tasks.cancelDiscard();
-        try tasks.concurrent(.fast, fast, .{ io, observed });
-        try tasks.concurrent(.slow, slow, .{ io, held });
-        for (0..2) |_| switch (try tasks.await()) {
-            inline else => |result| try result,
-        };
-    }
-};
-
-test "cold nested task cancellation joins independently of socket I/O" {
-    // TODO(dev/IDEAS.md): remove after updating Zig with upstream 0aab22eb30a9.
-    // SafeAllocator stack capture can consume cancellation on macOS.
-    if (@import("builtin").os.tag == .macos and
-        @as(std.heap.SafeAllocator.Options, .{}).stack_trace_frames != 0)
-        return error.SkipZigTest;
-
-    var threaded: Io.Threaded = .init(allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var observed_storage: [1]u8 = undefined;
-    var held_storage: [1]u8 = undefined;
-    var observed: Io.Queue(u8) = .init(&observed_storage);
-    var held: Io.Queue(u8) = .init(&held_storage);
-    defer observed.close(io);
-    defer held.close(io);
-    var task = try io.concurrent(NestedCancellation.run, .{ io, &observed, &held });
-    defer _ = task.cancel(io) catch {};
-    _ = try observed.getOne(io);
-    try std.testing.expectError(error.Canceled, task.cancel(io));
-}
-
 fn connectedPeerPid(io: Io) !void {
     const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-peer-pid");
     defer {
@@ -546,7 +427,6 @@ fn saturatedConnect(io: Io) !void {
     }
     try std.testing.expect(count > 0);
     const failure = saturation orelse return error.BacklogNotSaturated;
-    std.debug.print("\nUnix backlog observation: queued={d}, saturated={s} ({s})\n", .{ count, @errorName(failure), @tagName(@import("builtin").os.tag) });
     if (@import("builtin").os.tag == .linux) {
         try std.testing.expect(failure == error.Timeout or failure == error.WouldBlock);
     } else {

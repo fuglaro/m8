@@ -85,26 +85,10 @@ For command syntax, see `m8 service --help`.
 
 ## Verification
 
-Service checks are Zig-owned; the former Python integration and shell harnesses
-are retired. Compile before running the independently bounded roots:
-
-```sh
-zig build test-mcp-suite-service-inline-compile \
-  test-mcp-suite-service-cli-compile test-mcp-suite-service-cli-lifecycle-compile \
-  test-mcp-io-bounded-compile
-zig build test-mcp-suite-service-inline test-mcp-suite-service-cli \
-  test-mcp-suite-service-cli-lifecycle test-mcp-io-bounded
-```
-
-Each executed root has its own 15-second process deadline. The CLI roots contain
-12 contract tests and six lifecycle tests. They cover literal and binary input,
-EOF, diagnostics, exit/signal statuses, large simultaneous input/output,
-configuration precedence, endpoint authority, startup failure and interruption,
-concurrent launch/retry, detached reuse, stale recovery, listing and stop
-selection, and stubborn process-group cleanup. The I/O root checks borrowed
-source/destination lifetime, refused input, broken output, and cancellation/join.
-
-Live checks require local Unix socket binding; denied binds fail rather than
-successfully skip the lifecycle assertions. For installed monolithic/split and
-curl/stdlib coverage, use `sh tests/mcp_acceptance.sh`; see
-[MCP acceptance status](mcp.md#acceptance-status) for results and scope.
+Run `zig build test` for the service unit and CLI checks. They cover streaming
+and EOF, exit and signal statuses, configuration precedence, endpoint safety,
+concurrent startup, detached reuse, stale recovery, and process-group cleanup.
+The I/O cases check that canceled work stops without consuming or closing a
+borrowed stream. Local Unix socket binding is required; denied binds fail
+rather than skip. See [Building: Tests](building.md#tests) for prerequisites and
+how to test an installed split build.

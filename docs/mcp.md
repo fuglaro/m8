@@ -179,7 +179,10 @@ command reference.
 
 ## Acceptance status
 
-**Final status: PASS**, superseding earlier smoke-only, pending-race, and
+Run `zig build test` for current verification; see [Building: Tests](building.md#tests).
+The acceptance matrix and its filtered targets have been retired.
+
+**Historical matrix result: PASS**, superseding earlier smoke-only, pending-race, and
 partial-matrix checkpoints below and elsewhere in historical development notes.
 On each of macOS and Linux, all eight combinations of monolithic/split,
 curl/stdlib, and Debug/ReleaseFast completed five independent invocations per

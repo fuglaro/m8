@@ -7,6 +7,9 @@ comptime {
     _ = @import("mcp_protocol_cli_test.zig");
     _ = @import("mcp_http_owner_test.zig");
     _ = @import("mcp_resource_test.zig");
+    _ = @import("mcp_process_test.zig");
+    _ = @import("mcp_http_io_test.zig");
+    _ = @import("command/mcp/http_request.zig");
     _ = @import("main.zig");
     _ = @import("m8/sigil.zig");
     _ = @import("m8/markdown.zig");
