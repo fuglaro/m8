@@ -14,13 +14,14 @@ pub const Config = struct {
 pub const Reply = struct {
     allocator: std.mem.Allocator,
     method: []const u8,
-    expected_id: ?[]const u8 = null,
+    expected_id: ?i64,
     sent_session: bool,
     body: std.ArrayList(u8) = .empty,
     line: std.ArrayList(u8) = .empty,
     event_data: std.ArrayList(u8) = .empty,
     events: std.ArrayList([]const u8) = .empty,
-    final: ?[]const u8 = null,
+    // Borrowed from the result arena until the owner consumes it.
+    final: ?std.json.Value = null,
     session: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     status: u16 = 0,
@@ -28,16 +29,8 @@ pub const Reply = struct {
     sse: bool = false,
     received: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, payload: []const u8, method: []const u8, sent_session: bool) !Reply {
-        var result: Reply = .{ .allocator = allocator, .method = method, .sent_session = sent_session };
-        errdefer result.deinit();
-        if (std.mem.eql(u8, method, "POST")) {
-            const envelope = try rpc_envelope.validEnvelope(allocator, payload);
-            if (get(envelope, "method") != null) if (get(envelope, "id")) |id| {
-                result.expected_id = try std.json.Stringify.valueAlloc(allocator, id, .{});
-            };
-        }
-        return result;
+    pub fn init(allocator: std.mem.Allocator, expected_id: ?i64, method: []const u8, sent_session: bool) Reply {
+        return .{ .allocator = allocator, .method = method, .sent_session = sent_session, .expected_id = expected_id };
     }
 
     /// Set final HTTP metadata. Header parsing itself remains the transport's responsibility.
@@ -100,9 +93,11 @@ pub const Reply = struct {
         const envelope = try rpc_envelope.validEnvelope(self.allocator, self.body.items);
         if (self.expected_id) |expected| {
             const received = get(envelope, "id") orelse return error.ResponseIdMismatch;
-            if (get(envelope, "method") != null or !std.mem.eql(u8, expected, try std.json.Stringify.valueAlloc(self.allocator, received, .{}))) return error.ResponseIdMismatch;
+            if (get(envelope, "method") != null or received != .integer or received.integer != expected) return error.ResponseIdMismatch;
         }
-        self.final = try std.json.Stringify.valueAlloc(self.allocator, envelope, .{});
+        // A notification is not a local reply, even for an id-less POST.
+        if (get(envelope, "method") == null or get(envelope, "id") != null)
+            self.final = envelope;
         self.complete = true;
     }
 
@@ -123,20 +118,18 @@ pub const Reply = struct {
     }
 
     fn finishEvent(self: *Reply) !void {
+        defer self.event_data.clearRetainingCapacity();
         const envelope = try rpc_envelope.validEnvelope(self.allocator, self.event_data.items);
-        const encoded = try std.json.Stringify.valueAlloc(self.allocator, envelope, .{});
-        errdefer self.allocator.free(encoded);
-        const is_response = get(envelope, "method") == null;
-        if (self.expected_id) |expected| if (is_response) {
-            const id = get(envelope, "id") orelse return error.ResponseIdMismatch;
-            if (std.mem.eql(u8, expected, try std.json.Stringify.valueAlloc(self.allocator, id, .{}))) {
-                self.final = encoded;
-                self.complete = true;
-                return;
-            }
-        };
-        if (!is_response) try self.events.append(self.allocator, encoded) else self.allocator.free(encoded);
-        self.event_data.clearRetainingCapacity();
+        const id = get(envelope, "id") orelse return; // Ignore notifications.
+        if (get(envelope, "method") != null) {
+            const encoded = try std.json.Stringify.valueAlloc(self.allocator, envelope, .{});
+            errdefer self.allocator.free(encoded);
+            try self.events.append(self.allocator, encoded);
+        } else if (self.expected_id) |expected| {
+            if (id != .integer or id.integer != expected) return;
+            self.final = envelope;
+            self.complete = true;
+        }
     }
 
     pub fn deinit(self: *Reply) void {
@@ -145,8 +138,6 @@ pub const Reply = struct {
         self.event_data.deinit(self.allocator);
         for (self.events.items) |event| self.allocator.free(event);
         self.events.deinit(self.allocator);
-        if (self.expected_id) |value| self.allocator.free(value);
-        if (self.final) |value| self.allocator.free(value);
         if (self.session) |value| self.allocator.free(value);
         if (self.content_type) |value| self.allocator.free(value);
         self.* = undefined;
@@ -167,24 +158,25 @@ fn validContentType(value: ?[]const u8) bool {
     return std.ascii.eqlIgnoreCase(media, "application/json") or std.ascii.eqlIgnoreCase(media, "text/event-stream");
 }
 
-test "incremental SSE retains events and completes at matching response before EOF" {
+test "incremental SSE ignores progress and completes at matching response before EOF" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var r = try Reply.init(a, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":1}", "POST", false);
+    var r = Reply.init(a, 1, "POST", false);
     defer r.deinit();
     try r.begin(200, null, "text/event-stream");
     try r.feed("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\n\r\n", false);
-    try std.testing.expectEqual(@as(usize, 1), r.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), r.events.items.len);
     try r.feed("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\n", false);
     try std.testing.expect(r.complete);
-    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", r.final.?);
+    try std.testing.expectEqual(@as(i64, 1), get(r.final.?, "id").?.integer);
+    try std.testing.expect(get(r.final.?, "result").? == .object);
 }
 
 test "404 expires an outgoing session without a response session header" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var r = try Reply.init(arena.allocator(), "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":2}", "POST", true);
+    var r = Reply.init(arena.allocator(), 2, "POST", true);
     defer r.deinit();
     try std.testing.expectError(error.SessionExpired, r.begin(404, null, null));
 }
@@ -192,7 +184,7 @@ test "404 expires an outgoing session without a response session header" {
 test "202 accepts notifications without an id" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var r = try Reply.init(arena.allocator(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "POST", false);
+    var r = Reply.init(arena.allocator(), null, "POST", false);
     defer r.deinit();
     try r.begin(202, null, null);
     try std.testing.expect(r.complete);
@@ -202,7 +194,7 @@ test "SSE supports UTF-8 multiline data and ignores unrelated responses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var r = try Reply.init(a, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}", "POST", false);
+    var r = Reply.init(a, 1, "POST", false);
     defer r.deinit();
     try r.begin(200, null, "text/event-stream");
     try r.feed("data: {\"jsonrpc\":\"2.0\",\"id\":99,\n", false);
@@ -210,14 +202,26 @@ test "SSE supports UTF-8 multiline data and ignores unrelated responses" {
     try r.feed("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n", false);
     try r.feed("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\n", false);
     try std.testing.expect(r.complete);
-    try std.testing.expectEqual(@as(usize, 1), r.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), r.events.items.len);
+}
+
+test "a JSON notification never becomes a local reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const notice = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}";
+    var r = Reply.init(arena.allocator(), null, "POST", false);
+    defer r.deinit();
+    try r.begin(200, null, "application/json");
+    try r.feed(notice, true);
+    try std.testing.expect(r.complete);
+    try std.testing.expect(r.final == null);
 }
 
 test "fragmented JSON and interim-independent Reply body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var r = try Reply.init(a, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":2}", "POST", false);
+    var r = Reply.init(a, 2, "POST", false);
     defer r.deinit();
     try r.begin(200, null, "application/json");
     try r.feed("{\"jsonrpc\":\"2.0\",\"id\":2,", false);

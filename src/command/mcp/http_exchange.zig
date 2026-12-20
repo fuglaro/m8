@@ -19,7 +19,10 @@ pub const Exchange = struct {
     response: std.ArrayList(u8) = .empty,
     headers_done: bool = false,
 
-    pub fn init(ctx: api.Ctx, allocator: std.mem.Allocator, cfg: Config, payload: []const u8, session: ?[]const u8, protocol: ?[]const u8, method: []const u8) !Exchange {
+    pub fn init(ctx: api.Ctx, allocator: std.mem.Allocator, cfg: Config, request: http_request.Request) !Exchange {
+        const method = @tagName(request.method);
+        const session = request.session;
+        const protocol = request.protocol;
         if (cfg.timeout == 0 or (!std.mem.eql(u8, method, "POST") and !std.mem.eql(u8, method, "DELETE")) or
             (session != null and !response.validSession(session.?)) or std.mem.indexOfAny(u8, protocol orelse "", "\r\n") != null or
             std.mem.indexOfAny(u8, cfg.token orelse "", "\r\n") != null) return error.InvalidConfiguration;
@@ -30,15 +33,14 @@ pub const Exchange = struct {
         if (std.mem.eql(u8, method, "POST")) {
             try line(allocator, &input, "header", "Content-Type: application/json");
             try line(allocator, &input, "header", "Accept: application/json, text/event-stream");
-            try line(allocator, &input, "data-binary", payload);
+            try line(allocator, &input, "data-binary", request.payload);
         }
         if (cfg.token) |token| try line(allocator, &input, "header", try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{token}));
         if (session) |sid| try line(allocator, &input, "header", try std.fmt.allocPrint(allocator, "MCP-Session-Id: {s}", .{sid}));
         if (protocol) |version| try line(allocator, &input, "header", try std.fmt.allocPrint(allocator, "MCP-Protocol-Version: {s}", .{version}));
         if (input.items.len > response.limit) return error.FrameLimit;
 
-        var reply = try Reply.init(allocator, payload, method, session != null);
-        errdefer reply.deinit();
+        const reply = Reply.init(allocator, request.expected_id, method, session != null);
         const owned_input = try input.toOwnedSlice(allocator);
         errdefer allocator.free(owned_input);
         var exchange: Exchange = .{
@@ -160,7 +162,7 @@ pub fn run(ctx: api.Ctx, allocator: std.mem.Allocator, cfg: Config, request: htt
     result.* = .{ .allocator = allocator, .arena = .init(allocator), .reply = undefined };
     errdefer result.deinit();
     const a = result.arena.allocator();
-    var exchange = try Exchange.init(ctx, a, cfg, request.payload, request.session, request.protocol, @tagName(request.method));
+    var exchange = try Exchange.init(ctx, a, cfg, request);
     var completion_storage: [4]RunCompletion = undefined;
     var tasks = std.Io.Select(RunCompletion).init(ctx.io, &completion_storage);
     var exchange_owned = true;
@@ -300,13 +302,14 @@ test "curl exchange runner validates before spawning and returns compatible resu
     var invocation = try @import("../../command_input_test.zig").Invocation.init();
     defer invocation.deinit();
     const ctx = invocation.ctx(&.{}, null);
-    const request: http_request.Request = .{ .payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}" };
+    const request: http_request.Request = .{ .payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .expected_id = 1 };
     const cfg: Config = .{ .url = "http://127.0.0.1/", .token = null, .timeout = 1 };
     var invalid = cfg;
     invalid.timeout = 0;
     try std.testing.expectError(error.InvalidConfiguration, run(ctx, std.testing.allocator, invalid, request));
     try std.testing.expectError(error.Timeout, run(ctx, std.testing.allocator, cfg, .{
         .payload = request.payload,
+        .expected_id = 1,
         .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = 0 } },
     }));
 }
@@ -315,14 +318,14 @@ test "curl exchange publishes owned precompletion server events" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":1}";
-    var reply = try Reply.init(arena.allocator(), payload, "POST", false);
+    var reply = Reply.init(arena.allocator(), 1, "POST", false);
     defer reply.deinit();
     try reply.begin(200, "curl-precompletion-session", "text/event-stream");
-    try reply.feed("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n", false);
+    try reply.feed("data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":2}\n\n", false);
     var storage: [1]http_request.Message = undefined;
     var queue: std.Io.Queue(http_request.Message) = .init(&storage);
     defer queue.close(std.testing.io);
-    try publishEvents(std.testing.io, .{ .payload = payload, .exchange_id = 44, .events = &queue }, &reply);
+    try publishEvents(std.testing.io, .{ .payload = payload, .expected_id = 1, .exchange_id = 44, .events = &queue }, &reply);
     const event = try queue.getOne(std.testing.io);
     defer event.deinit();
     try std.testing.expectEqual(@as(u64, 44), event.exchange_id);

@@ -68,13 +68,15 @@ fn scenario(io: Io, case: Case) !void {
     const url = try std.fmt.allocPrint(allocator, "https://{s}:{d}/", .{ host, port });
     defer allocator.free(url);
     const cfg: http.Config = .{ .url = url, .token = null, .timeout = 3 };
-    const request: http.Request = .{ .payload = payload };
+    const request: http.Request = .{ .payload = payload, .expected_id = 7 };
     if (case == .trusted) {
         var responder = try io.concurrent(respond, .{ io, child.stdout.?, child.stdin.? });
         defer _ = responder.cancel(io) catch {};
         const result = try http.testing.runWithTrust(allocator, io, cfg, request, .{ .der = assets.ca_der, .now = clock });
         defer result.deinit();
-        try std.testing.expectEqualStrings(answer, result.reply.final.?);
+        const encoded = try std.json.Stringify.valueAlloc(allocator, result.reply.final.?, .{});
+        defer allocator.free(encoded);
+        try std.testing.expectEqualStrings(answer, encoded);
         try responder.await(io);
     } else if (case == .system_trust) {
         try std.testing.expectError(error.TlsInitializationFailed, http.run(allocator, io, cfg, request));

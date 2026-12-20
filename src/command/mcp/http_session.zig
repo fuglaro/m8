@@ -160,6 +160,7 @@ const Owner = struct {
             self.next_identity = std.math.add(u64, self.next_identity, 1) catch return error.IdentityExhausted;
             const input: http_request.Request = .{
                 .payload = try a.dupe(u8, payload),
+                .expected_id = if (client) |i| self.clients[i].wrapped_id else if (kind == .initialize) 0 else null,
                 .session = if (self.session) |sid| try a.dupe(u8, sid) else null,
                 .protocol = if (kind == .initialize) null else protocol,
                 .method = if (kind == .delete) .DELETE else .POST,
@@ -173,19 +174,19 @@ const Owner = struct {
         return error.TooManyExchanges;
     }
 
-    fn queue(self: *Owner, i: usize, bytes: []const u8, final: bool) !void {
+    fn queueReply(self: *Owner, i: usize, bytes: []const u8) !void {
         const cl = &self.clients[i];
         if (bytes.len + 1 > frame_limit -| cl.output.items.len) return error.FrameLimit;
         try cl.output.appendSlice(cl.arena.allocator(), bytes);
         try cl.output.append(cl.arena.allocator(), '\n');
-        cl.done = final;
+        cl.done = true;
     }
 
     fn failClient(self: *Owner, i: usize, text: []const u8) !void {
         const cl = &self.clients[i];
         if (cl.request) |request| {
             if (get(request, "id")) |id| {
-                try self.queue(i, try broker.rpcError(cl.arena.allocator(), cl.original_id orelse id, -32603, text), true);
+                try self.queueReply(i, try broker.rpcError(cl.arena.allocator(), cl.original_id orelse id, -32603, text));
                 return;
             }
         }
@@ -239,9 +240,9 @@ const Owner = struct {
                 self.closeClient(i);
                 return;
             };
-            try self.queue(i, try broker.response(a, id, self.profile.?), true);
+            try self.queueReply(i, try broker.response(a, id, self.profile.?));
         } else if (std.mem.eql(u8, method.string, "ping")) {
-            if (get(request, "id")) |id| try self.queue(i, try broker.response(a, id, .{ .object = .empty }), true) else self.closeClient(i);
+            if (get(request, "id")) |id| try self.queueReply(i, try broker.response(a, id, .{ .object = .empty })) else self.closeClient(i);
         } else {
             var forwarded = request;
             if (get(request, "id")) |id| {
@@ -261,15 +262,14 @@ const Owner = struct {
         const a = t.arena.allocator();
         const msg = try broker.validEnvelope(a, bytes);
         const method = get(msg, "method") orelse return;
-        if (get(msg, "id")) |id| {
-            const reply = if (method == .string and std.mem.eql(u8, method.string, "ping"))
-                try broker.response(a, id, .{ .object = .empty })
-            else if (method == .string and std.mem.eql(u8, method.string, "roots/list"))
-                try broker.response(a, id, self.root_result)
-            else
-                try broker.rpcError(a, id, -32601, "method not found");
-            try self.start(.answer, null, reply);
-        } else if (t.client) |i| try self.queue(i, bytes, false);
+        const id = get(msg, "id") orelse return;
+        const reply = if (method == .string and std.mem.eql(u8, method.string, "ping"))
+            try broker.response(a, id, .{ .object = .empty })
+        else if (method == .string and std.mem.eql(u8, method.string, "roots/list"))
+            try broker.response(a, id, self.root_result)
+        else
+            try broker.rpcError(a, id, -32601, "method not found");
+        try self.start(.answer, null, reply);
     }
 
     fn cacheProfile(self: *Owner, result: std.json.Value) !void {
@@ -290,8 +290,7 @@ const Owner = struct {
             self.session = try self.session_arena.allocator().dupe(u8, ex.session.?);
         switch (t.kind) {
             .initialize => {
-                const bytes = ex.final orelse return error.InvalidInitReply;
-                const msg = try broker.validEnvelope(t.arena.allocator(), bytes);
+                const msg = ex.final orelse return error.InvalidInitReply;
                 const result = get(msg, "result") orelse return error.InvalidInitReply;
                 try self.cacheProfile(result);
                 self.closeTransfer(t);
@@ -307,11 +306,11 @@ const Owner = struct {
             },
             .call => {
                 if (t.client) |i| {
-                    if (ex.final) |bytes| {
+                    if (ex.final) |parsed| {
                         const cl = &self.clients[i];
-                        var reply = try broker.validEnvelope(cl.arena.allocator(), bytes);
-                        if (cl.original_id) |id| try reply.object.put(cl.arena.allocator(), "id", id);
-                        try self.queue(i, try json(cl.arena.allocator(), reply), true);
+                        var reply = parsed;
+                        if (cl.original_id) |id| reply.object.getPtr("id").?.* = id;
+                        try self.queueReply(i, try json(cl.arena.allocator(), reply));
                     } else self.closeClient(i);
                 }
                 self.closeTransfer(t);
@@ -354,13 +353,6 @@ const Owner = struct {
                 return;
             };
         }
-    }
-
-    fn memory(self: *Owner) usize {
-        var total = self.session_arena.queryCapacity() + self.profile_arena.queryCapacity();
-        for (&self.clients) |*cl| total += cl.arena.queryCapacity();
-        for (&self.transfers) |*t| total += t.arena.queryCapacity();
-        return total;
     }
 };
 
@@ -554,8 +546,8 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
     }
     var budget: Budget = .{};
     const allocator = budget.allocator();
-    // Queue disposal runs after all groups are joined, but before budget storage
-    // leaves this scope. All result/message allocations borrow this allocator.
+    // All owner arenas and worker results share this budget. Queued results
+    // and messages retain their charges until disposal.
     var owner: Owner = .{ .ctx = ctx, .cfg = cfg, .events = &events, .allocator = allocator, .root_result = try broker.roots(ctx), .clients = undefined, .session_arena = .init(allocator), .profile_arena = .init(allocator) };
     for (&owner.clients) |*cl| cl.* = .{ .arena = .init(allocator) };
     for (&owner.transfers) |*t| t.arena = .init(allocator);
@@ -599,7 +591,7 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 cl.watching = true;
             }
         };
-        if (budget.exhausted.load(.acquire) or owner.memory() > aggregate_limit) return error.AggregateLimit;
+        if (budget.exhausted.load(.acquire)) return error.AggregateLimit;
         if (owner.phase == .stopping) {
             var active = false;
             for (owner.transfers) |t| active = active or t.active;

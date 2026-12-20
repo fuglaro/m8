@@ -83,8 +83,9 @@ bearing process arguments or temporary files.
 JSON responses and incremental SSE events are supported. A matching SSE result
 completes a request without waiting for stream EOF. Server requests such as ping
 and roots/list receive separate POST replies while the original stream remains
-open. Notifications can be delivered to the owning local connection. Session
-and protocol headers are retained.
+open. Incoming notifications, including progress, are ignored. The local
+connection receives only its matching reply. Session and protocol headers are
+retained.
 
 `-Dno-curl-dep=true` selects the standard-library `std.http.Client` exchange in
 the same owner, with standard TLS. Both backends share JSON/SSE response policy;
@@ -137,20 +138,18 @@ The direct HTTP owner admits at most 64 local clients and 80 HTTP exchanges
 (the extra slots accommodate lifecycle and server-response POSTs). Each socket
 carries one request, accepting CRLF or a final unterminated record at read EOF.
 Input, encoded curl configuration, response streams and per-client output are
-bounded at 64 MiB; response headers are bounded at 64 KiB. Aggregate arena
-capacity plus native stack mappings is checked against 256 MiB at each loop turn. These are finite,
-turn-boundary budgets, not an RSS ceiling; JSON encoding/parsing can temporarily
-overshoot. A shared budget failure closes the owner and its exchanges rather
-than replaying uncertain work.
+bounded at 64 MiB; response headers are bounded at 64 KiB. One allocator enforces
+a 256 MiB aggregate cap before allocating memory for client, session, and exchange
+arenas, including results and messages waiting in queues. A shared budget failure
+closes the owner and its exchanges rather than replaying uncertain work.
 
 The owner consumes typed accept, read, write, exchange, disconnect, deadline and
 signal completions from a bounded event queue. Client socket I/O and HTTP
 exchanges can progress independently; the owner alone mutates session state.
 Waits use absolute exchange/client deadlines with no recurring service-wide idle
 probe. Curl children are stopped and reaped on completion, timeout, disconnect
-and shutdown. A SIGCHLD wake is not an interruption. Standard HTTP/TLS connection
-allocations and runtime task stacks add memory outside the arena budget; these
-budgets are not an RSS ceiling.
+and shutdown. A SIGCHLD wake is not an interruption. Runtime task stacks and curl child processes are outside the allocator budget,
+so this is not an RSS ceiling.
 
 Signal and child-exit notifications share a nonblocking, close-on-exec wake
 pipe; handlers do not reap children. Pipe exchange/relay waits and persistent

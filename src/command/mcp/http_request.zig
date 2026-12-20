@@ -24,6 +24,8 @@ pub const Message = struct {
 
 pub const Request = struct {
     payload: []const u8,
+    // The session validates/builds the payload and assigns upstream request IDs.
+    expected_id: ?i64,
     method: enum { POST, DELETE } = .POST,
     session: ?[]const u8 = null,
     protocol: ?[]const u8 = null,
@@ -123,7 +125,7 @@ fn exchange(allocator: std.mem.Allocator, io: Io, cfg: Config, input: Request, t
     result.* = .{ .allocator = allocator, .arena = .init(allocator), .reply = undefined };
     errdefer result.deinit();
     const a = result.arena.allocator();
-    result.reply = try response.Reply.init(a, input.payload, @tagName(input.method), input.session != null);
+    result.reply = response.Reply.init(a, input.expected_id, @tagName(input.method), input.session != null);
     var headers: std.ArrayList(std.http.Header) = .empty;
     // Build all extra headers before exposing their stable slice to Request.
     try headers.append(a, .{ .name = "Accept", .value = "application/json, text/event-stream" });
@@ -234,18 +236,19 @@ test "ordinary HTTP exchange rejects unsafe configuration before starting work" 
     const cfg: Config = .{ .url = "http://127.0.0.1/", .token = null, .timeout = 1 };
     var bad = cfg;
     bad.token = "secret\r\ninjected: value";
-    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, bad, .{ .payload = payload }));
+    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, bad, .{ .payload = payload, .expected_id = 1 }));
     var oversized: [header_limit]u8 = @splat('x');
     bad = cfg;
     bad.token = &oversized;
-    try std.testing.expectError(error.HeaderLimit, run(std.testing.allocator, io, bad, .{ .payload = payload }));
+    try std.testing.expectError(error.HeaderLimit, run(std.testing.allocator, io, bad, .{ .payload = payload, .expected_id = 1 }));
     bad = cfg;
     bad.url = "https://user:password@example.com/";
-    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, bad, .{ .payload = payload }));
-    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, cfg, .{ .payload = payload, .session = "bad session" }));
-    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, cfg, .{ .payload = payload, .protocol = "bad\nversion" }));
+    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, bad, .{ .payload = payload, .expected_id = 1 }));
+    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, cfg, .{ .payload = payload, .expected_id = 1, .session = "bad session" }));
+    try std.testing.expectError(error.InvalidConfiguration, run(std.testing.allocator, io, cfg, .{ .payload = payload, .expected_id = 1, .protocol = "bad\nversion" }));
     try std.testing.expectError(error.Timeout, run(std.testing.allocator, io, cfg, .{
         .payload = payload,
+        .expected_id = 1,
         .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = 0 } },
     }));
 }
@@ -256,13 +259,13 @@ fn exerciseEventOwnership(allocator: std.mem.Allocator) !void {
     defer arena.deinit();
     const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}";
     const event = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"server\"}";
-    var reply = try response.Reply.init(arena.allocator(), payload, "POST", false);
+    var reply = response.Reply.init(arena.allocator(), 1, "POST", false);
     try reply.begin(200, "precompletion-session", "text/event-stream");
     try reply.feed("data: " ++ event ++ "\n\n", false);
     var storage: [1]Message = undefined;
     var queue: Io.Queue(Message) = .init(&storage);
     defer queue.close(io);
-    const input: Request = .{ .payload = payload, .exchange_id = 0x5eed, .events = &queue };
+    const input: Request = .{ .payload = payload, .expected_id = 1, .exchange_id = 0x5eed, .events = &queue };
     try publish(allocator, io, input, &reply);
     const message = try queue.getOne(io);
     defer message.deinit();
@@ -284,21 +287,21 @@ test "ordinary HTTP event ownership survives transfer, closed queue, and allocat
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseEventOwnership, .{});
 }
 
-fn exerciseInvalidPayload(allocator: std.mem.Allocator) !void {
-    const result = exchange(allocator, std.testing.io, .{
-        .url = "http://127.0.0.1/",
-        .token = null,
-        .timeout = 1,
-    }, .{ .payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[" }, null) catch |err| switch (err) {
+fn exerciseInvalidReply(allocator: std.mem.Allocator) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var reply = response.Reply.init(arena.allocator(), 1, "POST", false);
+    defer reply.deinit();
+    try reply.begin(200, null, "application/json");
+    reply.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[", true) catch |err| switch (err) {
         error.InvalidJson => return,
         else => return err,
     };
-    result.deinit();
-    return error.InvalidPayloadAccepted;
+    return error.InvalidReplyAccepted;
 }
 
-test "ordinary HTTP result arena is released on invalid payload and allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseInvalidPayload, .{});
+test "ordinary HTTP reply allocations are released on invalid JSON and allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseInvalidReply, .{});
 }
 
 fn signalThenSend(io: Io, queue: *Io.Queue(Message), entered: *Io.Queue(u8), message: Message) !void {

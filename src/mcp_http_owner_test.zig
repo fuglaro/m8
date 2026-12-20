@@ -1688,9 +1688,10 @@ const PublicHttpPeer = struct {
                 const id = try expectCall(call, "sse");
                 const unrelated = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"unrelated\":true}}\r\n\r\n";
                 const comment = ": valid keepalive\r\n\r\n";
+                const progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"test\",\"progress\":1}}\r\n\r\n";
                 const final = try std.fmt.allocPrint(allocator, "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"fragmented-sse\"}}}}\r\n\r\n", .{id});
                 defer allocator.free(final);
-                try fragmentedResponse(self.io, call, session, &.{ unrelated, comment, "event: message\r\n", "data: ", final[std.mem.indexOf(u8, final, "data: ").? + 6 ..] });
+                try fragmentedResponse(self.io, call, session, &.{ unrelated, comment, progress, "event: message\r\n", "data: ", final[std.mem.indexOf(u8, final, "data: ").? + 6 ..] });
             },
             .server_request_sse => {
                 var call = try receiveHttp(self.io, self.server, session, null);
@@ -1791,7 +1792,7 @@ test "mcp HTTP CLI preserves errors and session after upstream HTTP 503" {
     try runPublicHttpCase(std.testing.io, .service_unavailable);
 }
 
-test "mcp HTTP CLI accepts fragmented SSE with unrelated event before matching tool reply" {
+test "mcp HTTP CLI drops progress in fragmented SSE before matching tool reply" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     try runPublicHttpCase(std.testing.io, .fragmented_sse);
 }

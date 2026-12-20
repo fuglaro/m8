@@ -10,7 +10,6 @@ const aggregate_limit = 256 * 1024 * 1024;
 const client_limit = 64;
 const PollFd = std.posix.pollfd;
 const poll_in: i16 = std.posix.POLL.IN;
-const wait_nohang = std.posix.W.NOHANG;
 const Client = struct {
     arena: ?std.heap.ArenaAllocator = null,
     fd: c_int = -1,
@@ -21,7 +20,6 @@ const Client = struct {
     received: usize = 0,
     eof: bool = false,
     close_after_output: bool = false,
-    generation: u64 = 0,
     read_chunk: ?*[8192]u8 = null,
     read_running: bool = false,
     write_running: bool = false,
@@ -149,24 +147,32 @@ fn routeClientLine(ctx: api.Ctx, c: *Client, line: []const u8, next_id: *i64, up
 }
 
 // Parse borrowed input before compaction. validEnvelope owns all retained strings.
+// Both the production task owner and the synchronous test adapter use this exact
+// newline framing path, including CR trimming and final unterminated EOF frames.
+fn frameClientInput(ctx: api.Ctx, client: *Client, bytes: []const u8, eof: bool, next_id: *i64, upstream_queue: *std.ArrayList(u8), init_result: std.json.Value) !bool {
+    if (bytes.len > frame_limit -| client.input.items.len) return error.FrameLimit;
+    try client.input.appendSlice(client.allocator(), bytes);
+    while (true) {
+        const newline = std.mem.indexOfScalar(u8, client.input.items, '\n');
+        const end = newline orelse if (eof and client.input.items.len != 0) client.input.items.len else break;
+        const line = std.mem.trimEnd(u8, client.input.items[0..end], "\r");
+        const cancelled = line.len != 0 and try routeClientLine(ctx, client, line, next_id, upstream_queue, init_result);
+        const consumed = if (newline != null) end + 1 else end;
+        const remaining = client.input.items.len - consumed;
+        std.mem.copyForwards(u8, client.input.items[0..remaining], client.input.items[consumed..]);
+        client.input.items.len = remaining;
+        if (cancelled) return true;
+    }
+    return false;
+}
+
 fn readClient(ctx: api.Ctx, client: *Client, next_id: *i64, upstream_queue: *std.ArrayList(u8), init_result: std.json.Value) !enum { active, eof, cancelled } {
     var chunk: [8192]u8 = undefined;
     const n = std.posix.read(client.fd, &chunk) catch |err| switch (err) {
         error.WouldBlock => return .active,
         else => return error.ReadFailed,
     };
-    if (n > frame_limit -| client.input.items.len) return error.FrameLimit;
-    try client.input.appendSlice(client.allocator(), chunk[0..n]);
-    while (true) {
-        const newline = std.mem.indexOfScalar(u8, client.input.items, '\n');
-        const end = newline orelse if (n == 0 and client.input.items.len != 0) client.input.items.len else break;
-        const line = std.mem.trimEnd(u8, client.input.items[0..end], "\r");
-        if (line.len != 0 and try routeClientLine(ctx, client, line, next_id, upstream_queue, init_result)) return .cancelled;
-        const consumed = if (newline != null) end + 1 else end;
-        const remaining = client.input.items.len - consumed;
-        std.mem.copyForwards(u8, client.input.items[0..remaining], client.input.items[consumed..]);
-        client.input.items.len = remaining;
-    }
+    if (try frameClientInput(ctx, client, chunk[0..n], n == 0, next_id, upstream_queue, init_result)) return .cancelled;
     return if (n == 0) .eof else .active;
 }
 
@@ -645,7 +651,6 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
                 adoptAcceptedClient(clients, fd) catch continue;
                 for (clients, 0..) |*client, i| if (client.fd == fd) {
                     generation[i] +%= 1;
-                    client.generation = generation[i];
                     break;
                 };
             },
@@ -688,25 +693,14 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
                     try retireOwnerClient(ctx.io, client, &upstream_pending, true);
                     continue;
                 };
-                if (n > frame_limit -| client.input.items.len) {
-                    try retireOwnerClient(ctx.io, client, &upstream_pending, true);
-                    continue;
-                }
-                try client.input.appendSlice(client.allocator(), client.read_chunk.?[0..n]);
-                while (true) {
-                    const newline = std.mem.indexOfScalar(u8, client.input.items, '\n');
-                    const end = newline orelse if (n == 0 and client.input.items.len != 0) client.input.items.len else break;
-                    const line = std.mem.trimEnd(u8, client.input.items[0..end], "\r");
-                    const cancelled = line.len != 0 and try routeClientLine(ctx, client, line, &next_id, &upstream_pending, init_result);
-                    const consumed = if (newline != null) end + 1 else end;
-                    const remaining = client.input.items.len - consumed;
-                    std.mem.copyForwards(u8, client.input.items[0..remaining], client.input.items[consumed..]);
-                    client.input.items.len = remaining;
-                    if (cancelled) {
-                        try retireOwnerClient(ctx.io, client, &upstream_pending, false);
-                        break;
-                    }
-                }
+                const cancelled = frameClientInput(ctx, client, client.read_chunk.?[0..n], n == 0, &next_id, &upstream_pending, init_result) catch |err| switch (err) {
+                    error.FrameLimit => {
+                        try retireOwnerClient(ctx.io, client, &upstream_pending, true);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (cancelled) try retireOwnerClient(ctx.io, client, &upstream_pending, false);
                 if (client.fd < 0 or client.retiring) continue;
                 if (n == 0) {
                     client.finishInput();

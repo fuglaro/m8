@@ -7,6 +7,12 @@ const http_request = @import("command/mcp/http_request.zig");
 const payload = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
 const answer = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}";
 
+fn expectReplyJson(expected: []const u8, actual: std.json.Value) !void {
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings(expected, encoded);
+}
+
 comptime {
     _ = @import("mcp_disconnect_test.zig");
     _ = @import("mcp_socket_io_test.zig");
@@ -68,9 +74,9 @@ const Peer = struct {
 };
 
 fn fetch(io: Io, url: []const u8) !void {
-    const result = try http_request.run(std.testing.allocator, io, .{ .url = url, .token = null, .timeout = 4 }, .{ .payload = payload });
+    const result = try http_request.run(std.testing.allocator, io, .{ .url = url, .token = null, .timeout = 4 }, .{ .expected_id = 7, .payload = payload });
     defer result.deinit();
-    try std.testing.expectEqualStrings(answer, result.reply.final.?);
+    try expectReplyJson(answer, result.reply.final.?);
     try std.testing.expectEqualStrings("fixture-session", result.reply.session.?);
 }
 
@@ -280,6 +286,7 @@ const StreamCase = struct {
             while (self.events.getOne(io)) |message| message.deinit() else |_| {}
         }
         try tasks.concurrent(.exchange, http_request.run, .{ std.testing.allocator, io, cfg, http_request.Request{
+            .expected_id = 7,
             .payload = payload,
             .session = "fixture-session",
             .protocol = "2025-03-26",
@@ -328,7 +335,7 @@ const StreamCase = struct {
             defer std.testing.allocator.free(answer_url);
             var answer_cfg = cfg;
             answer_cfg.url = answer_url;
-            const ack = try http_request.run(std.testing.allocator, io, answer_cfg, .{ .payload = server_answer });
+            const ack = try http_request.run(std.testing.allocator, io, answer_cfg, .{ .expected_id = null, .payload = server_answer });
             defer ack.deinit();
             try std.testing.expectEqual(@as(u16, 202), ack.reply.status);
         }
@@ -346,7 +353,7 @@ const StreamCase = struct {
                 .complete => {
                     const value = try result;
                     defer value.deinit();
-                    try std.testing.expectEqualStrings(answer, value.reply.final.?);
+                    try expectReplyJson(answer, value.reply.final.?);
                     try std.testing.expectEqualStrings("fixture-session", value.reply.session.?);
                     try std.testing.expectEqual(@as(usize, 0), value.reply.events.items.len);
                 },
@@ -467,6 +474,7 @@ const PolicyCase = struct {
             var peer = try io.concurrent(serve, .{&self});
             defer _ = peer.cancel(io) catch {};
             const result = http_request.run(std.testing.allocator, io, .{ .url = url, .token = null, .timeout = 1 }, .{
+                .expected_id = if (mode == .accepted_notification or mode == .delete) null else 7,
                 .payload = if (mode == .accepted_notification) notification else if (mode == .delete) "" else payload,
                 .method = if (mode == .delete) .DELETE else .POST,
                 .session = "fixture-session",
@@ -479,7 +487,7 @@ const PolicyCase = struct {
                 .duplicate_session => try std.testing.expectError(error.InvalidSessionHeader, result),
                 .wrong_id => try std.testing.expectError(error.ResponseIdMismatch, result),
                 .missing_response => try std.testing.expectError(error.MissingHttpResponse, result),
-                .rpc_error => try std.testing.expectEqualStrings(rpc_error, (try result).reply.final.?),
+                .rpc_error => try expectReplyJson(rpc_error, (try result).reply.final.?),
                 .accepted_notification, .delete => {
                     const value = try result;
                     try std.testing.expectEqual(@as(u16, if (mode == .delete) 405 else 202), value.reply.status);
@@ -661,7 +669,7 @@ fn lateCurlParseErrorScenario(io: Io, server: *Io.net.Server) !void {
     var io_vtable = io.vtable.*;
     const observed_io = LateResponseIo.wrap(io, &io_vtable, "{not-json", deadline);
     const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, observed_io);
-    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .expected_id = 7, .payload = curl_payload, .deadline = deadline }));
     try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
     try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
 }
@@ -675,7 +683,7 @@ fn lateOrdinaryDeadlineScenario(io: Io, server: *Io.net.Server) !void {
     const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
     var io_vtable = io.vtable.*;
     const observed_io = LateResponseIo.wrap(io, &io_vtable, curl_answer, deadline);
-    try std.testing.expectError(error.Timeout, http_request.run(std.testing.allocator, observed_io, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expectError(error.Timeout, http_request.run(std.testing.allocator, observed_io, .{ .url = url, .token = null, .timeout = 6 }, .{ .expected_id = 7, .payload = curl_payload, .deadline = deadline }));
     try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
     try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
     _ = peer_task.cancel(io) catch {};
@@ -699,7 +707,7 @@ fn lateCurlDeadlineScenario(io: Io, server: *Io.net.Server) !void {
     var io_vtable = io.vtable.*;
     const observed_io = LateResponseIo.wrap(io, &io_vtable, curl_answer, deadline);
     const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, observed_io);
-    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .expected_id = 7, .payload = curl_payload, .deadline = deadline }));
     try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
     try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
     _ = peer_task.cancel(io) catch {};
@@ -730,11 +738,11 @@ fn curlJsonScenario(io: Io, server: *Io.net.Server) !void {
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-json", .{server.socket.address});
     defer std.testing.allocator.free(url);
     const ctx = curlContext(arena.allocator(), &env, &output.writer, &diagnostics.writer, io);
-    var result = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 4 }, .{ .payload = curl_payload });
+    var result = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 4 }, .{ .expected_id = 7, .payload = curl_payload });
     defer result.deinit();
     try std.testing.expectEqual(@as(u16, 200), result.reply.status);
-    try std.testing.expectEqualStrings(large_body, result.reply.final.?);
-    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), result.reply.final.?.len - (large_body.len - 2 * 1024 * 1024));
+    try expectReplyJson(large_body, result.reply.final.?);
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), result.reply.final.?.object.get("result").?.object.get("blob").?.string.len);
     try std.testing.expectEqualStrings("curl-session", result.reply.session.?);
     _ = task.cancel(io) catch {};
 }
@@ -818,7 +826,7 @@ fn curlCancellationScenario(io: Io, server: *Io.net.Server) !void {
     var storage: [2]CallResult = undefined;
     var tasks = Io.Select(CallResult).init(io, &storage);
     defer tasks.cancelDiscard();
-    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = url, .token = null, .timeout = 6 }, .request = .{ .payload = curl_payload } }});
+    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = url, .token = null, .timeout = 6 }, .request = .{ .expected_id = 7, .payload = curl_payload } }});
     try tasks.concurrent(.headers, Io.Queue(u8).getOne, .{ &peer.headers, io });
     switch (try tasks.await()) {
         .headers => |value| _ = try value,
@@ -834,12 +842,12 @@ fn curlCancellationScenario(io: Io, server: *Io.net.Server) !void {
         .headers => unreachable,
     }
     try peer.release.putOne(io, 1);
-    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 1 }, .{ .payload = curl_payload }));
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 1 }, .{ .expected_id = 7, .payload = curl_payload }));
     _ = try peer.headers.getOne(io);
     try peer.release.putOne(io, 1);
-    var next = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = next_url, .token = null, .timeout = 4 }, .{ .payload = curl_payload });
+    var next = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = next_url, .token = null, .timeout = 4 }, .{ .expected_id = 7, .payload = curl_payload });
     defer next.deinit();
-    try std.testing.expectEqualStrings(curl_answer, next.reply.final.?);
+    try expectReplyJson(curl_answer, next.reply.final.?);
     _ = peer_task.cancel(io) catch {};
 }
 
@@ -959,7 +967,7 @@ fn curlStreamScenario(io: Io, server: *Io.net.Server) !void {
         .event => |value| if (value) |message| message.deinit() else |_| {},
         .arrived => {},
     };
-    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = event_url, .token = null, .timeout = 6 }, .request = .{ .payload = curl_payload, .events = &events, .exchange_id = 29 } }});
+    try tasks.concurrent(.result, curlCall, .{CurlCall{ .ctx = ctx, .cfg = .{ .url = event_url, .token = null, .timeout = 6 }, .request = .{ .expected_id = 7, .payload = curl_payload, .events = &events, .exchange_id = 29 } }});
     try tasks.concurrent(.event, Io.Queue(http_request.Message).getOne, .{ &events, io });
     try tasks.concurrent(.arrived, Io.Queue(u8).getOne, .{ &peer.arrived, io });
     var got_event = false;
@@ -982,7 +990,7 @@ fn curlStreamScenario(io: Io, server: *Io.net.Server) !void {
             return error.CompletedBeforeQueuedRequest;
         },
     };
-    var ack = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = answer_url, .token = null, .timeout = 4 }, .{ .payload = CurlStreamPeer.call_answer });
+    var ack = try curl_exchange.run(ctx, std.testing.allocator, .{ .url = answer_url, .token = null, .timeout = 4 }, .{ .expected_id = null, .payload = CurlStreamPeer.call_answer });
     defer ack.deinit();
     try std.testing.expectEqual(@as(u16, 202), ack.reply.status);
     switch (try tasks.await()) {
@@ -990,7 +998,7 @@ fn curlStreamScenario(io: Io, server: *Io.net.Server) !void {
             var value = try result;
             defer value.deinit();
             try std.testing.expectEqual(@as(u16, 200), value.reply.status);
-            try std.testing.expectEqualStrings(curl_answer, value.reply.final.?);
+            try expectReplyJson(curl_answer, value.reply.final.?);
         },
         .event => unreachable,
         .arrived => unreachable,
