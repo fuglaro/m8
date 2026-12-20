@@ -3,7 +3,7 @@
 //! dev/MCP_APPROACH.md; no external fixture runtime or network service is used.
 const std = @import("std");
 const Io = std.Io;
-const http_request = @import("command/mcp/http_request.zig");
+const http_request = @import("../http_request.zig");
 const payload = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
 const answer = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}";
 
@@ -11,12 +11,6 @@ fn expectReplyJson(expected: []const u8, actual: std.json.Value) !void {
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, actual, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(expected, encoded);
-}
-
-comptime {
-    _ = @import("mcp_disconnect_test.zig");
-    _ = @import("mcp_socket_io_test.zig");
-    _ = @import("mcp_tls_io_test.zig");
 }
 
 const Peer = struct {
@@ -505,8 +499,8 @@ test "ordinary stdlib HTTP enforces shared response policy without draining or r
 
 // Curl-runner integration fixtures are deliberately separate from the ordinary
 // stdlib-client cases above: they exercise the scoped process-backed runner.
-const curl_exchange = @import("command/mcp/http_exchange.zig");
-const api = @import("api.zig");
+const curl_exchange = @import("../http_exchange.zig");
+const api = @import("../../../api.zig");
 const curl_payload = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
 const curl_answer = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}";
 

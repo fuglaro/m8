@@ -401,7 +401,7 @@ test "Bubblewrap enforces writes and propagates command exit status" {
         },
     }
 
-    const test_tmp = @import("test_tmp.zig");
+    const test_tmp = @import("testing/test_tmp.zig");
     const scratch = try test_tmp.make(arena, io, "m8-bwrap-scratch");
     defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
     const outside = try test_tmp.make(arena, io, "m8-bwrap-outside");

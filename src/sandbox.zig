@@ -249,7 +249,7 @@ fn appendConfigDeny(arena: Allocator, rules: *std.ArrayList(u8), io: std.Io, pat
     try rules.appendSlice(arena, "\"))\n");
 }
 
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 const testing = std.testing;
 
 fn res(arena: Allocator, active: []const []const u8) ![]const u8 {

@@ -1871,7 +1871,7 @@ test "reported tool-batch usage inserts configured reminder before the next prov
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const root = try @import("test_tmp.zig").make(arena, io, "m8-context-reminder");
+    const root = try @import("testing/test_tmp.zig").make(arena, io, "m8-context-reminder");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
@@ -2055,7 +2055,7 @@ test "control restart expands its fresh base and carries raising-hand handoff" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const root = try @import("test_tmp.zig").make(arena, io, "m8-control-restart");
+    const root = try @import("testing/test_tmp.zig").make(arena, io, "m8-control-restart");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });
@@ -2138,7 +2138,7 @@ const ControlScenario = struct {
 };
 
 fn runControlScenario(arena: Allocator, io: std.Io, multiple_tools: bool, fail_second: bool, parent_control: bool, stream_boundary: bool) !ControlScenario {
-    const root = try @import("test_tmp.zig").make(arena, io, "m8-control-batch");
+    const root = try @import("testing/test_tmp.zig").make(arena, io, "m8-control-batch");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });

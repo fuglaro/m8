@@ -43,7 +43,7 @@ const Setup = struct {
     data_root: []const u8,
 
     fn init(a: A) !Setup {
-        const root = try @import("test_tmp.zig").make(a, io, "storage-process");
+        const root = try @import("testing/test_tmp.zig").make(a, io, "storage-process");
         errdefer removeTree(root) catch {};
         var resolved: [std.fs.max_path_bytes]u8 = undefined;
         const len = try std.Io.Dir.cwd().realPathFile(io, launcher, &resolved);

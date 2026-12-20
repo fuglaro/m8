@@ -74,7 +74,7 @@ pub fn build(b: *std.Build) void {
 
     // Private fixture shared by CLI and concurrent I/O tests, never installed.
     const fixture = b.addExecutable(.{ .name = "mcp-test-fixture", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mcp_fixture.zig"),
+        .root_source_file = b.path("src/testing/mcp_fixture.zig"),
         .target = target,
         .optimize = optimize,
     }) });

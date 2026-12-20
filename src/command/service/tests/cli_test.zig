@@ -1,12 +1,12 @@
 //! Protocol-blind service CLI contracts, driven entirely by Zig fixtures.
 const std = @import("std");
-const config = @import("config.zig");
+const config = @import("../../../config.zig");
 const options = @import("test_options");
 
 test "service send CLI preserves streaming, EOF, diagnostics, interruption, and status" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
-    const root = try @import("test_tmp.zig").make(allocator, io, "service-cli");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, io, "service-cli");
     defer {
         std.Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);

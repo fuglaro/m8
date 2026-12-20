@@ -740,7 +740,7 @@ test "socket path is bounded and joins expected endpoint" {
 }
 
 test {
-    _ = @import("service/process_test.zig");
+    _ = @import("service/tests/process_test.zig");
 }
 
 test "startup lock reuses its inode without truncation and closes on failure" {

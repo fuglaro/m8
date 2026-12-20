@@ -264,7 +264,7 @@ fn add(arena: Allocator, into: *std.ArrayList([]const u8), one: []const u8) !voi
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 const Fixture = struct {
     io: std.Io,

@@ -1,7 +1,7 @@
 //! Public MCP protocol CLI acceptance without the Python protocol fixture.
 const std = @import("std");
-const config = @import("config.zig");
-const exchange = @import("command/service/exchange.zig");
+const config = @import("../../../config.zig");
+const exchange = @import("../../service/exchange.zig");
 const options = @import("test_options");
 const Io = std.Io;
 const allocator = std.testing.allocator;
@@ -91,7 +91,7 @@ fn runGeneratedCall(env: *const std.process.Environ.Map, words: []const []const 
 }
 
 test "MCP request composes ordered parameter JSON read from stdin" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-params");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-params");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -120,7 +120,7 @@ test "MCP request composes ordered parameter JSON read from stdin" {
 }
 
 test "MCP request rejects malformed parameter JSON and reports child failure" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-input-errors");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-input-errors");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -141,7 +141,7 @@ test "MCP request rejects malformed parameter JSON and reports child failure" {
 }
 
 test "MCP request validates response envelopes and separates RPC errors from isError" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-envelopes");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-envelopes");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -176,7 +176,7 @@ test "MCP request validates response envelopes and separates RPC errors from isE
 }
 
 test "MCP tool-call validates content and emits a success verdict only for success" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-content");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-content");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -203,7 +203,7 @@ test "MCP tool-call validates content and emits a success verdict only for succe
 }
 
 test "MCP tool-call projects mixed error content and retains saved binary data" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-mixed");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-mixed");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -257,7 +257,7 @@ fn executeGeneratedTool(env: *const std.process.Environ.Map, words: []const []co
 }
 
 test "MCP tool-details generates faithful schema commands that execute through call no-wrap" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-schema");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-schema");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -314,7 +314,7 @@ fn countMcpImages(io: Io, root: []const u8) !usize {
 }
 
 test "MCP protocol CLI drains a large duplex request, response, and fixture stderr" {
-    const root = try @import("test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-duplex");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-duplex");
     defer {
         Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
         allocator.free(root);
@@ -363,7 +363,7 @@ test "MCP CLI interruption cleans open and closed pipe children" {
     const io = std.testing.io;
     const modes = [_][]const u8{ "mcp-protocol-stubborn", "mcp-protocol-closed" };
     for (modes) |mode| {
-        const root = try @import("test_tmp.zig").make(allocator, io, mode);
+        const root = try @import("../../../testing/test_tmp.zig").make(allocator, io, mode);
         defer {
             Io.Dir.cwd().deleteTree(io, root) catch {};
             allocator.free(root);
@@ -426,7 +426,7 @@ test "MCP CLI interruption cleans open and closed pipe children" {
 
 test "MCP CLI interrupt after leader exit cleans its pipe-holding descendant" {
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-protocol-exited-leader");
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, io, "mcp-protocol-exited-leader");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);

@@ -873,7 +873,7 @@ const TestUnixPair = struct {
 };
 
 fn makeTestUnixPair(io: std.Io, allocator: std.mem.Allocator, label: []const u8) !TestUnixPair {
-    const root = try @import("../../test_tmp.zig").makeSocketDir(allocator, io, label);
+    const root = try @import("../../testing/test_tmp.zig").makeSocketDir(allocator, io, label);
     errdefer {
         std.Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);

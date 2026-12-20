@@ -3,7 +3,7 @@
 //! if a cancel/join contract hangs. In-task deadlines alone cannot guarantee it.
 const std = @import("std");
 const Io = std.Io;
-const connection = @import("command/service/connection.zig");
+const connection = @import("../connection.zig");
 const allocator = std.testing.allocator;
 
 const Peer = struct {
@@ -48,7 +48,7 @@ fn readAll(io: Io, file: Io.File) ![]u8 {
 }
 
 fn duplexScenario(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-socket-io");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-socket-io");
     defer {
         std.Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -148,7 +148,7 @@ const HeldPeer = struct {
 };
 
 fn cancelRelay(io: Io, write_case: bool) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, if (write_case) "mcp-socket-write-cancel" else "mcp-socket-read-cancel");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, if (write_case) "mcp-socket-write-cancel" else "mcp-socket-read-cancel");
     defer {
         std.Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -239,7 +239,7 @@ const ClosedPeer = struct {
 };
 
 fn closedPeerWrite(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-socket-closed-peer");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-socket-closed-peer");
     defer {
         std.Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -293,7 +293,7 @@ test "real closed Unix peer settles relay with EOF or a transport failure" {
 }
 
 fn connectedPeerPid(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-peer-pid");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-peer-pid");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -345,7 +345,7 @@ test "Unix peer PID identifies a separate process without altering its byte stre
 }
 
 fn peerEofWithHeldInput(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-held-input");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-held-input");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -402,7 +402,7 @@ test "peer EOF joins relay with borrowed input held open and streams before requ
 }
 
 fn saturatedConnect(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-backlog");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-backlog");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);
@@ -464,7 +464,7 @@ test "saturated Unix backlog settles bounded connect and preserves listener for 
 }
 
 fn lateConnectBeforeTimer(io: Io) !void {
-    const dir = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-late-connect");
+    const dir = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-late-connect");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);

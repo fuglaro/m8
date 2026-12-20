@@ -602,7 +602,7 @@ test "scan discovers entries when the filesystem reports unknown types" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const base = try @import("../../test_tmp.zig").make(testing.allocator, io, "m8-scan-unknown");
+    const base = try @import("../../testing/test_tmp.zig").make(testing.allocator, io, "m8-scan-unknown");
     defer {
         Dir.cwd().deleteTree(io, base) catch {};
         testing.allocator.free(base);

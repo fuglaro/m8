@@ -221,7 +221,7 @@ test "cat ref resolves selected chat and turn, ignores stdin and retains modes" 
     var threaded: std.Io.Threaded = .init(alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const root = try @import("../test_tmp.zig").make(arena, io, "m8-cat-ref");
+    const root = try @import("../testing/test_tmp.zig").make(arena, io, "m8-cat-ref");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const mobs = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     try std.Io.Dir.cwd().createDirPath(io, mobs);

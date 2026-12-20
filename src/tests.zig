@@ -2,13 +2,16 @@
 
 comptime {
     _ = @import("storage_process_test.zig");
-    _ = @import("service_cli_test.zig");
-    _ = @import("mcp_stdio_owner_test.zig");
-    _ = @import("mcp_protocol_cli_test.zig");
-    _ = @import("mcp_http_owner_test.zig");
-    _ = @import("mcp_resource_test.zig");
-    _ = @import("mcp_process_test.zig");
-    _ = @import("mcp_http_io_test.zig");
+    _ = @import("command/service/tests/cli_test.zig");
+    _ = @import("command/service/tests/disconnect_test.zig");
+    _ = @import("command/service/tests/process_io_test.zig");
+    _ = @import("command/service/tests/socket_io_test.zig");
+    _ = @import("command/mcp/tests/http_io_test.zig");
+    _ = @import("command/mcp/tests/http_owner_test.zig");
+    _ = @import("command/mcp/tests/protocol_cli_test.zig");
+    _ = @import("command/mcp/tests/resource_test.zig");
+    _ = @import("command/mcp/tests/stdio_owner_test.zig");
+    _ = @import("command/mcp/tests/tls_io_test.zig");
     _ = @import("command/mcp/http_request.zig");
     _ = @import("main.zig");
     _ = @import("m8/sigil.zig");

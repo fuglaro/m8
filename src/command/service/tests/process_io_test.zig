@@ -1,8 +1,8 @@
 //! Real child-pipe checks using a Zig fixture and the proposed scoped exchange.
 const std = @import("std");
 const Io = std.Io;
-const pipes = @import("command/service/exchange.zig");
-const process = @import("command/service/process.zig");
+const pipes = @import("../exchange.zig");
+const process = @import("../process.zig");
 const fixture = @import("test_options").fixture;
 const allocator = std.testing.allocator;
 
@@ -54,7 +54,7 @@ fn relayWithDeadline(io: Io, child: *std.process.Child, input: pipes.RelayInput,
 }
 
 fn tempDir(io: Io, name: []const u8) ![]const u8 {
-    return @import("test_tmp.zig").make(allocator, io, name);
+    return @import("../../../testing/test_tmp.zig").make(allocator, io, name);
 }
 
 fn tempPath(dir: []const u8, name: []const u8) ![]u8 {

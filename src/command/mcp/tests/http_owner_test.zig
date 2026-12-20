@@ -1,6 +1,6 @@
 //! Public CLI regression for the persistent Streamable HTTP session owner.
 const std = @import("std");
-const config = @import("config.zig");
+const config = @import("../../../config.zig");
 const options = @import("test_options");
 const Io = std.Io;
 const allocator = std.testing.allocator;
@@ -208,7 +208,7 @@ test "mcp HTTP CLI keeps a session after upstream 401 and 403 responses" {
 }
 
 fn runAuthorizationFailure(io: Io, name: []const u8, status: []const u8) !void {
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-auth");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-auth");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -699,7 +699,7 @@ const DisconnectPeer = struct {
 test "mcp HTTP CLI disconnect cancels only its call and late reply cannot reach a same-ID survivor" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-cancel");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-cancel");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -752,7 +752,7 @@ test "mcp HTTP CLI disconnect cancels only its call and late reply cannot reach 
 test "mcp HTTP CLI isolates concurrent local clients sharing an ID across reversed replies" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-same-id");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-same-id");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -804,7 +804,7 @@ test "mcp HTTP CLI isolates concurrent local clients sharing an ID across revers
 test "mcp HTTP CLI routes local barrier requests and answers initialize SSE server requests" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-init-sse");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-init-sse");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -862,7 +862,7 @@ test "mcp HTTP CLI routes local barrier requests and answers initialize SSE serv
 test "mcp HTTP CLI initializes upstream and rewrites then restores client request ID" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-owner");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-owner");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1008,7 +1008,7 @@ const RecoveryPeer = struct {
 test "mcp HTTP CLI expires a 404 call without replay and retains original profile on recovery" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-recovery");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-recovery");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1183,7 +1183,7 @@ const LargeResultPeer = struct {
 test "mcp HTTP CLI keeps ping and tool calls live while a large result has no downstream reader" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-result");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-result");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1337,7 +1337,7 @@ const DeletePeer = struct {
 };
 
 fn gracefulDeleteCase(io: Io, status: std.http.Status) !void {
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-delete");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-delete");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1433,7 +1433,7 @@ const SseFailurePeer = struct {
 test "mcp HTTP CLI rejects malformed SSE and wrong JSON-RPC IDs without replay" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-sse-errors");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-sse-errors");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1521,7 +1521,7 @@ const TerminalPeer = struct {
 };
 
 fn runTerminalHttpCase(io: Io, mode: @FieldType(TerminalPeer, "mode")) !void {
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-terminal");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-terminal");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1609,7 +1609,7 @@ const LargePayloadPeer = struct {
 test "mcp HTTP CLI preserves large quoted multiline UTF-8 tool arguments exactly" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-payload");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-payload");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1740,7 +1740,7 @@ fn fragmentedResponse(io: Io, call: IncomingHttp, session: []const u8, chunks: [
 }
 
 fn runPublicHttpCase(io: Io, mode: @FieldType(PublicHttpPeer, "mode")) !void {
-    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-public-outcome");
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-public-outcome");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);

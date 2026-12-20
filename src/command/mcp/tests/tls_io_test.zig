@@ -2,7 +2,7 @@
 //! Zig owns requests, assertions and joined cleanup under the live process limit.
 const std = @import("std");
 const Io = std.Io;
-const http = @import("command/mcp/http_request.zig");
+const http = @import("../http_request.zig");
 const assets = @import("tls_assets");
 const allocator = std.testing.allocator;
 const payload = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
@@ -47,7 +47,7 @@ fn openssl(io: Io) []const u8 {
 }
 
 fn scenario(io: Io, case: Case) !void {
-    const dir = try @import("test_tmp.zig").make(allocator, io, "mcp-tls");
+    const dir = try @import("../../../testing/test_tmp.zig").make(allocator, io, "mcp-tls");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);

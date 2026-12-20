@@ -286,7 +286,7 @@ pub fn tag(
 
 const testing = std.testing;
 const config = @import("config.zig");
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 const Fixture = struct {
     io: std.Io,

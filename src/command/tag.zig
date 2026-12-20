@@ -154,7 +154,7 @@ test "tag stores streamed context boundary as old turn plus fresh continuation" 
     defer heap.deinit();
     const arena = heap.allocator();
     const io = threaded.io();
-    const root = try @import("../test_tmp.zig").make(arena, io, "m8-tag-stream-boundary");
+    const root = try @import("../testing/test_tmp.zig").make(arena, io, "m8-tag-stream-boundary");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_path = try std.fs.path.join(arena, &.{ root, "mobs/demo/agent.md" });
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(agent_path).?);

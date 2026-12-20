@@ -663,7 +663,7 @@ pub fn waiting(arena: Allocator, io: std.Io, dirs: config.Dirs, name: []const u8
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 const Fixture = struct {
     io: std.Io,

@@ -1,5 +1,5 @@
 const std = @import("std");
-const process = @import("process.zig");
+const process = @import("../process.zig");
 test "startup release returns failure when the supervisor closes its control pipe" {
     const io = std.testing.io;
     var startup: process.Startup = .{ .io = io, .child = try std.process.spawn(io, .{

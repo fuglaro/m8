@@ -1,8 +1,8 @@
 //! Exercise the production full-close watcher over a named Unix stream.
 const std = @import("std");
 const Io = std.Io;
-const test_tmp = @import("test_tmp.zig");
-const connection = @import("command/service/connection.zig");
+const test_tmp = @import("../../../testing/test_tmp.zig");
+const connection = @import("../connection.zig");
 
 fn timeout(io: Io) Io.Cancelable!void {
     try io.sleep(.fromSeconds(5), .awake);

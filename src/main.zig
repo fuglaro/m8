@@ -34,7 +34,7 @@ const address = @import("address.zig");
 const harness = @import("harness.zig");
 const launch = @import("launch.zig");
 const config = @import("config.zig");
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 /// What `m8 --help` says. This belongs to the launcher rather than command
 /// help: it describes the process syntax that the launcher itself owns.

@@ -1,7 +1,7 @@
 //! The documented resource tool is executable m8 in both public spellings.
 const std = @import("std");
-const doc = @import("m8/doc.zig");
-const toolbox = @import("toolbox.zig");
+const doc = @import("../../../m8/doc.zig");
+const toolbox = @import("../../../toolbox.zig");
 
 test "MCP resource example parses in terminal and stored Markdown spellings" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -54,7 +54,7 @@ test "MCP resource example parses in terminal and stored Markdown spellings" {
     try std.testing.expect(terminal_parsed.command == .block);
 }
 const options = @import("test_options");
-const config = @import("config.zig");
+const config = @import("../../../config.zig");
 const test_allocator = std.testing.allocator;
 const Io = std.Io;
 
@@ -199,7 +199,7 @@ test "optional extracted Bash+jq wrapper checks text projection and failure beha
         return error.SkipZigTest;
     }
     const io = std.testing.io;
-    const dir = try @import("test_tmp.zig").make(test_allocator, io, "mcp-resource-wrapper");
+    const dir = try @import("../../../testing/test_tmp.zig").make(test_allocator, io, "mcp-resource-wrapper");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         test_allocator.free(dir);

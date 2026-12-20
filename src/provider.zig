@@ -499,7 +499,7 @@ fn routeDiagnostics(arena: Allocator, text: []const u8, aside: *[]const u8) !voi
 }
 
 const testing = std.testing;
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 fn providersFrom(arena: Allocator, json: []const u8) !std.json.ObjectMap {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});

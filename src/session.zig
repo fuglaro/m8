@@ -442,7 +442,7 @@ test "a turn that advances nothing goes beside its parent" {
     try testing.expectError(error.InvalidName, besideParent(arena, ""));
 }
 
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 const Fixture = struct {
     io: std.Io,

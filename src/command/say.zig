@@ -476,7 +476,7 @@ const Invocation = struct {
     consumed: usize,
 
     fn say(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, input: []const u8, terminal: bool) !Invocation {
-        const root = try @import("../test_tmp.zig").make(arena, io, "m8-say-ctx");
+        const root = try @import("../testing/test_tmp.zig").make(arena, io, "m8-say-ctx");
         defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
         const agent = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
         const providers = try std.fs.path.join(arena, &.{ root, "core/providers" });
@@ -556,7 +556,7 @@ test "say --answer finds a reply after an empty handoff" {
     defer threaded.deinit();
     const io = threaded.io();
     const arena = heap.allocator();
-    const root = try @import("../test_tmp.zig").make(arena, io, "m8-say-answer-empty-handoff");
+    const root = try @import("../testing/test_tmp.zig").make(arena, io, "m8-say-answer-empty-handoff");
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_dir = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     const providers_dir = try std.fs.path.join(arena, &.{ root, "core/providers" });

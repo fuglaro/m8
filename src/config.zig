@@ -699,7 +699,7 @@ pub fn highlights(
 }
 
 const testing = std.testing;
-const test_tmp = @import("test_tmp.zig");
+const test_tmp = @import("testing/test_tmp.zig");
 
 test "registry filenames use st8 and double-dash path separators" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
