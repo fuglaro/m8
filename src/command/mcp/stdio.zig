@@ -863,7 +863,7 @@ const TestUnixPair = struct {
 };
 
 fn makeTestUnixPair(io: std.Io, allocator: std.mem.Allocator, label: []const u8) !TestUnixPair {
-    const root = try @import("../../test_tmp.zig").make(allocator, io, label);
+    const root = try @import("../../test_tmp.zig").makeSocketDir(allocator, io, label);
     errdefer {
         std.Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1269,6 +1269,29 @@ fn testRecord(fd: c_int, storage: []u8) ![]const u8 {
     return error.BrokerTestRecordTooLarge;
 }
 
+// Inject a typed read error on a real socket. Passing a pipe to recvmsg
+// exercises Zig's unexpected-errno logging instead of a normal socket fault.
+const ClientReadFaultIo = struct {
+    var original: std.Io = undefined;
+    var target_fd: c_int = -1;
+
+    fn wrap(io: std.Io, vtable: *std.Io.VTable, fd: c_int) std.Io {
+        original = io;
+        target_fd = fd;
+        vtable.* = io.vtable.*;
+        vtable.operate = operate;
+        return .{ .userdata = io.userdata, .vtable = vtable };
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        switch (operation) {
+            .net_read => |read| if (read.socket_handle == target_fd) return .{ .net_read = error.ConnectionResetByPeer },
+            else => {},
+        }
+        return original.vtable.operate(userdata, operation);
+    }
+};
+
 test "stdio task owner retains pending calls and isolates disconnects and terminal read faults" {
     inline for (.{ false, true }) |read_fault| {
         const io = std.testing.io;
@@ -1287,26 +1310,24 @@ test "stdio task owner retains pending calls and isolates disconnects and termin
         var clients: [client_limit]Client = @splat(.{});
         defer for (&clients) |*client| releaseClient(client);
 
-        if (read_fault) {
-            first.peer.close(io);
-            first.peer.socket.handle = -1;
-            var broken = try std.Io.Threaded.pipe2(.{});
-            std.Io.Threaded.closeFd(broken[0]);
-            broken[0] = -1;
-            try adoptAcceptedClient(&clients, broken[1]);
-            broken[1] = -1;
-            clients[0].pending = .{ .wrapped_id = 99, .original_id = .{ .integer = 7 } };
-        } else {
-            try adoptAcceptedClient(&clients, @intCast(first.peer.socket.handle));
-            first.peer.socket.handle = -1;
-        }
-        try adoptAcceptedClient(&clients, @intCast(second.peer.socket.handle));
+        const first_fd: c_int = @intCast(first.peer.socket.handle);
+        first.peer.socket.handle = -1;
+        try adoptAcceptedClient(&clients, first_fd);
+        const second_fd: c_int = @intCast(second.peer.socket.handle);
         second.peer.socket.handle = -1;
+        try adoptAcceptedClient(&clients, second_fd);
+
+        var ctx = invocation.ctx(&.{}, null);
+        var vtable: std.Io.VTable = undefined;
+        if (read_fault) {
+            clients[0].pending = .{ .wrapped_id = 99, .original_id = .{ .integer = 7 } };
+            ctx.io = ClientReadFaultIo.wrap(io, &vtable, first_fd);
+        }
 
         var buffer: std.ArrayList(u8) = .empty;
         defer buffer.deinit(std.heap.page_allocator);
         try buffer.appendSlice(std.heap.page_allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"queued\",\"method\":\"ping\"}\n");
-        var owner = try io.concurrent(taskSessionLoop, .{ invocation.ctx(&.{}, null), @as(?*std.Io.net.Server, null), request_pipe[1], response_pipe[0], .{ .object = .empty }, &buffer, &clients });
+        var owner = try io.concurrent(taskSessionLoop, .{ ctx, @as(?*std.Io.net.Server, null), request_pipe[1], response_pipe[0], .{ .object = .empty }, &buffer, &clients });
         defer _ = owner.cancel(io) catch {};
 
         var storage: [2048]u8 = undefined;

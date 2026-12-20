@@ -358,7 +358,7 @@ test "mcp stdio CLI owns one persistent upstream across initialization and clien
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos)
         return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-stdio-owner");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-stdio-owner");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -588,7 +588,7 @@ test "mcp stdio CLI owns one persistent upstream across initialization and clien
 test "mcp stdio CLI surfaces upstream EOF and invalid frames" {
     const io = std.testing.io;
     for ([_][]const u8{ "mcp-upstream-eof", "mcp-upstream-invalid" }) |mode| {
-        const root = try @import("test_tmp.zig").make(allocator, io, mode);
+        const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, mode);
         defer {
             Io.Dir.cwd().deleteTree(io, root) catch {};
             allocator.free(root);

@@ -114,7 +114,7 @@ test "named Unix request EOF permits delayed response and distinguishes full clo
     var threaded: Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const path = try test_tmp.make(std.testing.allocator, io, "mcp-disconnect");
+    const path = try test_tmp.makeSocketDir(std.testing.allocator, io, "mcp-disconnect");
     defer {
         std.Io.Dir.cwd().deleteTree(io, path) catch {};
         std.testing.allocator.free(path);
@@ -223,7 +223,7 @@ const Lifecycle = struct {
 
 fn lifecycle(io: Io, mode: LifecycleMode) !void {
     const allocator = std.testing.allocator;
-    const dir = try test_tmp.make(allocator, io, "mcp-disconnect-lifetime");
+    const dir = try test_tmp.makeSocketDir(allocator, io, "mcp-disconnect-lifetime");
     defer {
         Io.Dir.cwd().deleteTree(io, dir) catch {};
         allocator.free(dir);

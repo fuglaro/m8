@@ -87,7 +87,8 @@ fn httpEnv(root: []const u8, url: []const u8, token: ?[]const u8, timeout: ?[]co
 
 fn startHttpOwner(io: Io, env: *const std.process.Environ.Map, endpoint: []const u8) !std.process.Child {
     const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    // Keep startup diagnostics visible without an unread pipe that can fill.
+    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
     errdefer owner.kill(io);
     try owner.stdin.?.writeStreamingAll(io, endpoint);
     owner.stdin.?.close(io);
@@ -207,7 +208,7 @@ test "mcp HTTP CLI keeps a session after upstream 401 and 403 responses" {
 }
 
 fn runAuthorizationFailure(io: Io, name: []const u8, status: []const u8) !void {
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-auth");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-auth");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -287,6 +288,17 @@ fn stopOwner(io: Io, child: *std.process.Child) void {
     _ = child.wait(io) catch {};
 }
 
+// A dead owner or a fixture that fails before signaling must not stall the suite.
+fn waitForPeer(io: Io, event: *Io.Event) !void {
+    event.waitTimeout(io, .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) }) catch |err| switch (err) {
+        error.Timeout => {
+            std.debug.print("HTTP test peer did not signal before its deadline\n", .{});
+            return error.HttpTestPeerTimedOut;
+        },
+        error.Canceled => return error.Canceled,
+    };
+}
+
 fn send(io: Io, stream: Io.net.Stream, text: []const u8) !void {
     var storage: [512]u8 = undefined;
     var writer = stream.writer(io, &storage);
@@ -312,8 +324,8 @@ fn response(io: Io, stream: Io.net.Stream) !std.json.Parsed(std.json.Value) {
 const InitSsePeer = struct {
     io: Io,
     server: *Io.net.Server,
-    streaming: *Io.Queue(u8),
-    release: *Io.Queue(u8),
+    streaming: *Io.Event,
+    release: *Io.Event,
 
     fn readBody(request: *std.http.Server.Request, limit: usize) ![]u8 {
         var buffer: [512]u8 = undefined;
@@ -415,8 +427,8 @@ const InitSsePeer = struct {
         try body.writer.writeAll("data: {\"jsonrpc\":\"2.0\",\"id\":\"srv-ping\",\"method\":\"ping\"}\n\n");
         try body.writer.flush();
         try body.flush();
-        try self.streaming.putOne(self.io, 1);
-        _ = try self.release.getOne(self.io);
+        self.streaming.set(self.io);
+        try waitForPeer(self.io, self.release);
 
         try self.answer("srv-ping", "ping");
         try body.writer.writeAll("data: {\"jsonrpc\":\"2.0\",\"id\":\"srv-roots\",\"method\":\"roots/list\"}\n\n");
@@ -553,8 +565,8 @@ fn respondHttp(io: Io, stream: Io.net.Stream, body: []const u8) !void {
 const DisconnectPeer = struct {
     io: Io,
     server: *Io.net.Server,
-    call_seen: *Io.Queue(u8),
-    cancel_seen: *Io.Queue(u8),
+    call_seen: *Io.Event,
+    cancel_seen: *Io.Event,
 
     const Call = struct { stream: Io.net.Stream, id: i64, name: []const u8 };
 
@@ -649,7 +661,7 @@ const DisconnectPeer = struct {
         const params = parsed.value.object.get("params") orelse return error.MissingCancelParams;
         try std.testing.expectEqual(expected_id, (params.object.get("requestId") orelse return error.MissingCancelRequestId).integer);
         try request.respond("", .{ .status = .accepted, .keep_alive = false });
-        try self.cancel_seen.putOne(self.io, 1);
+        self.cancel_seen.set(self.io);
     }
 
     fn serve(self: *DisconnectPeer) !void {
@@ -662,7 +674,7 @@ const DisconnectPeer = struct {
         var header_writer = dropped.stream.writer(self.io, &header_buffer);
         try header_writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nMCP-Session-Id: cancel-session\r\n\r\n");
         try header_writer.interface.flush();
-        try self.call_seen.putOne(self.io, 1);
+        self.call_seen.set(self.io);
         try self.cancellation(dropped.id);
         const late = try std.fmt.allocPrint(allocator, "data: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"late\"}}}}\n\n", .{dropped.id});
         defer allocator.free(late);
@@ -687,7 +699,7 @@ const DisconnectPeer = struct {
 test "mcp HTTP CLI disconnect cancels only its call and late reply cannot reach a same-ID survivor" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-cancel");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-cancel");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -709,28 +721,22 @@ test "mcp HTTP CLI disconnect cancels only its call and late reply cannot reach 
     try env.put(config.dirs_var, "");
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
 
-    var call_seen_storage: [1]u8 = undefined;
-    var cancel_seen_storage: [1]u8 = undefined;
-    var call_seen: Io.Queue(u8) = .init(&call_seen_storage);
-    defer call_seen.close(io);
-    var cancel_seen: Io.Queue(u8) = .init(&cancel_seen_storage);
-    defer cancel_seen.close(io);
+    var call_seen: Io.Event = .unset;
+    var cancel_seen: Io.Event = .unset;
     var peer: DisconnectPeer = .{ .io = io, .server = &server, .call_seen = &call_seen, .cancel_seen = &cancel_seen };
     var peer_task = try io.concurrent(DisconnectPeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
     const local = try Io.net.UnixAddress.init(endpoint);
-    var dropped = try connect(io, local);
-    try send(io, dropped, "{\"jsonrpc\":\"2.0\",\"id\":\"same-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"drop\"}}");
-    _ = try call_seen.getOne(io);
-    dropped.close(io);
-    _ = try cancel_seen.getOne(io);
+    {
+        const dropped = try connect(io, local);
+        defer dropped.close(io);
+        try send(io, dropped, "{\"jsonrpc\":\"2.0\",\"id\":\"same-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"drop\"}}");
+        try waitForPeer(io, &call_seen);
+    }
+    try waitForPeer(io, &cancel_seen);
 
     var survivor = try connect(io, local);
     defer survivor.close(io);
@@ -746,7 +752,7 @@ test "mcp HTTP CLI disconnect cancels only its call and late reply cannot reach 
 test "mcp HTTP CLI isolates concurrent local clients sharing an ID across reversed replies" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-same-id");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-same-id");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -769,12 +775,8 @@ test "mcp HTTP CLI isolates concurrent local clients sharing an ID across revers
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
 
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
     var peer: ConcurrentPeer = .{ .io = io, .server = &server };
     var peer_task = try io.concurrent(ConcurrentPeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
@@ -802,7 +804,7 @@ test "mcp HTTP CLI isolates concurrent local clients sharing an ID across revers
 test "mcp HTTP CLI routes local barrier requests and answers initialize SSE server requests" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-init-sse");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-init-sse");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -826,23 +828,15 @@ test "mcp HTTP CLI routes local barrier requests and answers initialize SSE serv
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
 
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
 
-    var streaming_storage: [1]u8 = undefined;
-    var release_storage: [1]u8 = undefined;
-    var streaming: Io.Queue(u8) = .init(&streaming_storage);
-    defer streaming.close(io);
-    var release: Io.Queue(u8) = .init(&release_storage);
-    defer release.close(io);
+    var streaming: Io.Event = .unset;
+    var release: Io.Event = .unset;
     var peer: InitSsePeer = .{ .io = io, .server = &server, .streaming = &streaming, .release = &release };
     var peer_task = try io.concurrent(InitSsePeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
-    _ = try streaming.getOne(io);
+    try waitForPeer(io, &streaming);
 
     const local = try Io.net.UnixAddress.init(endpoint);
     var ping = try connect(io, local);
@@ -851,7 +845,7 @@ test "mcp HTTP CLI routes local barrier requests and answers initialize SSE serv
     var unsupported = try connect(io, local);
     defer unsupported.close(io);
     try send(io, unsupported, "{\"jsonrpc\":\"2.0\",\"id\":\"local-unknown\",\"method\":\"not-supported\"}");
-    try release.putOne(io, 1);
+    release.set(io);
 
     const ping_reply = try response(io, ping);
     defer ping_reply.deinit();
@@ -868,7 +862,7 @@ test "mcp HTTP CLI routes local barrier requests and answers initialize SSE serv
 test "mcp HTTP CLI initializes upstream and rewrites then restores client request ID" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-owner");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-owner");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -891,12 +885,8 @@ test "mcp HTTP CLI initializes upstream and rewrites then restores client reques
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
 
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
 
     var peer: Peer = .{ .io = io, .server = &server };
     var peer_task = try io.concurrent(Peer.serve, .{&peer});
@@ -924,7 +914,6 @@ test "mcp HTTP CLI initializes upstream and rewrites then restores client reques
     const result = reply.value.object.get("result") orelse return error.MissingResult;
     try std.testing.expectEqualStrings("http-upstream", (result.object.get("which") orelse return error.MissingResultField).string);
 }
-
 
 const RecoveryPeer = struct {
     io: Io,
@@ -1019,7 +1008,7 @@ const RecoveryPeer = struct {
 test "mcp HTTP CLI expires a 404 call without replay and retains original profile on recovery" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-recovery");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-recovery");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1042,12 +1031,8 @@ test "mcp HTTP CLI expires a 404 call without replay and retains original profil
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
 
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
     var peer: RecoveryPeer = .{ .io = io, .server = &server };
     var peer_task = try io.concurrent(RecoveryPeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
@@ -1090,11 +1075,10 @@ test "mcp HTTP CLI expires a 404 call without replay and retains original profil
     try peer_task.await(io);
 }
 
-
 const LargeResultPeer = struct {
     io: Io,
     server: *Io.net.Server,
-    large_written: *Io.Queue(u8),
+    large_written: *Io.Event,
 
     fn post(self: *LargeResultPeer, expected_method: []const u8, init: bool) !void {
         const stream = try self.server.accept(self.io);
@@ -1179,7 +1163,7 @@ const LargeResultPeer = struct {
                 };
                 return error.UnexpectedClientDataAfterResponse;
             }
-            try self.large_written.putOne(self.io, 1);
+            self.large_written.set(self.io);
         } else {
             const response_body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"{s}\"}}}}", .{ id, expected_name });
             defer allocator.free(response_body);
@@ -1199,7 +1183,7 @@ const LargeResultPeer = struct {
 test "mcp HTTP CLI keeps ping and tool calls live while a large result has no downstream reader" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-large-result");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-result");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1221,23 +1205,19 @@ test "mcp HTTP CLI keeps ping and tool calls live while a large result has no do
     try env.put(config.dirs_var, "");
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .pipe });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
 
-    var large_written_storage: [1]u8 = undefined;
-    var large_written: Io.Queue(u8) = .init(&large_written_storage);
-    defer large_written.close(io);
+    var large_written: Io.Event = .unset;
     var peer: LargeResultPeer = .{ .io = io, .server = &server, .large_written = &large_written };
     var peer_task = try io.concurrent(LargeResultPeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
     const local = try Io.net.UnixAddress.init(endpoint);
-    var slow = try connect(io, local);
+    const slow = try connect(io, local);
+    var slow_open = true;
+    defer if (slow_open) slow.close(io);
     try send(io, slow, "{\"jsonrpc\":\"2.0\",\"id\":\"slow-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"slow\"}}");
-    _ = try large_written.getOne(io);
+    try waitForPeer(io, &large_written);
     var slow_poll = [_]std.posix.pollfd{.{ .fd = slow.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     const readable = try std.posix.poll(&slow_poll, 3000);
     try std.testing.expectEqual(@as(usize, 1), readable);
@@ -1259,6 +1239,7 @@ test "mcp HTTP CLI keeps ping and tool calls live while a large result has no do
     const independent_result = independent_reply.value.object.get("result") orelse return error.MissingIndependentResult;
     try std.testing.expectEqualStrings("independent", (independent_result.object.get("which") orelse return error.MissingIndependentWhich).string);
     slow.close(io);
+    slow_open = false;
 
     var survivor = try connect(io, local);
     defer survivor.close(io);
@@ -1271,11 +1252,10 @@ test "mcp HTTP CLI keeps ping and tool calls live while a large result has no do
     try peer_task.await(io);
 }
 
-
 const DeletePeer = struct {
     io: Io,
     server: *Io.net.Server,
-    ready: *Io.Queue(u8),
+    ready: *Io.Event,
     status: std.http.Status,
 
     fn serve(self: *DeletePeer) !void {
@@ -1329,7 +1309,7 @@ const DeletePeer = struct {
         defer barrier_json.deinit();
         try std.testing.expectEqualStrings("notifications/initialized", (barrier_json.value.object.get("method") orelse return error.MissingDeleteBarrierMethod).string);
         try barrier_request.respond("", .{ .status = .accepted, .keep_alive = false });
-        try self.ready.putOne(self.io, 1);
+        self.ready.set(self.io);
 
         const delete_stream = try self.server.accept(self.io);
         defer delete_stream.close(self.io);
@@ -1357,7 +1337,7 @@ const DeletePeer = struct {
 };
 
 fn gracefulDeleteCase(io: Io, status: std.http.Status) !void {
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-delete");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-delete");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1379,20 +1359,14 @@ fn gracefulDeleteCase(io: Io, status: std.http.Status) !void {
     try env.put(config.dirs_var, "");
     try env.put(config.user_root_var, "");
     try env.put(config.data_root_var, "");
-    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
-    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    try owner.stdin.?.writeStreamingAll(io, endpoint);
-    owner.stdin.?.close(io);
-    owner.stdin = null;
 
-    var ready_storage: [1]u8 = undefined;
-    var ready: Io.Queue(u8) = .init(&ready_storage);
-    defer ready.close(io);
+    var ready: Io.Event = .unset;
     var peer: DeletePeer = .{ .io = io, .server = &server, .ready = &ready, .status = status };
     var peer_task = try io.concurrent(DeletePeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
-    _ = try ready.getOne(io);
+    try waitForPeer(io, &ready);
     const local = try Io.net.UnixAddress.init(endpoint);
     var ping = try connect(io, local);
     defer ping.close(io);
@@ -1414,7 +1388,6 @@ test "mcp HTTP CLI graceful SIGTERM DELETE accepts 204 and expired 404" {
     try gracefulDeleteCase(io, .no_content);
     try gracefulDeleteCase(io, .not_found);
 }
-
 
 fn expectPublicCallError(io: Io, address: Io.net.UnixAddress, id: []const u8, name: []const u8) !void {
     var client = try connect(io, address);
@@ -1460,7 +1433,7 @@ const SseFailurePeer = struct {
 test "mcp HTTP CLI rejects malformed SSE and wrong JSON-RPC IDs without replay" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-sse-errors");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-sse-errors");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1496,8 +1469,8 @@ const TerminalPeer = struct {
     io: Io,
     server: *Io.net.Server,
     mode: enum { dropped, timeout },
-    seen: *Io.Queue(u8),
-    release: *Io.Queue(u8),
+    seen: *Io.Event,
+    release: *Io.Event,
     failed_calls: usize = 0,
 
     fn cancellation(self: *TerminalPeer, request_id: i64) !void {
@@ -1520,9 +1493,9 @@ const TerminalPeer = struct {
             try std.testing.expectEqualStrings(expected_name, try rpcCallName(failed.parsed.value));
             failed_upstream_id = try rpcId(failed.parsed.value);
             self.failed_calls += 1;
-            try self.seen.putOne(self.io, 1);
+            self.seen.set(self.io);
             if (self.mode == .timeout) {
-                _ = try self.release.getOne(self.io);
+                try waitForPeer(self.io, self.release);
                 const late = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"late\":true}}}}", .{failed_upstream_id});
                 defer allocator.free(late);
                 failed.respond(self.io, "200 OK", "application/json", null, late) catch {};
@@ -1548,7 +1521,7 @@ const TerminalPeer = struct {
 };
 
 fn runTerminalHttpCase(io: Io, mode: @FieldType(TerminalPeer, "mode")) !void {
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-terminal");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-terminal");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1564,22 +1537,20 @@ fn runTerminalHttpCase(io: Io, mode: @FieldType(TerminalPeer, "mode")) !void {
     defer allocator.free(endpoint);
     var owner = try startHttpOwner(io, &env, endpoint);
     defer stopOwner(io, &owner);
-    var seen_storage: [1]u8 = undefined;
-    var release_storage: [1]u8 = undefined;
-    var seen: Io.Queue(u8) = .init(&seen_storage);
-    defer seen.close(io);
-    var release: Io.Queue(u8) = .init(&release_storage);
-    defer release.close(io);
+    var seen: Io.Event = .unset;
+    var release: Io.Event = .unset;
     var peer: TerminalPeer = .{ .io = io, .server = &server, .mode = mode, .seen = &seen, .release = &release };
     var peer_task = try io.concurrent(TerminalPeer.serve, .{&peer});
     defer _ = peer_task.cancel(io) catch {};
     const address = try Io.net.UnixAddress.init(endpoint);
-    var failed_client = try connect(io, address);
+    const failed_client = try connect(io, address);
+    var failed_client_open = true;
+    defer if (failed_client_open) failed_client.close(io);
     try send(io, failed_client, if (mode == .dropped)
         "{\"jsonrpc\":\"2.0\",\"id\":\"drop-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"drop\"}}"
     else
         "{\"jsonrpc\":\"2.0\",\"id\":\"timeout-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"timeout\"}}");
-    _ = try seen.getOne(io);
+    try waitForPeer(io, &seen);
     const failed_id = if (mode == .dropped) "drop-id" else "timeout-id";
     if (mode == .dropped) {
         const failed_reply = try response(io, failed_client);
@@ -1596,7 +1567,8 @@ fn runTerminalHttpCase(io: Io, mode: @FieldType(TerminalPeer, "mode")) !void {
         }
     }
     failed_client.close(io);
-    if (mode == .timeout) try release.putOne(io, 1);
+    failed_client_open = false;
+    if (mode == .timeout) release.set(io);
 
     var future = try connect(io, address);
     defer future.close(io);
@@ -1637,7 +1609,7 @@ const LargePayloadPeer = struct {
 test "mcp HTTP CLI preserves large quoted multiline UTF-8 tool arguments exactly" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     const io = std.testing.io;
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-large-payload");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-large-payload");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1676,7 +1648,6 @@ test "mcp HTTP CLI preserves large quoted multiline UTF-8 tool arguments exactly
     try std.testing.expect((result.object.get("exact") orelse return error.MissingLargePayloadExact).bool);
     try peer_task.await(io);
 }
-
 
 const PublicHttpPeer = struct {
     io: Io,
@@ -1768,7 +1739,7 @@ fn fragmentedResponse(io: Io, call: IncomingHttp, session: []const u8, chunks: [
 }
 
 fn runPublicHttpCase(io: Io, mode: @FieldType(PublicHttpPeer, "mode")) !void {
-    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-public-outcome");
+    const root = try @import("test_tmp.zig").makeSocketDir(allocator, io, "mcp-http-public-outcome");
     defer {
         Io.Dir.cwd().deleteTree(io, root) catch {};
         allocator.free(root);
@@ -1829,7 +1800,6 @@ test "mcp HTTP CLI answers server request during call SSE before final reply" {
     if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
     try runPublicHttpCase(std.testing.io, .server_request_sse);
 }
-
 
 const McpRequestOutput = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
 
