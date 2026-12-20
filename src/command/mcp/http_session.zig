@@ -55,7 +55,7 @@ const Client = struct {
     stream: ?Io.net.Stream = null,
     generation: u64 = 0,
     group: Io.Group = .init,
-    read_chunk: [8192]u8 = undefined,
+    read_chunk: ?*[8192]u8 = null,
     read_running: bool = false,
     write_running: bool = false,
     watching: bool = false,
@@ -70,6 +70,12 @@ const Client = struct {
     dispatched: bool = false,
     done: bool = false,
     deadline: i96 = 0,
+
+    // The client group is cancelled before its arena is freed.
+    fn readBuffer(self: *Client) !*[8192]u8 {
+        if (self.read_chunk == null) self.read_chunk = try self.arena.allocator().create([8192]u8);
+        return self.read_chunk.?;
+    }
 };
 const Kind = enum { call, initialize, initialized, answer, cancel, delete };
 const Transfer = struct {
@@ -340,7 +346,7 @@ const Owner = struct {
                 self.closeClient(i);
                 return;
             }
-            try cl.input.appendSlice(cl.arena.allocator(), cl.read_chunk[0..n]);
+            try cl.input.appendSlice(cl.arena.allocator(), cl.read_chunk.?[0..n]);
             const end = std.mem.indexOfScalar(u8, cl.input.items, '\n') orelse if (cl.half_closed) cl.input.items.len else return;
             const raw = std.mem.trimEnd(u8, cl.input.items[0..end], "\r");
             cl.request = broker.validEnvelope(cl.arena.allocator(), raw) catch {
@@ -550,8 +556,8 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
     const allocator = budget.allocator();
     // Queue disposal runs after all groups are joined, but before budget storage
     // leaves this scope. All result/message allocations borrow this allocator.
-    var owner: Owner = .{ .ctx = ctx, .cfg = cfg, .events = &events, .allocator = allocator, .root_result = try broker.roots(ctx), .session_arena = .init(allocator), .profile_arena = .init(allocator) };
-    for (&owner.clients) |*cl| cl.arena = .init(allocator);
+    var owner: Owner = .{ .ctx = ctx, .cfg = cfg, .events = &events, .allocator = allocator, .root_result = try broker.roots(ctx), .clients = undefined, .session_arena = .init(allocator), .profile_arena = .init(allocator) };
+    for (&owner.clients) |*cl| cl.* = .{ .arena = .init(allocator) };
     for (&owner.transfers) |*t| t.arena = .init(allocator);
     defer owner.session_arena.deinit();
     defer owner.profile_arena.deinit();
@@ -577,7 +583,7 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 continue;
             }
             if (!cl.read_running and !cl.half_closed and !cl.done) {
-                try cl.group.concurrent(ctx.io, readTask, .{ ctx.io, stream, i, cl.generation, &cl.read_chunk, &events });
+                try cl.group.concurrent(ctx.io, readTask, .{ ctx.io, stream, i, cl.generation, try cl.readBuffer(), &events });
                 cl.read_running = true;
             }
             if (!cl.write_running and cl.sent < cl.output.items.len) {
@@ -668,6 +674,15 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
         }
     }
     return process.interruptStatus();
+}
+
+test "HTTP client read storage is lazy and reused" {
+    var client: Client = .{ .arena = .init(std.testing.allocator) };
+    defer client.arena.deinit();
+    try std.testing.expect(client.read_chunk == null);
+    try std.testing.expectEqual(@as(usize, 0), client.arena.queryCapacity());
+    const buffer = try client.readBuffer();
+    try std.testing.expectEqual(buffer, try client.readBuffer());
 }
 
 test "direct local initialize preserves independent client IDs and cached profile" {

@@ -22,7 +22,7 @@ const Client = struct {
     eof: bool = false,
     close_after_output: bool = false,
     generation: u64 = 0,
-    read_chunk: [8192]u8 = undefined,
+    read_chunk: ?*[8192]u8 = null,
     read_running: bool = false,
     write_running: bool = false,
     write_inflight: usize = 0,
@@ -30,6 +30,16 @@ const Client = struct {
 
     fn allocator(self: *Client) std.mem.Allocator {
         return if (self.arena) |*a| a.allocator() else std.heap.page_allocator;
+    }
+
+    // A reader borrows this buffer until completion. The slot arena is
+    // released only after its in-flight I/O has settled.
+    fn readBuffer(self: *Client) !*[8192]u8 {
+        if (self.read_chunk == null) {
+            if (self.arena == null) self.arena = .init(std.heap.page_allocator);
+            self.read_chunk = try self.arena.?.allocator().create([8192]u8);
+        }
+        return self.read_chunk.?;
     }
 
     fn finishResponse(self: *Client, bytes: []const u8) !void {
@@ -386,7 +396,8 @@ pub fn run(ctx: api.Ctx, argv: []const []const u8) !u8 {
     var upstream_buffer: std.ArrayList(u8) = .empty;
     defer upstream_buffer.deinit(std.heap.page_allocator);
     const init_result = try initializeSession(ctx, out_fd, in_fd, &upstream_buffer);
-    var clients: [client_limit]Client = @splat(.{});
+    var clients: [client_limit]Client = undefined;
+    for (&clients) |*client| client.* = .{};
     defer for (&clients) |*c| releaseClient(c);
     return taskSessionLoop(ctx, &owned_listener.server, in_fd, out_fd, init_result, &upstream_buffer, &clients);
 }
@@ -584,7 +595,7 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
         for (clients, 0..) |*client, i| {
             if (client.fd < 0) continue;
             if (!client.read_running and !client.eof and !client.close_after_output) {
-                try tasks.concurrent(.client_read, ownerClientRead, .{ ctx.io, client.fd, i, generation[i], &client.read_chunk });
+                try tasks.concurrent(.client_read, ownerClientRead, .{ ctx.io, client.fd, i, generation[i], try client.readBuffer() });
                 client.read_running = true;
             }
             if (!client.write_running and client.output_offset < client.output.items.len) {
@@ -681,7 +692,7 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
                     try retireOwnerClient(ctx.io, client, &upstream_pending, true);
                     continue;
                 }
-                try client.input.appendSlice(client.allocator(), client.read_chunk[0..n]);
+                try client.input.appendSlice(client.allocator(), client.read_chunk.?[0..n]);
                 while (true) {
                     const newline = std.mem.indexOfScalar(u8, client.input.items, '\n');
                     const end = newline orelse if (n == 0 and client.input.items.len != 0) client.input.items.len else break;
@@ -759,6 +770,9 @@ test "owner retirement joins a stalled socket writer and read before releasing i
         .pending = .{ .original_id = .{ .integer = 7 }, .wrapped_id = 1 },
     };
     defer releaseClient(&client);
+    try std.testing.expect(client.read_chunk == null);
+    const read_buffer = try client.readBuffer();
+    try std.testing.expectEqual(read_buffer, try client.readBuffer());
     var upstream_pending: std.ArrayList(u8) = .empty;
     defer upstream_pending.deinit(std.heap.page_allocator);
     const bytes = try std.heap.page_allocator.alloc(u8, 16 * 1024 * 1024);
@@ -766,7 +780,7 @@ test "owner retirement joins a stalled socket writer and read before releasing i
     client.read_running = true;
     client.write_running = true;
     client.write_inflight = bytes.len;
-    var reader_task = try std.testing.io.concurrent(ownerClientRead, .{ std.testing.io, client.fd, 0, 1, &client.read_chunk });
+    var reader_task = try std.testing.io.concurrent(ownerClientRead, .{ std.testing.io, client.fd, 0, 1, read_buffer });
     defer _ = reader_task.cancel(std.testing.io);
     var writer_task = std.testing.io.concurrent(ownerWriteClient, .{ std.testing.io, client.fd, 0, 1, bytes }) catch |err| {
         std.heap.page_allocator.free(bytes);
@@ -782,6 +796,7 @@ test "owner retirement joins a stalled socket writer and read before releasing i
     try retireOwnerClient(std.testing.io, &client, &upstream_pending, true);
     try std.testing.expect(client.fd >= 0);
     try std.testing.expect(client.retiring);
+    try std.testing.expectEqual(read_buffer, client.read_chunk.?);
     try std.testing.expect(client.pending == null);
 
     const read_result = reader_task.cancel(std.testing.io);
@@ -795,6 +810,7 @@ test "owner retirement joins a stalled socket writer and read before releasing i
     client.write_inflight = 0;
     releaseClient(&client);
     try std.testing.expectEqual(@as(c_int, -1), client.fd);
+    try std.testing.expect(client.read_chunk == null);
     try std.testing.expect(std.mem.indexOf(u8, upstream_pending.items, "\"requestId\":1") != null);
 }
 
@@ -1241,7 +1257,7 @@ test "typed client socket reader returns EOF after peer half-close" {
     var client: Client = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .fd = fd };
     defer releaseClient(&client);
     try pair.peer.shutdown(std.testing.io, .send);
-    const read = ownerClientRead(std.testing.io, client.fd, 0, 1, &client.read_chunk);
+    const read = ownerClientRead(std.testing.io, client.fd, 0, 1, try client.readBuffer());
     try std.testing.expectEqual(@as(usize, 0), try read.result);
 }
 
