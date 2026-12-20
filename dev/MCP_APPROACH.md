@@ -1,5 +1,33 @@
 # MCP approach: Zig architecture, not C-call replacement
 
+> **Final acceptance checkpoint (supersedes the dated/in-progress snapshots
+> below):** The final partitioned MCP matrix passed on macOS and Linux: 8
+> mono/split × curl/stdlib × Debug/ReleaseFast configurations, five independent
+> 15-second-bounded runs per root, 400 invocations per platform. Runtime roots:
+> service-inline (5), service-cli (12), service-cli-lifecycle (6), mcp-inline
+> (64), stdio-cli (5), protocol-cli (9), HTTP owner (15), and resource (3),
+> plus I/O (38) and live (161 curl / 48 stdlib; stdlib 43 pass / 5 skips).
+> macOS Debug/curl has 158 pass / 3 established allocator skips; Fast/curl has
+> 161 pass. Full non-MCP roots were compile-only; no broad repository runtime
+> claim is made. The protocol Python harness is deleted after approved
+> macOS/Linux exit-leader review (5 each); branch Python/native probes and pump
+> acceptance are retired. The standard-library timeout is unchanged: a
+> production `http_exchange.run` deadline-precedence fix is covered by a
+> deterministic parser-error-after-deadline regression. The test-only 500 ms
+> workaround was reverted after review. Final evidence and retained historical
+> failures are in [MCP acceptance status](../docs/mcp.md#acceptance-status).
+> Sections below are investigation/design history, not a current list of open
+> acceptance gates; read the final status above and linked acceptance record
+> instead of earlier “pending” or “not yet wired” snapshots.
+
+---
+
+## Historical investigation record
+
+The original approach, evidence, and gates below are retained as historical
+context. Their checkpoint claims are superseded by the final acceptance status
+above and in `docs/mcp.md`.
+
 ## Decision and authority
 
 Use community implementations as architectural guidance, **not dependencies**.
@@ -810,30 +838,42 @@ retains original server identity when capabilities still match. Shutdown DELETE
 is best effort even for 404: it cannot move a stopping owner into failed/recovery
 and leave shutdown waiting forever.
 
-Seven public CLI scenarios in `mcp_http_owner_test.zig` prove the production path:
-initialize caching and ID restoration; initialize SSE server ping/roots/unsupported
-answers with session/protocol headers and exact roots; same-ID reverse completion;
-disconnect cancellation with late-result isolation; 404 no-replay recovery/profile
-retention; slow-reader independence; SIGTERM and DELETE 204/404. Eight inline
-policy/budget/event allocation/ownership tests complement that public proof.
-Each root passed five repetitions for macOS and static ARM64 Linux, Debug/Fast,
-curl/no-curl. Full compile-only roots pass all choices. Independent review found
-no remaining consequential HTTP owner lifetime/cancellation issues.
+Fifteen public CLI scenarios in `mcp_http_owner_test.zig` cover the production
+HTTP owner: status failures/recovery, session/header retention, initialization
+and call-time SSE server requests with separate answer POSTs, fragmented matching
+SSE, malformed/wrong-ID responses, no-replay timeout/drop, same-ID concurrency,
+large UTF-8 bodies, and shutdown. The composition case runs
+`mcp request -> service connect -> mcp stream`, overlaps two helper processes
+whose local JSON-RPC IDs are both 1, sends a 256 KiB UTF-8 `--params -` body, and
+checks authenticated DELETE HTTP 200 from `service stop`.
 
-One earlier macOS Debug/curl root-five run timed out under the independent runner;
-its buffered log did not identify a test, and the cause remains undetermined.
-Twenty subsequent root-five stress runs and the final root-seven matrix passed.
-A timeout bypassed test cleanup and left one launcher, which was explicitly
-terminated/reaped; final platform process scans found no matching processes.
-Do not count retries as eliminating the historical timeout.
+The final partitioned acceptance matrix passed on macOS and Linux: all eight
+mono/split × curl/stdlib × Debug/ReleaseFast configurations, five independent
+15-second-bounded runs of each filtered root (400 invocations per platform,
+800 total). Scope is service-inline (5), service-cli (12),
+service-cli-lifecycle (6), mcp-inline (64), stdio-cli (5), protocol-cli (9),
+HTTP owner (15), and resource (3), plus I/O (38) and live (161 curl / 48
+stdlib; 43 pass / 5 expected curl-only skips). Full non-MCP roots were
+compile-only, not broad runtime acceptance. On macOS Debug/curl the live root
+reports 158 passes and 3 established allocator skips; Fast/curl reports 161
+passes. The branch Python protocol harness was deleted after approved review
+and exit-leader verification on macOS/Linux (five runs each); branch
+Python/native probes and pump acceptance are retired. The production HTTP
+exchange now checks the absolute deadline before propagating parser errors;
+the configured one-second timeout is unchanged. The interim test-only 500 ms
+workaround was reverted after review. The recorded historical failures and
+exact final evidence are in
+[docs/mcp.md](../docs/mcp.md#acceptance-status); do not treat their older
+pending/smoke-only claims as current.
 
-The obsolete native HTTP/fiber/disconnect stack, socket/native probe products and
-two Python probe drivers are removed. Remaining stdio/service native fixtures,
-legacy pump tests and branch Python acceptance suites still preclude final merge
-acceptance. StdIO upstream writes/initialization now use typed file streaming;
-pending-failure shutdown still uses the old immediate nonblocking native send.
-A proposed 50 ms typed flush deadline was reverted because it would introduce
-new production timeout policy without the user's deferred tuning review.
+The production stdio owner now uses the approved bounded best-effort failure
+reply flush: typed writers share an absolute 250 ms window, then stalled writers
+are shut down and joined before descriptors close. This removes the native
+production stdio send/nonblocking mutation without widening the deadline or
+changing other production policy. The healthy-delivery and stalled-writer
+isolation tests are included in the final filtered acceptance roots. This is a
+focused acceptance checkpoint, not a declaration that every merge criterion has
+been audited or satisfied.
 
 ## Target design
 

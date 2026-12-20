@@ -130,31 +130,31 @@ Coordinator owns final integration; workers supply accurate local details.
   641 passed / 14 skipped, each of 655 total.
 * Small, split-all and no-curl split-all builds pass. Seven offline protocol CLI
   tests and resource shell checks pass with monolithic and split launchers.
-* `tests/mcp_http.sh` explicitly skips on this runner's denied socket binds.
-  Its DELETE assertion follows service stop; fixture checks include auth,
-  negotiated headers, JSON/SSE, interleaving, timeout, invalid responses and no replay.
+* The retired Python HTTP harness is replaced by `src/mcp_http_owner_test.zig`:
+  public service/owner calls, 401/403/404/503, recovery, fragmented and call-time
+  SSE, timeout/drop no-replay, large UTF-8 payloads and authenticated stop DELETE.
+  It runs through the bounded runner on macOS/Linux, Debug/ReleaseFast and both
+  curl/no-curl backends.
 * Python compilation, shell syntax and unstaged whitespace checks pass.
 * Measured sizes and import review: [SIZE_REPORT.md](SIZE_REPORT.md).
 
 ### Open acceptance
 
-* Run named-socket stdio and HTTP suites on unrestricted macOS and Linux; the
-  existing skip is not a pass. Real HTTP DELETE and cross-stream server-request
-  handling remain unverified here.
+* The public HTTP owner cases cover session expiry/recovery, authentication
+  failures, status and SSE errors, no-replay timeouts/drops, server requests,
+  UTF-8 payload integrity and authenticated shutdown DELETE. They pass five
+  bounded runs each on macOS and Linux, Debug/ReleaseFast, curl/no-curl.
 * Optional idle GET and resumption remain unimplemented. POST SSE handles the
   currently supported server requests; resolve this plan requirement explicitly
   before calling the entire transport package complete.
-* Expand fixtures for session expiry/auth failures, numeric and string routing
-  IDs, unsupported server requests, late replies and large duplex traffic.
-* Linux runtime checks are still required; prior Linux cross-compilation is not
-  evidence of peer/disconnect behavior on that platform.
+* The shared acceptance script still contains retired HTTP Python entry points;
+  update it in its separately owned final rewrite before relying on that script.
 
 ### Offline fixture expansion
 
-* The process-only HTTP driver fixture injects `AuthFailure` and `SessionExpired`.
-  * Both failures reach their matching JSON-RPC request; each exchange runs once.
-  * This checks driver propagation/no replay, not actual HTTP 401/403/404 handling
-    or backend header parsing; real HTTP integration remains unverified here.
+* `src/mcp_http_owner_test.zig` uses inline Zig `std.http.Server` peers for the
+  public HTTP owner; the retired Python handler and its in-memory unit tests are
+  not required by the production boundary.
 * Shared stdio handshake checks cover initialization failure, roots, ping,
   unsupported server requests and retained coalesced frames without named binds.
 * The offline CLI fixture checks large params, echoed payload and a large response

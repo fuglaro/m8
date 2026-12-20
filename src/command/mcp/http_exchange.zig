@@ -197,6 +197,11 @@ pub fn run(ctx: api.Ctx, allocator: std.mem.Allocator, cfg: Config, request: htt
     while (true) switch (try tasks.await()) {
         .input => |completion| try completion,
         .output => |completion| {
+            // Deadline precedence applies to failures too: curl's own timeout
+            // can close stdout at the same instant as our deadline, making the
+            // parser report EOF/InvalidHttpResponse. Observe the absolute
+            // deadline before propagating that terminal parser result.
+            if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(ctx.io).nanoseconds) return error.Timeout;
             // This completion joins the only parser task. Its successful
             // return, not a concurrent read of Exchange.reply, establishes a
             // complete response (possibly before curl reaches EOF).

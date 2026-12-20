@@ -609,6 +609,26 @@ const CurlJsonPeer = struct {
     }
 };
 
+const CurlMalformedPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+
+    fn serve(self: *CurlMalformedPeer) !void {
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var rb: [4096]u8 = undefined;
+        var reader = stream.reader(self.io, &rb);
+        var wb: [128]u8 = undefined;
+        var writer = stream.writer(self.io, &wb);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        try request.respond("{not-json", .{
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+    }
+};
+
 test "ordinary HTTP worker completion enforces late absolute deadline with timer held" {
     try runCurlLive(lateOrdinaryDeadlineScenario);
 }
@@ -616,6 +636,34 @@ test "ordinary HTTP worker completion enforces late absolute deadline with timer
 test "curl worker completion enforces late absolute deadline with timer held" {
     if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
     try runCurlLive(lateCurlDeadlineScenario);
+}
+
+test "curl parser error after absolute deadline reports Timeout" {
+    if (comptime @import("build_options").no_curl_dep) return error.SkipZigTest;
+    try runCurlLive(lateCurlParseErrorScenario);
+}
+
+fn lateCurlParseErrorScenario(io: Io, server: *Io.net.Server) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var peer: CurlMalformedPeer = .{ .io = io, .server = server };
+    var peer_task = try io.concurrent(CurlMalformedPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://{f}/curl-malformed", .{server.socket.address});
+    defer std.testing.allocator.free(url);
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    var io_vtable = io.vtable.*;
+    const observed_io = LateResponseIo.wrap(io, &io_vtable, "{not-json", deadline);
+    const ctx = curlContext(arena.allocator(), &env, &out.writer, &err.writer, observed_io);
+    try std.testing.expectError(error.Timeout, curl_exchange.run(ctx, std.testing.allocator, .{ .url = url, .token = null, .timeout = 6 }, .{ .payload = curl_payload, .deadline = deadline }));
+    try std.testing.expect(LateResponseIo.matched.load(.seq_cst));
+    try std.testing.expect(LateResponseIo.expired.load(.seq_cst));
 }
 
 fn lateOrdinaryDeadlineScenario(io: Io, server: *Io.net.Server) !void {

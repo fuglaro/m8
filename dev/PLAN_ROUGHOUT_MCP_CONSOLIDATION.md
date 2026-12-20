@@ -1,9 +1,29 @@
 # Roughout: MCP branch consolidation
 
-Status: roughout with an initial executable foundation slice in progress; not
-final architecture or runtime acceptance.
+> **Final acceptance checkpoint (supersedes the historical checkpoints below):**
+> The partitioned MCP acceptance matrix passed on macOS and Linux: all 8
+> mono/split × curl/stdlib × Debug/ReleaseFast configurations, five independent
+> 15-second-bounded invocations per root (400 per platform, 800 total).
+> Runtime scope: service-inline (5), service-cli (12), service-cli-lifecycle
+> (6), mcp-inline (64), stdio-cli (5), protocol-cli (9), HTTP owner (15), and
+> resource (3), plus I/O (38) and live (161 curl / 48 stdlib; stdlib 43 pass /
+> 5 skips). macOS Debug/curl reports 158 pass / 3 established allocator skips;
+> Fast/curl reports 161 pass. Full non-MCP roots are compile-only, not broad
+> runtime acceptance. The Python protocol harness was deleted after approved
+> macOS/Linux exit-leader verification (five runs each); branch Python/native
+> probes and pump acceptance are retired. The production HTTP exchange now
+> checks its absolute deadline before propagating parser errors; configured
+> timeout remains unchanged. A test-only 500 ms workaround was reverted after
+> review. See [authoritative evidence and retained failures](../docs/mcp.md#acceptance-status).
+>
+> Everything following this checkpoint is retained as historical execution
+> notes; its “next”, “pending”, and incomplete-matrix statements are not current.
+> This is an acceptance checkpoint, not a claim that every merge criterion has
+> been audited or satisfied.
 
-### Latest checkpoint: both persistent owners migrated; final cleanup remains
+## Historical checkpoints (superseded)
+
+### Earlier checkpoint: both persistent owners migrated; final cleanup remains
 
 - Production `http_session` now has one protocol state owner consuming typed
   socket, interruption, message and exchange completions. Each client and HTTP
@@ -16,38 +36,52 @@ final architecture or runtime acceptance.
   are disposed rather than routed to reused slots. A session-local thread-safe
   allocator budget retains the existing 256 MiB aggregate cap across arenas,
   queued messages/results and in-flight downstream write copies.
-- Public Zig CLI tests (`mcp_http_owner_test.zig`) cover cached initialize and ID
-  restoration; initialize SSE ping/roots/unsupported answers with exact roots;
-  concurrent same-ID reversed results; full-disconnect cancellation and late
-  results; 404 expiry/recovery without replay and original profile retention;
-  slow-reader independence; and SIGTERM/DELETE with both 204 and expired 404.
-  DELETE errors are best effort and cannot change stopping into failed/recovery.
-- Latest macOS and static ARM64 Linux Debug/Fast, curl/no-curl matrices each pass
-  seven public cases plus eight inline policy/budget/event-ownership cases five
-  times per configuration (300 test invocations per platform). Compile-only full
-  roots pass in all choices. Independent review found no remaining consequential
-  HTTP ownership/cancellation defects. Earlier macOS Debug/curl root-five had one
-  bounded timeout of undetermined cause; do not erase it. Subsequent root-five
-  stress passed 20/20 and the final root-seven matrix passed all repetitions.
-- Removed obsolete HTTP native/fiber/disconnect implementations, two probe source
-  products/build targets, and their two Python probe drivers. Remaining Python
-  acceptance suites/fixtures still require replacement before final acceptance.
+- Fifteen public Zig CLI scenarios in `mcp_http_owner_test.zig` cover status
+  failures/recovery, session/header retention, initialization and call-time SSE
+  server requests with separate answer POSTs, fragmented matching SSE,
+  malformed/wrong-ID replies, timeout/drop without replay, same-ID concurrency,
+  slow-reader independence, exact 256 KiB UTF-8 request integrity, and shutdown.
+  A composition case runs `mcp request -> service connect -> mcp stream`, overlaps
+  two helper calls whose local JSON-RPC IDs are both 1, and checks bearer-auth
+  DELETE HTTP 200 on `service stop`.
+- All fifteen HTTP owner cases pass five bounded repetitions in macOS/static ARM64
+  Linux Debug/ReleaseFast, curl/no-curl: 600 test executions. Full compile-only
+  test roots pass in those choices. The Python-free acceptance wrapper compiles
+  the configured variants, but only two configuration smoke runs are recorded;
+  its full runtime matrix is not claimed.
+- Failure evidence remains: an earlier unfiltered ReleaseFast run timed out at
+  60 seconds during an unauthorized case and is not acceptance. The filtered
+  HTTP owner root uses an independent 15-second runner and its matrix passes.
+  The previous macOS Debug/curl root-five timeout also remains historical failure
+  evidence, although its cause was not identified in the buffered log.
+- Removed the obsolete HTTP native/fiber/disconnect stack, socket/native probe
+  products and drivers, HTTP/session/resource Python harnesses, and service
+  integration/shell harnesses. The protocol CLI Python script remains pending a
+  Zig replacement race fix. Remaining stdio/service native test and pump cleanup
+  prevents a final no-Python acceptance claim.
 - Production stdio uses the typed task owner, not the removed legacy session
   loop. Initialization and upstream writes now use typed file streaming, and
   production accepts use typed accepted descriptors. Remaining fork/native tests
-  still need behavioral replacement; failure-reply shutdown still uses the prior
-  native nonblocking best-effort send. A proposed new 50 ms typed flush deadline
-  was reverted: timeout tuning requires user review, not unilateral replacement.
+  still need behavioral replacement. The user has now approved a bounded
+  best-effort failure-reply flush: independent typed writers share one absolute
+  250 ms window starting on entry, then stalled writers are shut down and joined
+  before descriptors close. This uses the duration of the existing process grace;
+  it replaces the last native production stdio send/nonblocking mutation.
 - Legacy process tests no longer use fork/wait/handwritten session-query bindings;
   detached process outcomes are exercised by spawned service CLI and group-cleanup
   fixtures. Pure signal tests and startup control-pipe refusal remain. A delegate
   accidentally ran the full general suite directly (760 pass/1 skip); those
   unbounded runs are not independent-deadline acceptance. Focused bounded reruns
   of the retained process and related service CLI cases passed in both modes.
-- Next: resolve bounded stdio shutdown-failure delivery without adding native
-  bindings or silently changing timeout policy; finish stdio/service legacy test
-  and pump retirement and replace remaining branch Python suites with Zig
-  behavioral coverage. This is not final no-C/no-Python acceptance.
+- The failure-flush healthy-delivery and deterministic stalled-writer/healthy-peer
+  tests each pass five bounded runs in macOS/static ARM64 Linux Debug/Fast; the two
+  public stdio cases also pass five runs per mode/platform. A prior real-buffer
+  saturation test falsely assumed Linux readiness timeout meant no space for a
+  smaller RPC reply. It failed its lower-time assertion and was replaced by a
+  test-local cancelable `net_write` gate, not by weakening the timing assertion.
+- Next: finish stdio/service legacy test and pump retirement and replace remaining
+  branch Python suites with Zig behavioral coverage. This is not final
+  no-C/no-Python acceptance.
 
 ### Foundation history (Zig 0.17.1; latest checkpoint supersedes earlier status)
 
@@ -457,21 +491,21 @@ Zig build steps; no logic or missing-tool skip path needs preserving.
 | `src/command/service/process_test.zig` | Rewrite behavioral process/startup/signal cases using Zig spawned fixtures; remove fork/alarm/C mechanism assertions. |
 | `src/command/service/pump_test.zig` | Rewrite duplex/backpressure/EOF/error/interruption/ownership cases for new relay. Drop descriptor-flag restoration assertions if no flags change; retain proof borrowed handles remain usable. |
 | `src/command/service/integration_test.py` | Remove; migrate service CLI/security/startup/status/cleanup assertions into live Zig suite. |
-| `src/socket_io_probe.zig`, `tests/socket_io_probe.py` | Remove standalone poller proof and Python driver. Move useful reset/deadline/duplex cases into tests of production I/O. |
-| `src/mcp_http_native_probe.zig`, `tests/mcp_http_native.py` | Remove fiber-adapter probe and Python driver. Move overlapping requests, cancellation, payload integrity and TLS cases into ordinary-client acceptance. Drop one-thread/stack-count promises. |
+| `src/socket_io_probe.zig`, `tests/socket_io_probe.py` | Removed standalone poller proof and Python driver; useful reset/deadline/duplex cases live in tests of production I/O. |
+| `src/mcp_http_native_probe.zig`, `tests/mcp_http_native.py` | Removed fiber-adapter probe and Python driver; overlapping requests, cancellation, payload integrity and TLS cases live in ordinary-client acceptance. One-thread/stack-count promises are dropped. |
 | `src/mcp_resource_test.zig` | Keep docs/tool-definition parsing, extend resource request/error/content semantics in Zig. Distinguish parseability from executing the exact Bash/jq example. |
 | `src/tests.zig` | Import retained pure tests; remove imports of deleted adapters. Wire concurrency/live tests deliberately, not accidentally through a single-threaded root. |
 | `tests/fixtures/mcp_fixture.py` | Remove; retain resource/template, pagination, tool content/error scenarios in Zig fixture. |
 | `tests/fixtures/mcp_session.py` | Remove; retain initialize, roots/ping/unsupported requests, routing, cancellation/late response, large duplex, malformed/exit scenarios in Zig fixture. |
-| `tests/fixtures/mcp_http.py` | Remove; retain HTTP status/headers, session/barrier, fragmented JSON/SSE, server requests, delays/drops/expiry and request-count/no-replay scenarios in Zig fixture. |
-| `tests/mcp_protocol.py` | Remove; migrate CLI parameter order/stdin, RPC-vs-tool errors, result/media projection, schema and generated wrapper execution cases. |
+| `tests/fixtures/mcp_http.py` | Removed; inline Zig HTTP peers cover statuses/headers, session barriers/recovery, fragmented SSE, server requests, drops/timeouts, no replay and large UTF-8 requests. |
+| `tests/mcp_protocol.py` | **Removed (final).** Its approved-reviewed CLI coverage is in the Zig `protocol-cli` root (9 cases), included in the final bounded matrix; no Python command remains current. |
 | `tests/mcp_session.py` | Remove; migrate concurrent callers, duplicate local IDs/reverse-order replies, cancellation, late responses, shared initialization/roots and upstream failure cases. |
-| `tests/mcp_http.py` | Remove; migrate real service/stream/request CLI chain, auth, SSE, timeout, expiry without replay, concurrent calls and shutdown DELETE cases. |
-| `tests/mcp_http_fixture_test.py` | Remove fixture-internal Python tests. Preserve only meaningful independent protocol assertions in Zig, not tests of the retired fixture implementation. |
+| `tests/mcp_http.py` | Removed; public Zig CLI tests cover the service/request/stream chain, auth, SSE, timeout/expiry without replay, concurrent calls and shutdown DELETE. |
+| `tests/mcp_http_fixture_test.py` | Removed with its private Python handler; production-facing outcomes are exercised by the inline Zig HTTP peers. |
 | `tests/mcp_services.sh` | Replace with Zig service scenarios; remove inline Python echo/socket probe and success-on-denial skips. |
 | `tests/mcp_resources.sh` | Replace required automation with Zig resource scenarios and existing docs parse test; no Python extraction/jq prerequisite or successful skip. Exact jq example execution is a separately labeled operator check, never misreported as covered by a parse test. |
-| `tests/mcp_http.sh` | Remove or make a trivial Zig test-step wrapper; no separate orchestration. |
-| `tests/mcp_acceptance.sh` | Replace by the Zig build acceptance entry point, optionally retain a trivial compatibility wrapper. No unconditional Python/curl prerequisite for the no-curl path. |
+| `tests/mcp_http.sh` | Removed; HTTP cases are imported from `src/mcp_http_owner_test.zig` and use the bounded live runner. |
+| `tests/mcp_acceptance.sh` | **Final:** Python-free Zig wrapper; full compile coverage plus the filtered eight-configuration runtime matrix, partitioned into independently bounded roots. Final macOS/Linux results are recorded in `docs/mcp.md`. |
 
 ### New consolidation test files
 
@@ -528,7 +562,7 @@ untested feature deletion, or growing test framework to preserve history.
 
 | Changed path | Action |
 |---|---|
-| `build.zig` | Retain command build options; remove installed `socket-io-probe` and `mcp-http-native-probe` products. Build only necessary non-installed Zig fixtures/test driver, wire paths through test options, expose pure/live acceptance clearly. `test-compile` can remain compile-only. Review streamed dirty-hash change independently of MCP; its regression test must actually run via an appropriate target, not merely exist in the build file. |
+| `build.zig` | The installed socket/HTTP probe products and targets are removed; retained Zig fixture/test targets use test options and bounded runners. `test-compile` remains compile-only. Review streamed dirty-hash change independently of MCP; its regression test must actually run via an appropriate target, not merely exist in the build file. |
 | `README.md` | Restore simple no-fetch/toolchain-only explanation; add accurate service/MCP links. Separate proven runtime/target facts from libc/linkage history. |
 | `docs/building.md` | Remove Python/jq test requirements, stale libc-link claims, probe commands, and native-fiber restrictions. Document actual Zig test/build steps, curl selection, split layouts, and honest live requirements. |
 | `docs/services.md` | Keep public contract/security/config; replace wake-pipe, poll, supervisor implementation narration with actual ownership semantics. Update tests; don't preserve no-worker-thread claims or internal timeout numbers without reason. |

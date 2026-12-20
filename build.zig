@@ -86,15 +86,76 @@ pub fn build(b: *std.Build) void {
         }),
     });
     // The tests are of the sources, so they are handed every command.
-    tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin));
+    const test_build_options = options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin);
+    tests.root_module.addOptions("build_options", test_build_options);
     const test_launcher = command(b, target, optimize, small, output_margin, "m8-test-launcher", "src/main.zig", "", every, no_curl_dep, formats, "", layout, version);
     const test_options = b.addOptions();
-    test_options.addOptionPath("launcher", test_launcher.getEmittedBin());
+    if (b.option([]const u8, "test-launcher", "Executable used by CLI tests (absolute path); defaults to a private mono launcher")) |path| {
+        if (!std.fs.path.isAbsolute(path)) std.process.fatal("-Dtest-launcher must be an absolute path", .{});
+        test_options.addOptionPath("launcher", .{ .cwd_relative = path });
+    } else {
+        test_options.addOptionPath("launcher", test_launcher.getEmittedBin());
+    }
     test_options.addOptionPath("fixture", fixture.getEmittedBin());
     tests.root_module.addOptions("test_options", test_options);
     b.step("test-compile", "Compile tests without running them").dependOn(&tests.step);
+    b.step("test-mcp-suite-compile", "Compile the full CLI/unit suite without running it").dependOn(&tests.step);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    const test_runner = b.addExecutable(.{
+        .name = "mcp-bounded-test-runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mcp_live_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    // Compile-filtered roots keep each public/inline MCP suite independently
+    // bounded, while the unfiltered complete root remains compile-only here.
+    inline for (.{
+        .{ .name = "service-inline", .filters = &.{"command.service."} },
+        .{ .name = "service-cli", .filters = &.{
+            "service_cli_test.test.service send CLI preserves streaming, EOF, diagnostics, interruption, and status",
+            "service_cli_test.test.service CLI connection drains large response while sending binary input",
+            "service_cli_test.test.service send relays through a nested service connect command",
+            "service_cli_test.test.service CLI config precedence preserves configured environment and empty argv",
+            "service_cli_test.test.service CLI rejects symlink service roots without touching targets",
+            "service_cli_test.test.service CLI rejects endpoint symlinks without connecting to their targets",
+            "service_cli_test.test.service CLI reports overlong socket endpoints",
+            "service_cli_test.test.service CLI rejects invalid components without filesystem changes",
+            "service_cli_test.test.service CLI coexists named instances and isolates live service stops",
+            "service_cli_test.test.service CLI resolves mob-selected stop without stopping current-mob service",
+            "service_cli_test.test.service CLI concurrent failed launches share safe startup locks",
+            "service_cli_test.test.service CLI retries successfully after a failed startup",
+        } },
+        .{ .name = "service-cli-lifecycle", .filters = &.{
+            "service_cli_test.test.service CLI startup failure and connector signal lifetimes",
+            "service_cli_test.test.service CLI startup interruption reaps a stubborn group descendant",
+            "service_cli_test.test.service CLI startup timeout reaps a stubborn group descendant",
+            "service_cli_test.test.service CLI connector SIGKILL closes control and reaps group descendant",
+            "service_cli_test.test.service send broken output pipe reaps a stubborn group descendant",
+            "service_cli_test.test.service CLI concurrent startup, detached reuse, peer stop, and stale recovery",
+        } },
+        .{ .name = "mcp-inline", .filters = &.{"command.mcp."} },
+        .{ .name = "stdio-cli", .filters = &.{"mcp_stdio_owner_test."} },
+        .{ .name = "protocol-cli", .filters = &.{"mcp_protocol_cli_test."} },
+        .{ .name = "http-owner", .filters = &.{"mcp_http_owner_test."} },
+        .{ .name = "resource", .filters = &.{"mcp_resource_test."} },
+    }) |suite| {
+        const filtered = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), .filters = suite.filters });
+        filtered.root_module.addOptions("build_options", test_build_options);
+        filtered.root_module.addOptions("test_options", test_options);
+        b.step(b.fmt("test-mcp-suite-{s}-compile", .{suite.name}), "Compile filtered MCP suite without running").dependOn(&filtered.step);
+        const run_filtered = b.addRunArtifact(test_runner);
+        run_filtered.addArtifactArg(filtered);
+        b.step(b.fmt("test-mcp-suite-{s}", .{suite.name}), "Run filtered MCP suite under a 15-second process deadline").dependOn(&run_filtered.step);
+    }
+    b.step("test-mcp-suite-bounded-compile", "Compile the bounded CLI/unit test runner").dependOn(&test_runner.step);
 
     // Keep a focused I/O-contract target as well as the complete project suite.
     // Both enable the same concurrency that production commands require.
@@ -109,8 +170,13 @@ pub fn build(b: *std.Build) void {
     io_tests.root_module.addOptions("test_options", io_options);
     const run_io_tests = b.addRunArtifact(io_tests);
     b.step("test-mcp-io", "Run stdlib-only concurrent MCP I/O contracts").dependOn(&run_io_tests.step);
+    const bounded_io = b.step("test-mcp-io-bounded", "Run concurrent MCP I/O contracts under a 15-second process deadline");
+    const run_io_bounded = b.addRunArtifact(test_runner);
+    run_io_bounded.addArtifactArg(io_tests);
+    bounded_io.dependOn(&run_io_bounded.step);
     test_step.dependOn(&run_io_tests.step);
     b.step("test-mcp-io-compile", "Compile concurrent MCP I/O tests without running").dependOn(&io_tests.step);
+    b.step("test-mcp-io-bounded-compile", "Compile concurrent MCP I/O tests for bounded execution").dependOn(&io_tests.step);
 
     const live_io_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/mcp_http_io_test.zig"),
@@ -124,17 +190,12 @@ pub fn build(b: *std.Build) void {
     });
     // The live contracts test cancellation itself. A process-level deadline
     // must remain effective even when an in-task cancel/join proof wedges.
-    const live_runner = b.addExecutable(.{ .name = "mcp-live-test-runner", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mcp_live_runner.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) });
-    const run_live = b.addRunArtifact(live_runner);
+    const run_live = b.addRunArtifact(test_runner);
     run_live.addArtifactArg(live_io_tests);
     b.step("test-mcp-live", "Run bounded live I/O contracts (requires Unix/loopback sockets and openssl s_server)").dependOn(&run_live.step);
     const live_compile_step = b.step("test-mcp-live-compile", "Compile live stdlib I/O contracts without running");
     live_compile_step.dependOn(&live_io_tests.step);
-    live_compile_step.dependOn(&live_runner.step);
+    live_compile_step.dependOn(&test_runner.step);
 
     // A story file run straight through the machine, for working on the
     // machine itself rather than on m8 around it.

@@ -85,25 +85,26 @@ For command syntax, see `m8 service --help`.
 
 ## Verification
 
-`zig build test` includes unnamed-socket duplex, EOF, descriptor restoration,
-and process-group cleanup checks. Zig-owned relay tests cover exact binary
-streaming, borrowed source/destination lifetime, refused input, broken downstream
-output, and cancellation/join. Twelve real CLI cases cover `send` literal input,
-explicit empty input and stdin EOF, diagnostics, nonzero/signal exit statuses,
-input refusal with retained diagnostics/status, interruption with open pipes and
-after EOF, large simultaneous input/output, and either output ending first.
-
-The broader legacy CLI checks below are still being migrated to Zig fixtures;
-they are not a dependency of the new Zig contract tests. After building, run:
+Service checks are Zig-owned; the former Python integration and shell harnesses
+are retired. Compile before running the independently bounded roots:
 
 ```sh
-python3 src/command/service/integration_test.py -v
-sh tests/mcp_services.sh "$(pwd)/zig-out/bin/m8"
+zig build test-mcp-suite-service-inline-compile \
+  test-mcp-suite-service-cli-compile test-mcp-suite-service-cli-lifecycle-compile \
+  test-mcp-io-bounded-compile
+zig build test-mcp-suite-service-inline test-mcp-suite-service-cli \
+  test-mcp-suite-service-cli-lifecycle test-mcp-io-bounded
 ```
 
-The CLI suite also covers configuration, startup failure and interruption,
-binary/large sends, stale recovery, simultaneous startup, permissions, active
-listing and stop selection. Named-socket cases explicitly skip when the runner
-disallows Unix socket binding. A skip is not evidence that those lifecycle
-checks passed; see the verification record in
-[the service work plan](../dev/PLAN_MCP_SERVICE.md).
+Each executed root has its own 15-second process deadline. The CLI roots contain
+12 contract tests and six lifecycle tests. They cover literal and binary input,
+EOF, diagnostics, exit/signal statuses, large simultaneous input/output,
+configuration precedence, endpoint authority, startup failure and interruption,
+concurrent launch/retry, detached reuse, stale recovery, listing and stop
+selection, and stubborn process-group cleanup. The I/O root checks borrowed
+source/destination lifetime, refused input, broken output, and cancellation/join.
+
+Live checks require local Unix socket binding; denied binds fail rather than
+successfully skip the lifecycle assertions. For installed monolithic/split and
+curl/stdlib coverage, use `sh tests/mcp_acceptance.sh`; see
+[MCP acceptance status](mcp.md#acceptance-status) for results and scope.

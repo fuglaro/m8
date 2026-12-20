@@ -1,5 +1,25 @@
 # MCP work plan — protocol and tools
 
+> **Final status:** This plan's historical Python commands and open-gap notes
+> below are retired, not instructions to rerun. `tests/mcp_protocol.py` has
+> been deleted after approved macOS/Linux review and exit-leader verification
+> (five independent runs per platform). Its protocol CLI coverage is now the
+> Zig `protocol-cli` root (9 cases), included in the final five-run, 15-second
+> bounded macOS/Linux matrix across mono/split × curl/stdlib × Debug/ReleaseFast.
+> The complete partitioned acceptance result is 400 invocations per platform;
+> live roots have 161 curl cases and 48 stdlib cases (43 pass / 5 curl-only
+> skips). The production exchange checks its absolute deadline before parser
+> error propagation; configured timeout is unchanged. The interim test-only
+> 500 ms workaround was reverted after review. See
+> [docs/mcp.md acceptance status](../docs/mcp.md#acceptance-status). Full
+> non-MCP roots remain compile-only. This checkpoint does not assert that every
+> merge criterion has been audited or met.
+
+## Historical plan and verification record (superseded)
+
+The material below records the original implementation plan and prior evidence.
+Commands mentioning the deleted Python harness are historical only.
+
 Parent: [Execution plan](PLAN_MCP.ms). Design: [MCP](IDEAS_MCP.md).
 
 ## Boundary

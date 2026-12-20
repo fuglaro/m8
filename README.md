@@ -64,8 +64,8 @@ that are easy to write, generate and share.
 ## Getting started
 
 The Zig toolchain builds the project without fetching dependencies. Linux
-production, test and socket-probe artifacts compile without libc on amd64 and
-arm64. macOS uses its mandatory system `libSystem`.
+production and test artifacts compile without libc on amd64 and arm64. macOS
+uses its mandatory system `libSystem`.
 
 ```bash
 zig build -Dsmall=true
@@ -94,6 +94,20 @@ m8 :demo/eliza -- "I am not sleeping well."
 for tool output, in addition to framing and literal indentation. Use `0` to
 disable the extra margin. Known widths passed to tools through `COLUMNS`
 never shrink below 20 columns.
+
+## Test status
+
+Final MCP acceptance passed on macOS and Linux: on each platform, all eight
+mono/split × curl/stdlib × Debug/ReleaseFast configurations completed five
+independent 15-second-bounded runs of each filtered MCP/service root, the I/O
+root, and the live root (400 invocations per platform; 800 total). The filtered
+roots cover the named service, stdio, protocol, HTTP-owner, and resource cases;
+full non-MCP roots remain compile-only, not broad runtime acceptance. Final live
+roots contain 161 curl cases and 48 stdlib cases (43 pass, 5 expected curl-only
+skips); macOS Debug/curl reports 158 pass and 3 established allocator skips,
+while macOS Fast/curl reports 161 pass. Details and historical failure evidence:
+[MCP acceptance status](docs/mcp.md#acceptance-status).
+`zig build test-compile` remains compile-only evidence, not runtime success.
 
 ## A short tour
 

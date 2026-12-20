@@ -17,7 +17,8 @@ startup DNS/CA work; live refresh and startup-timeout policy remain outstanding.
 Deleted: `http_legacy.zig`, `http_driver.zig`, both private HTTP subprocess modes,
 and their worker-specific test machinery. The temporary implementation proof
 was removed. `tests/mcp_http_native.py` drives the actual native backend via a
-small test-only client; `tests/mcp_http.py` checks the shared MCP session path.
+small test-only client. `src/mcp_http_owner_test.zig` exercises the public HTTP
+owner, CLI composition, recovery and shutdown paths with inline Zig peers.
 Persistent stdio and HTTP adapters share broker-owned JSON-RPC replies and
 local roots; file URI escaping uses `std.Uri`. HTTP-specific parsing remains
 shared between the two exchange backends. No binary-size/performance claim.

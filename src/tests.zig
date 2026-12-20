@@ -4,6 +4,7 @@ comptime {
     _ = @import("storage_process_test.zig");
     _ = @import("service_cli_test.zig");
     _ = @import("mcp_stdio_owner_test.zig");
+    _ = @import("mcp_protocol_cli_test.zig");
     _ = @import("mcp_http_owner_test.zig");
     _ = @import("mcp_resource_test.zig");
     _ = @import("main.zig");
@@ -29,6 +30,7 @@ comptime {
     _ = @import("command/mcp/params.zig");
     _ = @import("command/mcp/tools.zig");
     _ = @import("command/mcp/broker.zig");
+    _ = @import("command/mcp/stdio.zig");
     _ = @import("command/mcp/http_session.zig");
     _ = @import("command/mcp/http_exchange.zig");
     _ = @import("command/mcp/http_response.zig");

@@ -73,35 +73,22 @@ There are no `M8_MCP_config`, `--url`, `--token`, `--timeout`, or `--config`
 settings.
 
 Both adapters support MCP `2025-03-26`. Stdio speaks newline-delimited JSON
-to its configured upstream process. The default HTTP adapter owns each local
-Unix connection and its curl exchange directly in one single-threaded poll loop.
-It does not invoke `mcp stdio`, create a transport subprocess, or start an m8
-worker for each POST. Curl remains the default HTTP implementation; its process
-is the HTTP exchange, not an application worker. Request IDs are retained, so
-identical IDs on different local connections do not share routing state.
+to its configured upstream process. HTTP has one protocol/session state owner;
+independent local-socket and HTTP-exchange tasks send typed completions to it.
+The owner does not invoke `mcp stdio` or create an m8 application worker per
+POST. Curl remains the default HTTP backend and its process is the exchange;
+request configuration and bodies travel through private pipes, never credential-
+bearing process arguments or temporary files.
 
 JSON responses and incremental SSE events are supported. A matching SSE result
 completes a request without waiting for stream EOF. Server requests such as ping
 and roots/list receive separate POST replies while the original stream remains
-open. Notifications can be delivered to the owning local connection. The owner
-feeds curl configuration and request bodies through private pipes in bounded
-writes, interleaved with socket and response I/O; credentials are not put in
-process arguments or temporary files. Session and protocol headers are retained.
+open. Notifications can be delivered to the owning local connection. Session
+and protocol headers are retained.
 
-`-Dno-curl-dep=true` selects a native exchange in that **same owner**, using
-`std.http.Client` and its TLS implementation. A narrow `std.Io` adapter yields
-socket waits to the existing poll loop, then resumes the exchange's private
-call stack. There are no native HTTP worker processes, OS threads, external
-runtime dependencies or second event loop. JSON/SSE response policy is shared
-between the two backends. The old broker/worker driver and private HTTP modes
-have been removed.
-
-Native DNS addresses and system trust roots are loaded at service startup.
-Addresses remain fixed until restart; startup DNS/filesystem work is synchronous
-and is not covered by the serving-loop timeout. Live DNS refresh and a bounded
-startup-resolution policy remain unresolved, not silently supplied by a worker.
-The current native continuation bootstrap supports x86_64/aarch64 on Linux and
-macOS. Curl retains its own DNS/TLS behaviour and remains the default.
+`-Dno-curl-dep=true` selects the standard-library `std.http.Client` exchange in
+the same owner, with standard TLS. Both backends share JSON/SSE response policy;
+there is no fiber adapter, second event loop, or separate HTTP owner.
 
 Optional idle GET and resumable `Last-Event-ID` are not
 implemented. The supported client profile uses POST response streams for server
@@ -113,14 +100,15 @@ timeout and the service's process-shutdown grace period; servers may reject it
 with HTTP 405. The curl backend disables user curl configuration and neither
 backend follows redirects, so credentials stay with the configured endpoint.
 
-The stdio broker rewrites IDs for its shared upstream stream. HTTP
-instead routes replies through the connection's own exchange, with no shared
-stdio stream or ID rewrite. Both keep one upstream initialization result and
-fixed roots from absolute `M8_MOB_DIR` and `TMPDIR`. Supported server requests
-are answered locally; unknown methods receive -32601. Full client disconnect
+Both owners retain the original IDs for local replies; the stdio broker and HTTP
+owner each use private upstream IDs to isolate concurrent calls. HTTP replies
+are associated with their exchange, while all session/profile transitions stay
+with the single owner. Both keep one upstream initialization result and fixed
+roots from absolute `M8_MOB_DIR` and `TMPDIR`. Supported server requests are
+answered locally; unknown methods receive -32601. Full client disconnect
 cancels the exchange and attempts an upstream cancellation notification;
-write-half-close alone does not. A native disconnect watcher distinguishes the
-two without periodically probing idle sockets.
+write-half-close alone does not. Disconnect observation is per pending client;
+there is no service-wide idle probe.
 Dropped requests are never automatically replayed. A session-bearing HTTP 404 fails the affected call and stops/fails
 other outstanding calls as uncertain. The adapter initializes a fresh session
 without the expired headers, then sends `notifications/initialized` before
@@ -155,15 +143,14 @@ turn-boundary budgets, not an RSS ceiling; JSON encoding/parsing can temporarily
 overshoot. A shared budget failure closes the owner and its exchanges rather
 than replaying uncertain work.
 
-The owner polls client/upstream sockets, curl pipes, disconnect events and signal
-wakes together.
-Waits use the earliest absolute exchange/client deadline, with no recurring idle
-probe. Curl children are forcibly stopped and reaped on completion, timeout,
-disconnect and shutdown. A SIGCHLD wake is not an interruption. Native exchanges
-unwind normally on cancellation, closing their sockets before releasing their
-1 MiB stacks, which have inaccessible guard pages at both ends. Standard HTTP/TLS
-connection allocations and the startup certificate bundle add memory outside the
-arena/stack budget; these budgets are not an RSS ceiling.
+The owner consumes typed accept, read, write, exchange, disconnect, deadline and
+signal completions from a bounded event queue. Client socket I/O and HTTP
+exchanges can progress independently; the owner alone mutates session state.
+Waits use absolute exchange/client deadlines with no recurring service-wide idle
+probe. Curl children are stopped and reaped on completion, timeout, disconnect
+and shutdown. A SIGCHLD wake is not an interruption. Standard HTTP/TLS connection
+allocations and runtime task stacks add memory outside the arena budget; these
+budgets are not an RSS ceiling.
 
 Signal and child-exit notifications share a nonblocking, close-on-exec wake
 pipe; handlers do not reap children. Pipe exchange/relay waits and persistent
@@ -191,44 +178,63 @@ For syntax and options, run `m8 mcp --help` and `m8 service --help`; help is the
 command reference.
 
 
-## Acceptance checks
+## Acceptance status
 
-On unrestricted Linux and macOS with Zig, Python 3, curl and OpenSSL installed:
+**Final status: PASS**, superseding earlier smoke-only, pending-race, and
+partial-matrix checkpoints below and elsewhere in historical development notes.
+On each of macOS and Linux, all eight combinations of monolithic/split,
+curl/stdlib, and Debug/ReleaseFast completed five independent invocations per
+root, each under an independent 15-second process deadline: 400 invocations per
+platform, 800 total.
 
-```sh
-sh tests/mcp_acceptance.sh 2>&1
-```
+The eight filtered roots are `service-inline` (5 cases), `service-cli` (12),
+`service-cli-lifecycle` (6), `mcp-inline` (64), `stdio-cli` (5), `protocol-cli`
+(9), the HTTP owner (15), and `resource` (3). Each also ran the I/O root (38
+cases) and live root (161 cases with curl, 48 with stdlib), five times per
+configuration. The stdlib live root reports 43 passes and 5 expected curl-only
+skips. On macOS, Debug/curl reports 158 passes and 3 established allocator
+skips; Fast/curl reports 161 passes. These filtered roots are the runtime
+acceptance scope. Full non-MCP roots were compile-only; this is not broad
+repository runtime acceptance. The 15-case public HTTP owner is included in
+this matrix, not an additional tally.
 
-* The runner builds monolithic and split layouts with both HTTP backends.
-* It runs service lifecycle, shared-session routing/cancellation, protocol/tool,
-  and real loopback HTTP checks for each layout.
-* Socket bind restrictions fail its preflight rather than producing an
-  apparently successful acceptance result.
-* The resource composition check runs when jq is installed; its omission is
-  reported and does not add a build dependency.
-* Run the matrix on both operating systems; a cross-build is not a runtime check.
+The branch-owned `tests/mcp_protocol.py` has been deleted after approved review
+and exit-leader verification on macOS and Linux (five runs each). Protocol CLI
+coverage is now the Zig `protocol-cli` root; no branch Python/native probes or
+pump acceptance remains. The former `mcp-http-native-probe` and `socket-io-probe`
+products and drivers are retired. Live tests require local socket binds; denied
+binds are failures, not successful skips. The live TLS root uses installed
+OpenSSL as a test peer. The three established macOS Debug allocator guards are
+unchanged. The new parser-deadline regression adds one expected curl-only skip
+in stdlib builds:
+those runs now report five skips total (the prior four plus this one), not a
+runtime failure or extra acceptance execution.
 
-The native-adapter regression uses the actual production exchange (not a second
-implementation) to check overlapping same-ID POSTs, large UTF-8 bodies, TLS
-hostname validation, cancellation and OS thread count:
+Historical failures remain evidence and are not counted as passes: the earlier
+unauthorized case in an unfiltered run timed out at 60 seconds; an earlier
+macOS root-five attempt timed out; this chat's first marker attempt failed on a
+newline mismatch; and an earlier Linux run used a stale fixture path. A
+**test-only** explicit 500 ms request-deadline workaround was briefly used to
+avoid an equal one-second curl cancellation/parser race, then reverted after
+review; it is not part of final acceptance. The configured one-second timeout
+is unchanged. The final production fix in `http_exchange.run` checks the
+absolute deadline on the output branch before propagating a parser error. A
+deterministic regression uses valid HTTP with malformed JSON and a controlled
+test clock; without the product fix, the negative control returned
+`InvalidJson` instead of expected `Timeout`. The original curl cancellation test
+remains unchanged. Both focused cases passed five times each in Debug and
+ReleaseFast on both platforms (40 executions total). The stdio marker reader was
+also corrected to wait for the complete newline-terminated `sent` line. The
+macOS combined service root exceeded its 15-second boundary; it was split into
+12-case CLI and 6-case lifecycle roots without dropping assertions or widening
+deadlines.
 
-```sh
-zig build mcp-http-native-probe -Dsmall=true
-python3 tests/mcp_http_native.py "$PWD/zig-out/bin/mcp-http-native-probe"
-```
-
-It requires OpenSSL to generate a local certificate. The acceptance matrix also
-runs this check. Tests are supplied for the user to execute.
-
-Useful checks on a runner that denies socket binds:
-
-```sh
-python3 tests/fixtures/mcp_session.py --self-check
-python3 tests/mcp_http_fixture_test.py -v
-python3 tests/mcp_protocol.py "$PWD/zig-out/bin/m8" -v
-```
-
-* Fixture self-checks validate deterministic test-peer behavior, not networking
-  or the actual HTTP backends.
-* Individual live scripts report skips when binds are denied; those skips are
-  not live acceptance passes.
+Final macOS and Linux partitioned results supersede incomplete attempts.
+All-eight product and compile roots were rebuilt after the production fix; the
+Linux staged artifacts/hashes were verified. `zig build test-compile` remains
+compile-only and makes no runtime claim. Evidence: macOS
+`$TMPDIR/mcp-final-macos-acceptance-deadlinefixed.{log,status}` (status 0);
+Linux `$TMPDIR/LINUX_FULL8_ACCEPTANCE_STATUS.md` and
+`$TMPDIR/mcp-linux-full8/runtime-production-deadline-summary.log` (400/400
+exits 0). Earlier 360-run, incorrect-filter, and interim test-only-workaround
+Linux summaries are superseded and are not combined with the final result.

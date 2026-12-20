@@ -1,52 +1,94 @@
 #!/bin/sh
-# Full local acceptance matrix; denied binds are a failure, not an acceptance pass.
+# Final Zig-owned MCP acceptance. Compile every configuration before running
+# any tests; every executed filtered root uses the existing 15-second runner.
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 [ "$#" -eq 0 ] || { echo 'usage: sh tests/mcp_acceptance.sh' >&2; exit 2; }
-command -v zig >/dev/null
-command -v python3 >/dev/null
+ZIG=${ZIG:-zig}
+command -v "$ZIG" >/dev/null
 command -v curl >/dev/null
-command -v openssl >/dev/null
+if [ -n "${M8_TEST_OPENSSL:-}" ]; then
+    OPENSSL=$M8_TEST_OPENSSL
+elif [ -x /opt/homebrew/opt/openssl@3/bin/openssl ]; then
+    OPENSSL=/opt/homebrew/opt/openssl@3/bin/openssl
+else
+    OPENSSL=$(command -v openssl)
+fi
+[ -x "$OPENSSL" ] || { echo "OpenSSL executable not found: $OPENSSL" >&2; exit 1; }
+
 uname -srm
-zig version
-BASE=$(mktemp -d "${TMPDIR:-/tmp}/m8-accept.XXXXXX")
+"$ZIG" version
+"$OPENSSL" version
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/m8-mcp-accept.XXXXXX")
 trap 'rm -rf "$BASE"' EXIT
 trap 'exit 130' HUP INT TERM
-# Fail before building when this runner cannot exercise the live boundary.
-python3 - "$BASE" <<'PY'
-import pathlib, socket, sys
-try:
-    for family, address in ((socket.AF_UNIX, str(pathlib.Path(sys.argv[1]) / 'probe')),
-                            (socket.AF_INET, ('127.0.0.1', 0))):
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.bind(address)
-except OSError as exc:
-    raise SystemExit('MCP acceptance requires unrestricted local socket binds: ' + str(exc))
-PY
-zig build test --summary all
-zig build test -Dno-curl-dep=true --summary all
-python3 tests/fixtures/mcp_session.py --self-check
-python3 tests/mcp_http_fixture_test.py -v
-for variant in mono-curl mono-stdlib split-curl split-stdlib; do
-    echo "=== MCP acceptance: $variant ==="
-    set -- -Dsmall=true
-    case "$variant" in
-        split-*) set -- "$@" -Dsplit=all ;;
-        mono-*) set -- "$@" -Dsplit= ;;
-    esac
-    case "$variant" in *-stdlib) set -- "$@" -Dno-curl-dep=true ;; esac
-    zig build "$@" --prefix "$BASE/$variant" --summary all
-    cli="$BASE/$variant/bin/m8"
-    M8_SERVICE_TEST_BINARY="$cli" python3 src/command/service/integration_test.py -v
-    sh tests/mcp_services.sh "$cli"
-    python3 tests/mcp_protocol.py "$cli" -v
-    python3 tests/mcp_session.py "$cli"
-    sh tests/mcp_http.sh "$cli" "$cli"
-    if command -v jq >/dev/null; then
-        bash tests/mcp_resources.sh "$cli"
-    else
-        echo 'NOTE: optional resource composition check omitted (jq unavailable)'
-    fi
-    case "$variant" in split-*) python3 tests/mcp_protocol.py "$BASE/$variant/bin/m8-mcp" -v ;; esac
+
+# Phase one is compile/install only. These installed product paths are passed
+# into the test roots so split tests exercise the actual matching artifact,
+# rather than a private mono launcher built just for tests.
+for optimize in Debug ReleaseFast; do
+    for topology in mono split; do
+        case "$topology" in
+            mono) split= ;;
+            split) split=all ;;
+        esac
+        for transport in curl stdlib; do
+            case "$transport" in
+                curl) no_curl=false ;;
+                stdlib) no_curl=true ;;
+            esac
+            variant="$topology-$transport-$optimize"
+            prefix="$BASE/$variant"
+            mkdir -p "$prefix"
+            echo "=== compile MCP acceptance: $variant ==="
+            set -- -Doptimize="$optimize" -Dsplit="$split" -Dno-curl-dep="$no_curl"
+            "$ZIG" build "$@" --prefix "$prefix" --summary all
+            cli="$prefix/bin/m8"
+            [ -x "$cli" ] || { echo "missing installed launcher: $cli" >&2; exit 1; }
+            "$ZIG" build "$@" -Dtest-launcher="$cli" -Dtest-openssl="$OPENSSL" \
+                test-compile test-mcp-suite-bounded-compile \
+                test-mcp-suite-service-inline-compile test-mcp-suite-service-cli-compile \
+                test-mcp-suite-service-cli-lifecycle-compile \
+                test-mcp-suite-mcp-inline-compile test-mcp-suite-stdio-cli-compile \
+                test-mcp-suite-protocol-cli-compile test-mcp-suite-http-owner-compile \
+                test-mcp-suite-resource-compile test-mcp-io-compile test-mcp-io-bounded-compile \
+                test-mcp-live-compile --summary all
+        done
+    done
 done
-echo 'MCP acceptance matrix passed (optional resource omission, if any, noted above).'
+
+# Phase two executes every selected filtered root in an independent 15-second
+# process runner. Keep roots sequential: fixtures may use shared resources.
+for optimize in Debug ReleaseFast; do
+    for topology in mono split; do
+        case "$topology" in
+            mono) split= ;;
+            split) split=all ;;
+        esac
+        for transport in curl stdlib; do
+            case "$transport" in
+                curl) no_curl=false ;;
+                stdlib) no_curl=true ;;
+            esac
+            variant="$topology-$transport-$optimize"
+            cli="$BASE/$variant/bin/m8"
+            set -- -Doptimize="$optimize" -Dsplit="$split" -Dno-curl-dep="$no_curl" \
+                -Dtest-launcher="$cli" -Dtest-openssl="$OPENSSL"
+            echo "=== bounded MCP acceptance: $variant (5 repetitions per root) ==="
+            repeat=1
+            while [ "$repeat" -le 5 ]; do
+                for suite in service-inline service-cli service-cli-lifecycle mcp-inline stdio-cli protocol-cli http-owner resource; do
+                    echo "--- $variant repetition $repeat/5: $suite ---"
+                    "$ZIG" build "$@" "test-mcp-suite-$suite" --summary all
+                done
+                echo "--- $variant repetition $repeat/5: child/stream I/O ---"
+                "$ZIG" build "$@" test-mcp-io-bounded --summary all
+                echo "--- $variant repetition $repeat/5: live HTTP/socket/TLS ---"
+                "$ZIG" build "$@" test-mcp-live --summary all
+                repeat=$((repeat + 1))
+            done
+        done
+    done
+done
+
+echo 'MCP acceptance matrix passed: mono/split × curl/stdlib × Debug/ReleaseFast; 5 bounded runs per test root.'

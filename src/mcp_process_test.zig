@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const pipes = @import("command/service/exchange.zig");
+const process = @import("command/service/process.zig");
 const fixture = @import("test_options").fixture;
 const allocator = std.testing.allocator;
 
@@ -472,4 +473,65 @@ test "application-provided init.io supports independent task progress and cancel
     try std.testing.expectEqualStrings("runtime-concurrency-ok", result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try pipes.wait(io, &child));
+}
+
+test "group cleanup runs both grace periods after the leader is reaped" {
+    const io = std.testing.io;
+    var leader_child = try std.process.spawn(io, .{
+        .argv = &.{ fixture, "group-survivor-owner" },
+        .pgid = 0,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const leader = leader_child.id.?;
+    var leader_reaped = false;
+    var witness: ?std.process.Child = null;
+    defer {
+        process.stopGroup(io, leader, !leader_reaped);
+        if (witness) |*owned| {
+            if (owned.id != null) {
+                _ = owned.wait(io) catch {
+                    owned.kill(io);
+                };
+            }
+            if (owned.stdout) |file| file.close(io);
+        }
+        if (leader_child.stdin) |file| file.close(io);
+    }
+
+    const witness_mode = try std.fmt.allocPrint(allocator, "{d}", .{leader});
+    defer allocator.free(witness_mode);
+    witness = try std.process.spawn(io, .{
+        .argv = &.{ fixture, "group-survivor-witness", witness_mode },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var line_buffer: [64]u8 = undefined;
+    var reader = witness.?.stdout.?.readerStreaming(io, &line_buffer);
+    const line = try reader.interface.takeDelimiterInclusive('\n');
+    const descendant = try std.fmt.parseInt(std.process.Child.Id, std.mem.trimEnd(u8, line, "\n"), 10);
+    try std.testing.expect(descendant != leader);
+
+    // Release and reap the group leader only after the separate, test-owned
+    // witness has spawned a live group member. The witness stays outside the
+    // group and owns/reaps that member after cleanup's final SIGKILL.
+    try leader_child.stdin.?.writeStreamingAll(io, "\x01");
+    leader_child.stdin.?.close(io);
+    leader_child.stdin = null;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try leader_child.wait(io));
+    leader_reaped = true;
+
+    try std.posix.kill(descendant, @fromBackingInt(0));
+    try std.posix.kill(-leader, @fromBackingInt(0));
+    const started = Io.Clock.awake.now(io).nanoseconds;
+    process.stopGroup(io, leader, false);
+    const elapsed = Io.Clock.awake.now(io).nanoseconds - started;
+    try std.testing.expect(elapsed >= 450 * std.time.ns_per_ms);
+
+    // The independent witness reaps the killed descendant, so the vanished
+    // group cannot be held alive by an orphan zombie under a minimal PID 1.
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try witness.?.wait(io));
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(-leader, @fromBackingInt(0)));
 }

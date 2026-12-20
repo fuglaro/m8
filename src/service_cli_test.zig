@@ -79,24 +79,704 @@ const Cli = struct {
         return error.ServiceDidNotStop;
     }
 
-    fn expect(env: *const std.process.Environ.Map, args: []const []const u8, status: u8, out: []const u8, err: []const u8) !void {
+    fn run(env: *const std.process.Environ.Map, args: []const []const u8, timeout_seconds: i64) !std.process.RunResult {
         const allocator = std.testing.allocator;
         const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ options.launcher, "service" }, args });
         defer allocator.free(argv);
-        const result = try std.process.run(allocator, std.testing.io, .{
+        return try std.process.run(allocator, std.testing.io, .{
             .argv = argv,
             .environ_map = env,
             .stdout_limit = .limited(4096),
             .stderr_limit = .limited(4096),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_seconds), .clock = .awake } },
         });
+    }
+
+    fn expect(env: *const std.process.Environ.Map, args: []const []const u8, status: u8, out: []const u8, err: []const u8) !void {
+        const allocator = std.testing.allocator;
+        const result = try run(env, args, 5);
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
+        if (!std.meta.eql(std.process.Child.Term{ .exited = status }, result.term)) {
+            std.debug.print("service CLI failure args={f} term={any} stdout={s} stderr={s}\n", .{ std.json.fmt(args, .{}), result.term, result.stdout, result.stderr });
+        }
         try std.testing.expectEqual(std.process.Child.Term{ .exited = status }, result.term);
         try std.testing.expectEqualStrings(out, result.stdout);
         try std.testing.expectEqualStrings(err, result.stderr);
     }
+
+    fn expectFailureContaining(env: *const std.process.Environ.Map, args: []const []const u8, text: []const u8) !void {
+        const allocator = std.testing.allocator;
+        const result = try run(env, args, 3);
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        try std.testing.expect(result.term != .exited or result.term.exited != 0);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, text) != null);
+    }
 };
+
+fn writePipeInput(io: std.Io, file: std.Io.File, bytes: []const u8) !void {
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+fn readPipeOutput(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File) ![]u8 {
+    defer file.close(io);
+    var buffer: [16384]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    return try reader.interface.allocRemaining(allocator, .limited(3 * 1024 * 1024));
+}
+
+fn writeTestFile(io: std.Io, path: []const u8, contents: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, contents);
+}
+
+fn initServiceEnv(allocator: std.mem.Allocator, root: []const u8) !std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(allocator);
+    errdefer env.deinit();
+    try env.put("HOME", root);
+    try env.put("TMPDIR", root);
+    try env.put("M8_MOB_DIR", root);
+    try env.put("M8_CALL_ID", "service-cli-regression");
+    try env.put(config.dirs_var, "");
+    try env.put(config.user_root_var, "");
+    try env.put(config.data_root_var, "");
+    return env;
+}
+
+const OwnedGroupProbe = struct {
+    io: std.Io,
+    connector: std.process.Child,
+    marker: ?[]const u8 = null,
+    leader: ?std.process.Child.Id = null,
+    witness: ?std.process.Child.Id = null,
+    survivor: ?std.process.Child.Id = null,
+
+    fn cleanup(self: *OwnedGroupProbe) void {
+        if (self.connector.id != null) self.connector.kill(self.io);
+        if (self.leader) |leader| std.posix.kill(-@as(std.posix.pid_t, @intCast(leader)), .KILL) catch {};
+        if (self.survivor) |survivor| std.posix.kill(survivor, .KILL) catch {};
+        var witness_reaped_survivor = false;
+        if (self.marker) |marker| {
+            const reaped_path = std.fmt.allocPrint(std.testing.allocator, "{s}.reaped", .{marker}) catch null;
+            if (reaped_path) |path| {
+                for (0..400) |_| {
+                    if (std.Io.Dir.cwd().statFile(self.io, path, .{})) |_| {
+                        witness_reaped_survivor = true;
+                        break;
+                    } else |_| {
+                        std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
+                    }
+                }
+                std.testing.allocator.free(path);
+            }
+        }
+        // This PID belongs to a service descendant, not this test. The marker
+        // proves the witness waited for its survivor; after that it returns
+        // immediately, and probing/kill(0) cannot distinguish an orphan zombie
+        // from a live process (nor safely reap it). Only force-stop it when
+        // teardown has not observed its successful wait.
+        if (!witness_reaped_survivor) if (self.witness) |witness| {
+            std.posix.kill(witness, .KILL) catch {};
+        };
+        if (self.connector.stdin) |file| file.close(self.io);
+        if (self.connector.stdout) |file| file.close(self.io);
+        if (self.connector.stderr) |file| file.close(self.io);
+    }
+};
+
+fn waitForProcessMarker(io: std.Io, allocator: std.mem.Allocator, marker: []const u8) !std.process.Child.Id {
+    for (0..400) |_| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(32))) |contents| {
+            defer allocator.free(contents);
+            if (!std.mem.endsWith(u8, contents, "\n")) {
+                try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+                continue;
+            }
+            return std.fmt.parseInt(std.process.Child.Id, std.mem.trimEnd(u8, contents, "\r\n"), 10);
+        } else |err| switch (err) {
+            error.FileNotFound => try std.Io.sleep(io, .fromMilliseconds(5), .awake),
+            else => return err,
+        }
+    }
+    return error.TestProcessMarkerTimedOut;
+}
+
+fn expectGroupWitnessComplete(io: std.Io, allocator: std.mem.Allocator, marker: []const u8, witness: std.process.Child.Id, survivor: std.process.Child.Id) !void {
+    const reaped_path = try std.fmt.allocPrint(allocator, "{s}.reaped", .{marker});
+    defer allocator.free(reaped_path);
+    const reaped_by = try waitForProcessMarker(io, allocator, reaped_path);
+    try std.testing.expectEqual(witness, reaped_by);
+    // The service fixture's witness is not our child (the service runs in a
+    // separate session), so its PID cannot be waitpid'd here. The reaped marker
+    // is written only after it successfully waits for the survivor. Do not use
+    // kill(witness, 0): an exited orphan can remain a zombie under PID 1.
+    var survivor_gone = false;
+    for (0..400) |_| {
+        std.posix.kill(survivor, @fromBackingInt(0)) catch |err| switch (err) {
+            error.ProcessNotFound => {
+                survivor_gone = true;
+                break;
+            },
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(survivor_gone);
+}
+
+fn captureChild(io: std.Io, allocator: std.mem.Allocator, child: *std.process.Child) !struct {
+    term: std.process.Child.Term,
+    stdout: []u8,
+    stderr: []u8,
+} {
+    var stdout_buffer: [128]u8 = undefined;
+    var stdout_reader = child.stdout.?.readerStreaming(io, &stdout_buffer);
+    const stdout = try stdout_reader.interface.allocRemaining(allocator, .limited(4096));
+    errdefer allocator.free(stdout);
+    child.stdout.?.close(io);
+    child.stdout = null;
+    var stderr_buffer: [128]u8 = undefined;
+    var stderr_reader = child.stderr.?.readerStreaming(io, &stderr_buffer);
+    const stderr = try stderr_reader.interface.allocRemaining(allocator, .limited(4096));
+    errdefer allocator.free(stderr);
+    child.stderr.?.close(io);
+    child.stderr = null;
+    return .{ .term = try child.wait(io), .stdout = stdout, .stderr = stderr };
+}
+
+fn finishGroupWitness(io: std.Io, allocator: std.mem.Allocator, probe: *const OwnedGroupProbe) !void {
+    try expectGroupWitnessComplete(io, allocator, probe.marker.?, probe.witness.?, probe.survivor.?);
+}
+
+fn startServiceGroupProbe(io: std.Io, env: *const std.process.Environ.Map, name: []const u8) !OwnedGroupProbe {
+    const argv: []const []const u8 = &.{ options.launcher, "service", "connect", name, "0", "--", options.fixture, "service-group-survivor" };
+    var probe = OwnedGroupProbe{
+        .io = io,
+        .connector = try std.process.spawn(io, .{
+            .argv = argv,
+            .environ_map = env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }),
+    };
+    errdefer probe.cleanup();
+    const marker = env.get("M8_TEST_LAUNCH_MARKER") orelse return error.MissingLaunchMarker;
+    probe.marker = marker;
+    probe.leader = try waitForProcessMarker(io, std.testing.allocator, marker);
+    const witness_path = try std.fmt.allocPrint(std.testing.allocator, "{s}.witness", .{marker});
+    defer std.testing.allocator.free(witness_path);
+    const survivor_path = try std.fmt.allocPrint(std.testing.allocator, "{s}.survivor", .{marker});
+    defer std.testing.allocator.free(survivor_path);
+    probe.witness = try waitForProcessMarker(io, std.testing.allocator, witness_path);
+    probe.survivor = try waitForProcessMarker(io, std.testing.allocator, survivor_path);
+    return probe;
+}
+
+test "service CLI connection drains large response while sending binary input" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const received_marker = try std.fs.path.join(allocator, &.{ root, "received-record" });
+    defer allocator.free(received_marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_TEST_RECEIVED_BYTES_MARKER", received_marker);
+
+    const request = try allocator.alloc(u8, 2 * 1024 * 1024);
+    defer allocator.free(request);
+    for (request, 0..) |*byte, i| byte.* = @truncate(i *% 37);
+    const argv: []const []const u8 = &.{ options.launcher, "service", "connect", "duplex", "0", "--", options.fixture, "service-backpressure" };
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    const child_stdin = child.stdin.?;
+    child.stdin = null;
+    const child_stdout = child.stdout.?;
+    child.stdout = null;
+
+    const Event = union(enum) { sent: anyerror!void, output: anyerror![]u8 };
+    var storage: [2]Event = undefined;
+    var tasks = std.Io.Select(Event).init(io, &storage);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.sent, writePipeInput, .{ io, child_stdin, request });
+    try tasks.concurrent(.output, readPipeOutput, .{ io, allocator, child_stdout });
+    var received: ?[]u8 = null;
+    for (0..2) |_| switch (try tasks.await()) {
+        .sent => |result| try result,
+        .output => |result| received = try result,
+    };
+    tasks.cancelDiscard();
+    const output = received orelse return error.MissingConnectionOutput;
+    defer allocator.free(output);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+
+    const trailer = "response-after-write-eof";
+    const response_len = 2 * 1024 * 1024;
+    try std.testing.expectEqual(response_len + trailer.len, output.len);
+    try std.testing.expect(std.mem.allEqual(u8, output[0..response_len], 'R'));
+    try std.testing.expectEqualStrings(trailer, output[response_len..]);
+
+    const observed = try std.Io.Dir.cwd().readFileAlloc(io, received_marker, allocator, .limited(3 * 1024 * 1024));
+    defer allocator.free(observed);
+    try std.testing.expectEqualSlices(u8, request, observed);
+}
+
+test "service send relays through a nested service connect command" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const launch_marker = try std.fs.path.join(allocator, &.{ root, "launch" });
+    defer allocator.free(launch_marker);
+    const endpoint_path = try std.fs.path.join(allocator, &.{ root, ".services", "echo", "one" });
+    defer allocator.free(endpoint_path);
+
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    var stopped = false;
+    defer if (!stopped) Cli.expect(&env, &.{ "stop", "echo", "one" }, 0, "", "") catch {};
+    try env.put("M8_TEST_LAUNCH_MARKER", launch_marker);
+
+    // Start the reusable echo peer, then exercise the exact nested command
+    // composition that used to be covered only by tests/mcp_services.sh.
+    try Cli.expect(&env, &.{ "connect", "echo", "one", "--", options.fixture, "service-peer" }, 0, "", "");
+    const endpoint = try std.Io.Dir.cwd().statFile(io, endpoint_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, endpoint.kind);
+    const service_dir = std.fs.path.dirname(endpoint_path) orelse return error.MissingServiceDirectory;
+    try std.testing.expectEqual(@as(u32, 0o700), (try std.Io.Dir.cwd().statFile(io, service_dir, .{})).permissions.toMode() & 0o777);
+
+    const request = "send-live\n";
+    var sender = try std.process.spawn(io, .{
+        .argv = &.{ options.launcher, "service", "send", "--", options.launcher, "service", "connect", "echo", "one" },
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer sender.kill(io);
+    const sender_stdin = sender.stdin.?;
+    sender.stdin = null;
+    try writePipeInput(io, sender_stdin, request);
+    const result = try captureChild(io, allocator, &sender);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try std.testing.expectEqualStrings(request, result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+
+    try Cli.expect(&env, &.{ "stop", "echo", "one" }, 0, "", "");
+    try Cli.waitStopped(io, try std.Io.net.UnixAddress.init(endpoint_path));
+    stopped = true;
+}
+
+test "service CLI config precedence preserves configured environment and empty argv" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    const project = try std.fs.path.join(allocator, &.{ root, ".m8st8" });
+    defer allocator.free(project);
+    const project_core = try std.fs.path.join(allocator, &.{ project, "core" });
+    defer allocator.free(project_core);
+    const user_root = try std.fs.path.join(allocator, &.{ root, "user-root" });
+    defer allocator.free(user_root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "launch-record" });
+    defer allocator.free(marker);
+    const endpoint = try std.fs.path.join(allocator, &.{ root, ".services", "fixture", "0" });
+    defer allocator.free(endpoint);
+
+    const project_config = try std.fmt.allocPrint(allocator,
+        "{{\"fixture\":{{\"command\":[\"/bin/sh\",\"-c\",\"printf '%s\\\\n' \\\"$LAYER_VALUE\\\" \\\"$M8_SERVICE_SOCKET\\\" \\\"$#\\\" \\\"$1\\\" > \\\"$M8_MARKER\\\"; printf child-stdout; printf child-stderr >&2; exit 9\",\"fixture\",\"\"],\"environment\":{{\"LAYER_VALUE\":\"project\",\"M8_MARKER\":\"{s}\"}}}}}}",
+        .{marker},
+    );
+    defer allocator.free(project_config);
+    const project_services = try std.fs.path.join(allocator, &.{ project_core, "services.json" });
+    defer allocator.free(project_services);
+    try writeTestFile(io, project_services, project_config);
+    const user_services = try std.fs.path.join(allocator, &.{ user_root, "core", "services.json" });
+    defer allocator.free(user_services);
+    try writeTestFile(io, user_services,
+        "{\"farther\":{\"command\":[\"/bin/false\"]},\"fixture\":{\"command\":[\"/bin/false\"]}}",
+    );
+
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    const dirs = try std.mem.join(allocator, ":", &.{ project, user_root });
+    defer allocator.free(dirs);
+    const data_root = try std.fs.path.join(allocator, &.{ root, "data" });
+    defer allocator.free(data_root);
+    try env.put(config.dirs_var, dirs);
+    try env.put(config.user_root_var, user_root);
+    try env.put(config.data_root_var, data_root);
+
+    try Cli.expect(&env, &.{"list"}, 0, "farther\nfixture\n", "");
+    const configured_failure = try Cli.run(&env, &.{ "connect", "fixture", "0" }, 3);
+    defer allocator.free(configured_failure.stdout);
+    defer allocator.free(configured_failure.stderr);
+    try std.testing.expect(configured_failure.term != .exited or configured_failure.term.exited != 0);
+    try std.testing.expectEqualStrings("", configured_failure.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, configured_failure.stderr, "service") != null);
+    try std.testing.expect(std.mem.indexOf(u8, configured_failure.stderr, "child-stdout") == null);
+    try std.testing.expect(std.mem.indexOf(u8, configured_failure.stderr, "child-stderr") == null);
+    const observed = try std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(4096));
+    defer allocator.free(observed);
+    const expected = try std.fmt.allocPrint(allocator, "project\n{s}\n1\n\n", .{endpoint});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, observed);
+
+    const override = "printf '%s\\n' \"$LAYER_VALUE\" \"$M8_SERVICE_SOCKET\" \"$#\" > \"$M8_MARKER\"; exit 9";
+    try Cli.expectFailureContaining(&env, &.{ "connect", "fixture", "1", "--", "/bin/sh", "-c", override }, "service");
+    const override_observed = try std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(4096));
+    defer allocator.free(override_observed);
+    const override_endpoint = try std.fs.path.join(allocator, &.{ root, ".services", "fixture", "1" });
+    defer allocator.free(override_endpoint);
+    const override_expected = try std.fmt.allocPrint(allocator, "project\n{s}\n0\n", .{override_endpoint});
+    defer allocator.free(override_expected);
+    try std.testing.expectEqualStrings(override_expected, override_observed);
+}
+
+test "service CLI rejects symlink service roots without touching targets" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+
+    const outside = try std.fs.path.join(allocator, &.{ root, "outside" });
+    defer allocator.free(outside);
+    try std.Io.Dir.cwd().createDirPath(io, outside);
+    var outside_dir = try std.Io.Dir.cwd().openDir(io, outside, .{ .iterate = true });
+    defer outside_dir.close(io);
+    try outside_dir.setPermissions(io, .fromMode(0o755));
+    const sentinel = try std.fs.path.join(allocator, &.{ outside, "sentinel" });
+    defer allocator.free(sentinel);
+    try writeTestFile(io, sentinel, "untouched");
+    const services = try std.fs.path.join(allocator, &.{ root, ".services" });
+    defer allocator.free(services);
+    try std.Io.Dir.cwd().symLink(io, outside, services, .{ .is_directory = true });
+    try Cli.expectFailureContaining(&env, &.{ "connect", "fixture", "0" }, "service");
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try std.Io.Dir.cwd().statFile(io, services, .{ .follow_symlinks = false })).kind);
+    const retained = try std.Io.Dir.cwd().readFileAlloc(io, sentinel, allocator, .limited(32));
+    defer allocator.free(retained);
+    try std.testing.expectEqualStrings("untouched", retained);
+    try std.testing.expectEqual(@as(u32, 0o755), (try std.Io.Dir.cwd().statFile(io, outside, .{})).permissions.toMode() & 0o777);
+    const escaped_locks = try std.fs.path.join(allocator, &.{ outside, ".locks" });
+    defer allocator.free(escaped_locks);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, escaped_locks, .{}));
+
+    const second_root = try std.fs.path.join(allocator, &.{ root, "second" });
+    defer allocator.free(second_root);
+    try std.Io.Dir.cwd().createDirPath(io, second_root);
+    var second_env = try initServiceEnv(allocator, second_root);
+    defer second_env.deinit();
+    const service_parent = try std.fs.path.join(allocator, &.{ second_root, ".services" });
+    defer allocator.free(service_parent);
+    try std.Io.Dir.cwd().createDirPath(io, service_parent);
+    const service_link = try std.fs.path.join(allocator, &.{ service_parent, "fixture" });
+    defer allocator.free(service_link);
+    try std.Io.Dir.cwd().symLink(io, outside, service_link, .{ .is_directory = true });
+    try Cli.expectFailureContaining(&second_env, &.{ "connect", "fixture", "0" }, "service");
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try std.Io.Dir.cwd().statFile(io, service_link, .{ .follow_symlinks = false })).kind);
+    const retained_again = try std.Io.Dir.cwd().readFileAlloc(io, sentinel, allocator, .limited(32));
+    defer allocator.free(retained_again);
+    try std.testing.expectEqualStrings("untouched", retained_again);
+    try std.testing.expectEqual(@as(u32, 0o755), (try std.Io.Dir.cwd().statFile(io, outside, .{})).permissions.toMode() & 0o777);
+    const target_locks = try std.fs.path.join(allocator, &.{ outside, ".locks" });
+    defer allocator.free(target_locks);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, target_locks, .{}));
+}
+
+test "service CLI rejects endpoint symlinks without connecting to their targets" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+
+    const target_path = try std.fs.path.join(allocator, &.{ root, "victim.sock" });
+    defer allocator.free(target_path);
+    const target = try std.Io.net.UnixAddress.init(target_path);
+    var listener = target.listen(io, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.AddressFamilyUnsupported, error.AddressUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer listener.deinit(io);
+
+    const endpoint_parent = try std.fs.path.join(allocator, &.{ root, ".services", "fixture" });
+    defer allocator.free(endpoint_parent);
+    try std.Io.Dir.cwd().createDirPath(io, endpoint_parent);
+    const endpoint = try std.fs.path.join(allocator, &.{ endpoint_parent, "0" });
+    defer allocator.free(endpoint);
+    try std.Io.Dir.cwd().symLink(io, target_path, endpoint, .{});
+
+    // Following the link would connect and wait on the live listener. The
+    // bounded CLI run must instead reject the filesystem entry immediately.
+    try Cli.expectFailureContaining(&env, &.{ "connect", "fixture", "0" }, "service");
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try std.Io.Dir.cwd().statFile(io, endpoint, .{ .follow_symlinks = false })).kind);
+}
+
+test "service CLI reports overlong socket endpoints" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const repeated = try allocator.alloc(u8, 140);
+    defer allocator.free(repeated);
+    @memset(repeated, 'x');
+    const long_mob = try std.mem.concat(allocator, u8, &.{ root, "/", repeated });
+    defer allocator.free(long_mob);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_MOB_DIR", long_mob);
+    try Cli.expectFailureContaining(&env, &.{ "connect", "fixture", "0" }, "socket");
+}
+
+test "service CLI rejects invalid components without filesystem changes" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+
+    try Cli.expectFailureContaining(&env, &.{ "connect", "../escape", "0" }, "service");
+    for ([_][]const u8{ "", ".", "a/b", "a\\\\b", "-starting" }) |component| {
+        try Cli.expectFailureContaining(&env, &.{ "connect", component, "0" }, "service");
+    }
+    try Cli.expectFailureContaining(&env, &.{ "connect", "fixture", "a/b" }, "service");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "escape", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".services", .{}));
+}
+
+test "service CLI coexists named instances and isolates live service stops" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const override_marker = try std.fs.path.join(allocator, &.{ root, "override-ran" });
+    defer allocator.free(override_marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    defer Cli.expect(&env, &.{"stop"}, 0, "", "") catch {};
+
+    const Service = struct { name: []const u8, instance: []const u8 };
+    const services = [_]Service{
+        .{ .name = "echo", .instance = "0" },
+        .{ .name = "echo", .instance = "0.starting" },
+        .{ .name = "other", .instance = "0" },
+    };
+    for (services, 0..) |service, index| {
+        const marker = try std.fmt.allocPrint(allocator, "{s}/launch-{d}", .{ root, index });
+        defer allocator.free(marker);
+        try env.put("M8_TEST_LAUNCH_MARKER", marker);
+        try Cli.expect(&env, &.{ "connect", service.name, service.instance, "--", options.fixture, "service-peer" }, 0, "", "");
+        const endpoint = try std.fs.path.join(allocator, &.{ root, ".services", service.name, service.instance });
+        defer allocator.free(endpoint);
+        try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try std.Io.Dir.cwd().statFile(io, endpoint, .{ .follow_symlinks = false })).kind);
+    }
+
+    const override = try std.fmt.allocPrint(allocator, "printf ran > '{s}'", .{override_marker});
+    defer allocator.free(override);
+    try Cli.expect(&env, &.{ "connect", "echo", "0", "--", "/bin/sh", "-c", override }, 0, "", "");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, override_marker, .{}));
+
+    try Cli.expect(&env, &.{ "stop", "echo", "0" }, 0, "", "");
+    try Cli.expect(&env, &.{ "connect", "echo", "0.starting" }, 0, "", "");
+    try Cli.expect(&env, &.{ "connect", "other", "0" }, 0, "", "");
+    try Cli.expect(&env, &.{ "stop", "other", "0" }, 0, "", "");
+    try Cli.expect(&env, &.{ "connect", "echo", "0.starting" }, 0, "", "");
+    try Cli.expect(&env, &.{ "stop", "echo", "0.starting" }, 0, "", "");
+}
+
+test "service CLI resolves mob-selected stop without stopping current-mob service" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const user_root = try std.fs.path.join(allocator, &.{ root, "user-root" });
+    defer allocator.free(user_root);
+    const data_root = try std.fs.path.join(allocator, &.{ root, "data" });
+    defer allocator.free(data_root);
+    const target_state = try std.fs.path.join(allocator, &.{ root, "mobs", "d", ".chats" });
+    defer allocator.free(target_state);
+    try std.Io.Dir.cwd().createDirPath(io, target_state);
+    const target_marker = try std.fs.path.join(allocator, &.{ root, "target-launch" });
+    defer allocator.free(target_marker);
+    const current_marker = try std.fs.path.join(allocator, &.{ root, "current-launch" });
+    defer allocator.free(current_marker);
+
+    const config_json = try std.fmt.allocPrint(allocator,
+        "{{\"f\":{{\"command\":[\"{s}\",\"service-peer\"],\"environment\":{{\"M8_TEST_LAUNCH_MARKER\":\"{s}\"}}}}}}",
+        .{ options.fixture, target_marker },
+    );
+    defer allocator.free(config_json);
+    const config_path = try std.fs.path.join(allocator, &.{ root, "core", "services.json" });
+    defer allocator.free(config_path);
+    try writeTestFile(io, config_path, config_json);
+
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    defer Cli.expect(&env, &.{"stop"}, 0, "", "") catch {};
+    try env.put(config.dirs_var, root);
+    try env.put(config.user_root_var, user_root);
+    try env.put(config.data_root_var, data_root);
+    try env.put("M8_MOB_DIR", target_state);
+    try Cli.expect(&env, &.{ "connect", "f", "0" }, 0, "", "");
+    const target_endpoint = try std.fs.path.join(allocator, &.{ target_state, ".services", "f", "0" });
+    defer allocator.free(target_endpoint);
+
+    try env.put("M8_MOB_DIR", root);
+    try env.put("M8_TEST_LAUNCH_MARKER", current_marker);
+    try Cli.expect(&env, &.{ "connect", "current", "0", "--", options.fixture, "service-peer" }, 0, "", "");
+    const current_endpoint = try std.fs.path.join(allocator, &.{ root, ".services", "current", "0" });
+    defer allocator.free(current_endpoint);
+
+    try Cli.expect(&env, &.{ "stop", "--mob", "d", "f", "0" }, 0, "", "");
+    try Cli.waitStopped(io, try std.Io.net.UnixAddress.init(target_endpoint));
+    try Cli.expect(&env, &.{ "connect", "current", "0" }, 0, "", "");
+    try Cli.expect(&env, &.{ "stop", "current", "0" }, 0, "", "");
+    try Cli.waitStopped(io, try std.Io.net.UnixAddress.init(current_endpoint));
+}
+
+test "service CLI concurrent failed launches share safe startup locks" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+
+    var children: [8]?std.process.Child = @splat(null);
+    defer for (&children) |*slot| {
+        if (slot.*) |*child| {
+            child.kill(io);
+            if (child.stdin) |file| file.close(io);
+            if (child.stdout) |file| file.close(io);
+            if (child.stderr) |file| file.close(io);
+        }
+    };
+
+    for (&children) |*slot| {
+        slot.* = try std.process.spawn(io, .{
+            .argv = &.{ options.launcher, "service", "connect", "lock-race", "0", "--", "/bin/false" },
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+    }
+
+    for (&children) |*slot| {
+        if (slot.*) |*child| {
+            var stdout_buffer: [128]u8 = undefined;
+            var stdout_reader = child.stdout.?.readerStreaming(io, &stdout_buffer);
+            const stdout = try stdout_reader.interface.allocRemaining(allocator, .limited(4096));
+            defer allocator.free(stdout);
+            var stderr_buffer: [256]u8 = undefined;
+            var stderr_reader = child.stderr.?.readerStreaming(io, &stderr_buffer);
+            const stderr = try stderr_reader.interface.allocRemaining(allocator, .limited(4096));
+            defer allocator.free(stderr);
+            child.stdout.?.close(io);
+            child.stdout = null;
+            child.stderr.?.close(io);
+            child.stderr = null;
+            const term = try child.wait(io);
+            slot.* = null;
+            try std.testing.expect(term != .exited or term.exited != 0);
+            try std.testing.expectEqualStrings("", stdout);
+            try std.testing.expect(std.mem.indexOf(u8, stderr, "launch failed or service exited") != null);
+            try std.testing.expect(std.mem.indexOf(u8, stderr, "ServiceLockFailed") == null);
+        } else return error.MissingConcurrentLauncher;
+    }
+}
+
+test "service CLI retries successfully after a failed startup" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "launch-marker" });
+    defer allocator.free(marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    defer Cli.expect(&env, &.{"stop"}, 0, "", "") catch {};
+
+    try Cli.expectFailureContaining(&env, &.{ "connect", "retry", "0", "--", "/bin/false" }, "service");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, marker, .{}));
+    try env.put("M8_TEST_LAUNCH_MARKER", marker);
+
+    const argv: []const []const u8 = &.{ options.launcher, "service", "connect", "retry", "0", "--", options.fixture, "service-peer" };
+    var connector = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer connector.kill(io);
+    defer if (connector.stdin) |file| file.close(io);
+    defer if (connector.stdout) |file| file.close(io);
+    defer if (connector.stderr) |file| file.close(io);
+    try connector.stdin.?.writeStreamingAll(io, "retry-after-failure");
+    connector.stdin.?.close(io);
+    connector.stdin = null;
+
+    var stdout_buffer: [128]u8 = undefined;
+    var stdout_reader = connector.stdout.?.readerStreaming(io, &stdout_buffer);
+    const stdout = try stdout_reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(stdout);
+    var stderr_buffer: [128]u8 = undefined;
+    var stderr_reader = connector.stderr.?.readerStreaming(io, &stderr_buffer);
+    const stderr = try stderr_reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(stderr);
+    try std.testing.expectEqualStrings("retry-after-failure", stdout);
+    try std.testing.expectEqualStrings("", stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try connector.wait(io));
+    const launch_record = try std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(64));
+    defer allocator.free(launch_record);
+    try std.testing.expect(launch_record.len > 1);
+    const endpoint = try std.Io.net.UnixAddress.init(try std.fs.path.join(allocator, &.{ root, ".services", "retry", "0" }));
+    defer allocator.free(endpoint.path);
+    try Cli.expect(&env, &.{ "stop", "retry", "0" }, 0, "", "");
+    try Cli.waitStopped(io, endpoint);
+}
 
 test "service CLI startup failure and connector signal lifetimes" {
     const io = std.testing.io;
@@ -211,6 +891,126 @@ fn servicePendingSignal(io: std.Io, allocator: std.mem.Allocator, signal: std.po
     return error.PendingServiceDidNotExit;
 }
 
+test "service CLI startup interruption reaps a stubborn group descendant" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "service-pid" });
+    defer allocator.free(marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_TEST_LAUNCH_MARKER", marker);
+
+    var probe = try startServiceGroupProbe(io, &env, "interrupt-group");
+    defer probe.cleanup();
+    try std.posix.kill(probe.connector.id orelse return error.ConnectorMissingPid, .INT);
+    const result = try captureChild(io, allocator, &probe.connector);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 130 }, result.term);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try finishGroupWitness(io, allocator, &probe);
+}
+
+test "service CLI startup timeout reaps a stubborn group descendant" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "service-pid" });
+    defer allocator.free(marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_TEST_LAUNCH_MARKER", marker);
+
+    var probe = try startServiceGroupProbe(io, &env, "timeout-group");
+    defer probe.cleanup();
+    const result = try captureChild(io, allocator, &probe.connector);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.term != .exited or result.term.exited != 0);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "did not create its socket") != null);
+    try finishGroupWitness(io, allocator, &probe);
+}
+
+test "service CLI connector SIGKILL closes control and reaps group descendant" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "service-pid" });
+    defer allocator.free(marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_TEST_LAUNCH_MARKER", marker);
+
+    var probe = try startServiceGroupProbe(io, &env, "sigkill-group");
+    defer probe.cleanup();
+    try std.posix.kill(probe.connector.id orelse return error.ConnectorMissingPid, .KILL);
+    const result = try captureChild(io, allocator, &probe.connector);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, result.term);
+    try finishGroupWitness(io, allocator, &probe);
+}
+
+test "service send broken output pipe reaps a stubborn group descendant" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const marker = try std.fs.path.join(allocator, &.{ root, "send-pid" });
+    defer allocator.free(marker);
+    var env = try initServiceEnv(allocator, root);
+    defer env.deinit();
+    try env.put("M8_TEST_LAUNCH_MARKER", marker);
+
+    var probe = OwnedGroupProbe{
+        .io = io,
+        .connector = try std.process.spawn(io, .{
+            .argv = &.{ options.launcher, "service", "send", "--", options.fixture, "service-send-group-survivor" },
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }),
+    };
+    defer probe.cleanup();
+    probe.marker = marker;
+    probe.leader = try waitForProcessMarker(io, allocator, marker);
+    const witness_path = try std.fmt.allocPrint(allocator, "{s}.witness", .{marker});
+    defer allocator.free(witness_path);
+    const survivor_path = try std.fmt.allocPrint(allocator, "{s}.survivor", .{marker});
+    defer allocator.free(survivor_path);
+    probe.witness = try waitForProcessMarker(io, allocator, witness_path);
+    probe.survivor = try waitForProcessMarker(io, allocator, survivor_path);
+
+    probe.connector.stdout.?.close(io);
+    probe.connector.stdout = null;
+    try probe.connector.stdin.?.writeStreamingAll(io, "release");
+    probe.connector.stdin.?.close(io);
+    probe.connector.stdin = null;
+    var error_buffer: [256]u8 = undefined;
+    var error_reader = probe.connector.stderr.?.readerStreaming(io, &error_buffer);
+    const diagnostics = try error_reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(diagnostics);
+    probe.connector.stderr.?.close(io);
+    probe.connector.stderr = null;
+    const term = try probe.connector.wait(io);
+    try std.testing.expect(term != .exited or term.exited != 0);
+    try finishGroupWitness(io, allocator, &probe);
+}
+
 test "service CLI concurrent startup, detached reuse, peer stop, and stale recovery" {
     const io = std.testing.io;
     const Event = union(enum) { result: anyerror!void, deadline: std.Io.Cancelable!void };
@@ -244,41 +1044,54 @@ fn serviceLifecycle(io: std.Io) !void {
     // is launch observability only; it is never supplied to the stop command.
     defer Cli.expect(&env, &.{"stop"}, 0, "", "") catch {};
     const argv: []const []const u8 = &.{ options.launcher, "service", "connect", "echo", "0", "--", options.fixture, "service-peer" };
-    var first = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
-    defer first.kill(io);
-    defer if (first.stdin) |file| file.close(io);
-    defer if (first.stdout) |file| file.close(io);
-    defer if (first.stderr) |file| file.close(io);
-    var second = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
-    defer second.kill(io);
-    defer if (second.stdin) |file| file.close(io);
-    defer if (second.stdout) |file| file.close(io);
-    defer if (second.stderr) |file| file.close(io);
-    const requests = [_][]const u8{ "first\n\x00café", "second\r\n\xff" };
-    for ([_]*std.process.Child{ &first, &second }, requests) |child, request| {
-        try child.stdin.?.writeStreamingAll(io, request);
-        child.stdin.?.close(io);
-        child.stdin = null;
+    var connectors: [6]?std.process.Child = @splat(null);
+    defer for (&connectors) |*slot| {
+        if (slot.*) |*child| {
+            child.kill(io);
+            if (child.stdin) |file| file.close(io);
+            if (child.stdout) |file| file.close(io);
+            if (child.stderr) |file| file.close(io);
+        }
+    };
+    for (&connectors) |*slot| {
+        slot.* = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
     }
-    for ([_]*std.process.Child{ &first, &second }, requests) |child, request| {
-        var buffer: [128]u8 = undefined;
-        var reader = child.stdout.?.readerStreaming(io, &buffer);
-        const output = try reader.interface.allocRemaining(allocator, .limited(4096));
-        defer allocator.free(output);
-        try std.testing.expectEqualStrings(request, output);
-        var err_buffer: [128]u8 = undefined;
-        var err_reader = child.stderr.?.readerStreaming(io, &err_buffer);
-        const diagnostics = try err_reader.interface.allocRemaining(allocator, .limited(4096));
-        defer allocator.free(diagnostics);
-        try std.testing.expectEqualStrings("", diagnostics);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    const requests = [_][]const u8{
+        "first\n\x00café", "second\r\n\xff", "third", "fourth", "fifth", "sixth",
+    };
+    for (&connectors, requests) |*slot, request| {
+        if (slot.*) |*child| {
+            try child.stdin.?.writeStreamingAll(io, request);
+            child.stdin.?.close(io);
+            child.stdin = null;
+        } else return error.MissingConcurrentConnector;
+    }
+    for (&connectors, requests) |*slot, request| {
+        if (slot.*) |*child| {
+            var buffer: [128]u8 = undefined;
+            var reader = child.stdout.?.readerStreaming(io, &buffer);
+            const output = try reader.interface.allocRemaining(allocator, .limited(4096));
+            defer allocator.free(output);
+            try std.testing.expectEqualStrings(request, output);
+            child.stdout.?.close(io);
+            child.stdout = null;
+            var err_buffer: [128]u8 = undefined;
+            var err_reader = child.stderr.?.readerStreaming(io, &err_buffer);
+            const diagnostics = try err_reader.interface.allocRemaining(allocator, .limited(4096));
+            defer allocator.free(diagnostics);
+            try std.testing.expectEqualStrings("", diagnostics);
+            child.stderr.?.close(io);
+            child.stderr = null;
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+            slot.* = null;
+        } else return error.MissingConcurrentConnector;
     }
     const launched = try tmp.dir.readFileAlloc(io, "launch", allocator, .limited(32));
     defer allocator.free(launched);
     const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, launched, "\n"), 10);
     try std.testing.expect(pid > 0);
     try Cli.expect(&env, &.{ "list", "--active" }, 0, "echo 0\n", "");
-    // No launch command: this must reuse the service after both launchers exit.
+    // No launch command: this must reuse the service after all six connectors exit.
     try Cli.expect(&env, &.{ "connect", "echo", "0" }, 0, "", "");
     const unchanged = try tmp.dir.readFileAlloc(io, "launch", allocator, .limited(32));
     defer allocator.free(unchanged);

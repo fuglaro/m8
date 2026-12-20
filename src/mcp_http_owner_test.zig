@@ -65,6 +65,212 @@ const Peer = struct {
     }
 };
 
+fn putValueCommand(env: *std.process.Environ.Map, key: []const u8, value: []const u8) !void {
+    const command = try std.json.Stringify.valueAlloc(allocator, &.{ "/bin/echo", value }, .{});
+    defer allocator.free(command);
+    try env.put(key, command);
+}
+
+fn httpEnv(root: []const u8, url: []const u8, token: ?[]const u8, timeout: ?[]const u8) !std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(allocator);
+    errdefer env.deinit();
+    try env.put("HOME", root);
+    try env.put("TMPDIR", root);
+    try env.put(config.dirs_var, "");
+    try env.put(config.user_root_var, "");
+    try env.put(config.data_root_var, "");
+    try putValueCommand(&env, "M8_MCP_url", url);
+    if (token) |value| try putValueCommand(&env, "M8_MCP_token", value);
+    if (timeout) |value| try putValueCommand(&env, "M8_MCP_timeout", value);
+    return env;
+}
+
+fn startHttpOwner(io: Io, env: *const std.process.Environ.Map, endpoint: []const u8) !std.process.Child {
+    const argv: []const []const u8 = &.{ options.launcher, "mcp", "stream" };
+    var owner = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    errdefer owner.kill(io);
+    try owner.stdin.?.writeStreamingAll(io, endpoint);
+    owner.stdin.?.close(io);
+    owner.stdin = null;
+    return owner;
+}
+
+const IncomingHttp = struct {
+    stream: Io.net.Stream,
+    method: std.http.Method,
+    parsed: std.json.Parsed(std.json.Value),
+
+    fn deinit(self: *IncomingHttp, io: Io) void {
+        self.parsed.deinit();
+        self.stream.close(io);
+    }
+
+    fn respond(self: *IncomingHttp, io: Io, status: []const u8, content_type: ?[]const u8, session: ?[]const u8, body: []const u8) !void {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(allocator);
+        try wire.appendSlice(allocator, "HTTP/1.1 ");
+        try wire.appendSlice(allocator, status);
+        try wire.appendSlice(allocator, "\r\nConnection: close\r\n");
+        if (content_type) |value| {
+            const header = try std.fmt.allocPrint(allocator, "Content-Type: {s}\r\n", .{value});
+            defer allocator.free(header);
+            try wire.appendSlice(allocator, header);
+        }
+        if (session) |value| {
+            const header = try std.fmt.allocPrint(allocator, "MCP-Session-Id: {s}\r\n", .{value});
+            defer allocator.free(header);
+            try wire.appendSlice(allocator, header);
+        }
+        const length_header = try std.fmt.allocPrint(allocator, "Content-Length: {d}\r\n\r\n", .{body.len});
+        defer allocator.free(length_header);
+        try wire.appendSlice(allocator, length_header);
+        try wire.appendSlice(allocator, body);
+        var buffer: [2048]u8 = undefined;
+        var writer = self.stream.writer(io, &buffer);
+        try writer.interface.writeAll(wire.items);
+        try writer.interface.flush();
+    }
+};
+
+fn receiveHttp(io: Io, server: *Io.net.Server, expected_session: ?[]const u8, expected_token: ?[]const u8) !IncomingHttp {
+    const stream = try server.accept(io);
+    errdefer stream.close(io);
+    var read_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    var write_buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    var http = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try http.receiveHead();
+    if (request.head.method != .POST or !std.mem.eql(u8, request.head.target, "/mcp")) return error.UnexpectedHttpExchange;
+    var session: ?[]const u8 = null;
+    var protocol: ?[]const u8 = null;
+    var authorization: ?[]const u8 = null;
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "MCP-Session-Id")) {
+            if (session != null) return error.DuplicateSessionHeader;
+            session = header.value;
+        } else if (std.ascii.eqlIgnoreCase(header.name, "MCP-Protocol-Version")) {
+            if (protocol != null) return error.DuplicateProtocolHeader;
+            protocol = header.value;
+        } else if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
+            authorization = header.value;
+        }
+    }
+    if (expected_session) |value| {
+        try std.testing.expectEqualStrings(value, session orelse return error.MissingSessionHeader);
+        try std.testing.expectEqualStrings("2025-03-26", protocol orelse return error.MissingProtocolHeader);
+    } else try std.testing.expect(session == null and protocol == null);
+    if (expected_token) |value| {
+        const expected_authorization = try std.fmt.allocPrint(allocator, "Bearer {s}", .{value});
+        defer allocator.free(expected_authorization);
+        try std.testing.expectEqualStrings(expected_authorization, authorization orelse return error.MissingAuthorization);
+    } else try std.testing.expect(authorization == null);
+    var body_buffer: [512]u8 = undefined;
+    const body_reader = request.readerExpectNone(&body_buffer);
+    const body = try body_reader.allocRemaining(allocator, .limited(2 * 1024 * 1024));
+    defer allocator.free(body);
+    return .{ .stream = stream, .method = request.head.method, .parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{}) };
+}
+
+fn rpcMethod(value: std.json.Value) ![]const u8 {
+    return (value.object.get("method") orelse return error.MissingHttpRpcMethod).string;
+}
+
+fn rpcId(value: std.json.Value) !i64 {
+    return (value.object.get("id") orelse return error.MissingHttpRpcId).integer;
+}
+
+fn rpcCallName(value: std.json.Value) ![]const u8 {
+    const params = value.object.get("params") orelse return error.MissingHttpRpcParams;
+    return (params.object.get("name") orelse return error.MissingHttpCallName).string;
+}
+
+fn httpHandshake(io: Io, server: *Io.net.Server, session: []const u8, token: ?[]const u8) !void {
+    var init = try receiveHttp(io, server, null, token);
+    defer init.deinit(io);
+    try std.testing.expectEqualStrings("initialize", try rpcMethod(init.parsed.value));
+    try init.respond(io, "200 OK", "application/json", session, "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}");
+    var initialized = try receiveHttp(io, server, session, token);
+    defer initialized.deinit(io);
+    try std.testing.expectEqualStrings("notifications/initialized", try rpcMethod(initialized.parsed.value));
+    try initialized.respond(io, "202 Accepted", null, null, "");
+}
+
+test "mcp HTTP CLI keeps a session after upstream 401 and 403 responses" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    const io = std.testing.io;
+    for ([_]struct { name: []const u8, status: []const u8 }{
+        .{ .name = "unauthorized", .status = "401 Unauthorized" },
+        .{ .name = "forbidden", .status = "403 Forbidden" },
+    }) |case| try runAuthorizationFailure(io, case.name, case.status);
+}
+
+fn runAuthorizationFailure(io: Io, name: []const u8, status: []const u8) !void {
+    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-auth");
+    defer {
+        Io.Dir.cwd().deleteTree(io, root) catch {};
+        allocator.free(root);
+    }
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, "offline-fixture-token", "3");
+    defer env.deinit();
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/endpoint.sock", .{root});
+    defer allocator.free(endpoint);
+    var owner = try startHttpOwner(io, &env, endpoint);
+    defer stopOwner(io, &owner);
+    const AuthCasePeer = struct {
+        io: Io,
+        server: *Io.net.Server,
+        rejected: []const u8,
+        status: []const u8,
+        fn serve(self: *@This()) !void {
+            try httpHandshake(self.io, self.server, "auth-session", "offline-fixture-token");
+            var rejected = try receiveHttp(self.io, self.server, "auth-session", "offline-fixture-token");
+            defer rejected.deinit(self.io);
+            try std.testing.expectEqualStrings("tools/call", try rpcMethod(rejected.parsed.value));
+            try std.testing.expectEqualStrings(self.rejected, try rpcCallName(rejected.parsed.value));
+            try rejected.respond(self.io, self.status, null, null, "");
+            var future = try receiveHttp(self.io, self.server, "auth-session", "offline-fixture-token");
+            defer future.deinit(self.io);
+            try std.testing.expectEqualStrings("tools/call", try rpcMethod(future.parsed.value));
+            try std.testing.expectEqualStrings("future", try rpcCallName(future.parsed.value));
+            const reply = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"future\"}}}}", .{try rpcId(future.parsed.value)});
+            defer allocator.free(reply);
+            try future.respond(self.io, "200 OK", "application/json", null, reply);
+        }
+    };
+    var peer: AuthCasePeer = .{ .io = io, .server = &server, .rejected = name, .status = status };
+    var peer_task = try io.concurrent(AuthCasePeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+
+    const address = try Io.net.UnixAddress.init(endpoint);
+    var denied = try connect(io, address);
+    defer denied.close(io);
+    const denied_request = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = "denied", .method = "tools/call", .params = .{ .name = name } }, .{});
+    defer allocator.free(denied_request);
+    try send(io, denied, denied_request);
+    const denied_reply = try response(io, denied);
+    defer denied_reply.deinit();
+    try std.testing.expectEqualStrings("denied", (denied_reply.value.object.get("id") orelse return error.MissingDeniedId).string);
+    const denied_error = denied_reply.value.object.get("error") orelse return error.MissingDeniedError;
+    try std.testing.expectEqual(@as(i64, -32603), (denied_error.object.get("code") orelse return error.MissingDeniedCode).integer);
+    try std.testing.expectEqualStrings("upstream exchange failed; call outcome uncertain", (denied_error.object.get("message") orelse return error.MissingDeniedMessage).string);
+
+    var future = try connect(io, address);
+    defer future.close(io);
+    try send(io, future, "{\"jsonrpc\":\"2.0\",\"id\":\"after-auth-error\",\"method\":\"tools/call\",\"params\":{\"name\":\"future\"}}");
+    const future_reply = try response(io, future);
+    defer future_reply.deinit();
+    try std.testing.expectEqualStrings("after-auth-error", (future_reply.value.object.get("id") orelse return error.MissingFutureId).string);
+    try std.testing.expectEqualStrings("future", (future_reply.value.object.get("result") orelse return error.MissingFutureResult).object.get("which").?.string);
+    try peer_task.await(io);
+}
+
 fn connect(io: Io, address: Io.net.UnixAddress) !Io.net.Stream {
     for (0..250) |_| {
         if (address.connect(io)) |stream| return stream else |err| switch (err) {
@@ -1207,4 +1413,610 @@ test "mcp HTTP CLI graceful SIGTERM DELETE accepts 204 and expired 404" {
     const io = std.testing.io;
     try gracefulDeleteCase(io, .no_content);
     try gracefulDeleteCase(io, .not_found);
+}
+
+
+fn expectPublicCallError(io: Io, address: Io.net.UnixAddress, id: []const u8, name: []const u8) !void {
+    var client = try connect(io, address);
+    defer client.close(io);
+    const request = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .method = "tools/call", .params = .{ .name = name } }, .{});
+    defer allocator.free(request);
+    try send(io, client, request);
+    const reply = try response(io, client);
+    defer reply.deinit();
+    try std.testing.expectEqualStrings(id, (reply.value.object.get("id") orelse return error.MissingFailedCallId).string);
+    const err = reply.value.object.get("error") orelse return error.MissingFailedCallError;
+    try std.testing.expectEqual(@as(i64, -32603), (err.object.get("code") orelse return error.MissingFailedCallCode).integer);
+}
+
+const SseFailurePeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+
+    fn call(self: *SseFailurePeer, expected_name: []const u8, result_kind: enum { malformed, wrong_id, good }) !void {
+        var incoming = try receiveHttp(self.io, self.server, "sse-failure-session", null);
+        defer incoming.deinit(self.io);
+        try std.testing.expectEqualStrings("tools/call", try rpcMethod(incoming.parsed.value));
+        try std.testing.expectEqualStrings(expected_name, try rpcCallName(incoming.parsed.value));
+        if (result_kind == .malformed) {
+            try incoming.respond(self.io, "200 OK", "text/event-stream", null, "data: {not-json}\r\n\r\n");
+        } else if (result_kind == .wrong_id) {
+            try incoming.respond(self.io, "200 OK", "text/event-stream", null, "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"unrelated\",\"result\":{}}\r\n\r\n");
+        } else {
+            const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"future\"}}}}", .{try rpcId(incoming.parsed.value)});
+            defer allocator.free(body);
+            try incoming.respond(self.io, "200 OK", "application/json", null, body);
+        }
+    }
+
+    fn serve(self: *SseFailurePeer) !void {
+        try httpHandshake(self.io, self.server, "sse-failure-session", null);
+        try self.call("malformed", .malformed);
+        try self.call("wrong-id", .wrong_id);
+        try self.call("future", .good);
+    }
+};
+
+test "mcp HTTP CLI rejects malformed SSE and wrong JSON-RPC IDs without replay" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    const io = std.testing.io;
+    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-sse-errors");
+    defer {
+        Io.Dir.cwd().deleteTree(io, root) catch {};
+        allocator.free(root);
+    }
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, null, "3");
+    defer env.deinit();
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/endpoint.sock", .{root});
+    defer allocator.free(endpoint);
+    var owner = try startHttpOwner(io, &env, endpoint);
+    defer stopOwner(io, &owner);
+    var peer: SseFailurePeer = .{ .io = io, .server = &server };
+    var peer_task = try io.concurrent(SseFailurePeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const address = try Io.net.UnixAddress.init(endpoint);
+    try expectPublicCallError(io, address, "malformed-id", "malformed");
+    try expectPublicCallError(io, address, "wrong-id", "wrong-id");
+    var future = try connect(io, address);
+    defer future.close(io);
+    try send(io, future, "{\"jsonrpc\":\"2.0\",\"id\":\"after-sse-errors\",\"method\":\"tools/call\",\"params\":{\"name\":\"future\"}}");
+    const reply = try response(io, future);
+    defer reply.deinit();
+    try std.testing.expectEqualStrings("after-sse-errors", (reply.value.object.get("id") orelse return error.MissingAfterSseId).string);
+    try std.testing.expectEqualStrings("future", (reply.value.object.get("result") orelse return error.MissingAfterSseResult).object.get("which").?.string);
+    try peer_task.await(io);
+}
+
+const TerminalPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    mode: enum { dropped, timeout },
+    seen: *Io.Queue(u8),
+    release: *Io.Queue(u8),
+    failed_calls: usize = 0,
+
+    fn cancellation(self: *TerminalPeer, request_id: i64) !void {
+        var incoming = try receiveHttp(self.io, self.server, "terminal-session", null);
+        defer incoming.deinit(self.io);
+        try std.testing.expectEqualStrings("notifications/cancelled", try rpcMethod(incoming.parsed.value));
+        const params = incoming.parsed.value.object.get("params") orelse return error.MissingTerminalCancelParams;
+        try std.testing.expectEqual(request_id, (params.object.get("requestId") orelse return error.MissingTerminalCancelId).integer);
+        try incoming.respond(self.io, "202 Accepted", null, null, "");
+    }
+
+    fn serve(self: *TerminalPeer) !void {
+        try httpHandshake(self.io, self.server, "terminal-session", null);
+        var failed_upstream_id: i64 = 0;
+        {
+            var failed = try receiveHttp(self.io, self.server, "terminal-session", null);
+            defer failed.deinit(self.io);
+            try std.testing.expectEqualStrings("tools/call", try rpcMethod(failed.parsed.value));
+            const expected_name = if (self.mode == .dropped) "drop" else "timeout";
+            try std.testing.expectEqualStrings(expected_name, try rpcCallName(failed.parsed.value));
+            failed_upstream_id = try rpcId(failed.parsed.value);
+            self.failed_calls += 1;
+            try self.seen.putOne(self.io, 1);
+            if (self.mode == .timeout) {
+                _ = try self.release.getOne(self.io);
+                const late = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"late\":true}}}}", .{failed_upstream_id});
+                defer allocator.free(late);
+                failed.respond(self.io, "200 OK", "application/json", null, late) catch {};
+            }
+            try std.testing.expectEqual(@as(usize, 1), self.failed_calls);
+        }
+
+        var future = try receiveHttp(self.io, self.server, "terminal-session", null);
+        if (std.mem.eql(u8, try rpcMethod(future.parsed.value), "notifications/cancelled")) {
+            const params = future.parsed.value.object.get("params") orelse return error.MissingTerminalCancelParams;
+            try std.testing.expectEqual(failed_upstream_id, (params.object.get("requestId") orelse return error.MissingTerminalCancelId).integer);
+            try future.respond(self.io, "202 Accepted", null, null, "");
+            future.deinit(self.io);
+            future = try receiveHttp(self.io, self.server, "terminal-session", null);
+        }
+        defer future.deinit(self.io);
+        try std.testing.expectEqualStrings("tools/call", try rpcMethod(future.parsed.value));
+        try std.testing.expectEqualStrings("future", try rpcCallName(future.parsed.value));
+        const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"future\"}}}}", .{try rpcId(future.parsed.value)});
+        defer allocator.free(body);
+        try future.respond(self.io, "200 OK", "application/json", null, body);
+    }
+};
+
+fn runTerminalHttpCase(io: Io, mode: @FieldType(TerminalPeer, "mode")) !void {
+    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-terminal");
+    defer {
+        Io.Dir.cwd().deleteTree(io, root) catch {};
+        allocator.free(root);
+    }
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, null, "1");
+    defer env.deinit();
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/endpoint.sock", .{root});
+    defer allocator.free(endpoint);
+    var owner = try startHttpOwner(io, &env, endpoint);
+    defer stopOwner(io, &owner);
+    var seen_storage: [1]u8 = undefined;
+    var release_storage: [1]u8 = undefined;
+    var seen: Io.Queue(u8) = .init(&seen_storage);
+    defer seen.close(io);
+    var release: Io.Queue(u8) = .init(&release_storage);
+    defer release.close(io);
+    var peer: TerminalPeer = .{ .io = io, .server = &server, .mode = mode, .seen = &seen, .release = &release };
+    var peer_task = try io.concurrent(TerminalPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const address = try Io.net.UnixAddress.init(endpoint);
+    var failed_client = try connect(io, address);
+    try send(io, failed_client, if (mode == .dropped)
+        "{\"jsonrpc\":\"2.0\",\"id\":\"drop-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"drop\"}}"
+    else
+        "{\"jsonrpc\":\"2.0\",\"id\":\"timeout-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"timeout\"}}");
+    _ = try seen.getOne(io);
+    const failed_id = if (mode == .dropped) "drop-id" else "timeout-id";
+    if (mode == .dropped) {
+        const failed_reply = try response(io, failed_client);
+        defer failed_reply.deinit();
+        try std.testing.expectEqualStrings(failed_id, (failed_reply.value.object.get("id") orelse return error.MissingTerminalId).string);
+        try std.testing.expect(failed_reply.value.object.get("error") != null);
+    } else {
+        if (response(io, failed_client)) |failed_reply| {
+            defer failed_reply.deinit();
+            try std.testing.expectEqualStrings(failed_id, (failed_reply.value.object.get("id") orelse return error.MissingTerminalId).string);
+            try std.testing.expect(failed_reply.value.object.get("error") != null);
+        } else |err| {
+            try std.testing.expectEqual(error.EndOfStream, err);
+        }
+    }
+    failed_client.close(io);
+    if (mode == .timeout) try release.putOne(io, 1);
+
+    var future = try connect(io, address);
+    defer future.close(io);
+    try send(io, future, "{\"jsonrpc\":\"2.0\",\"id\":\"terminal-survivor\",\"method\":\"tools/call\",\"params\":{\"name\":\"future\"}}");
+    const future_reply = try response(io, future);
+    defer future_reply.deinit();
+    try std.testing.expectEqualStrings("terminal-survivor", (future_reply.value.object.get("id") orelse return error.MissingTerminalSurvivorId).string);
+    try std.testing.expectEqualStrings("future", (future_reply.value.object.get("result") orelse return error.MissingTerminalSurvivorResult).object.get("which").?.string);
+    try peer_task.await(io);
+}
+
+test "mcp HTTP CLI times out and drops calls without replay before a survivor" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    const io = std.testing.io;
+    try runTerminalHttpCase(io, .dropped);
+    try runTerminalHttpCase(io, .timeout);
+}
+
+const LargePayloadPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    expected: []const u8,
+
+    fn serve(self: *LargePayloadPeer) !void {
+        try httpHandshake(self.io, self.server, "large-payload-session", null);
+        var incoming = try receiveHttp(self.io, self.server, "large-payload-session", null);
+        defer incoming.deinit(self.io);
+        try std.testing.expectEqualStrings("tools/call", try rpcMethod(incoming.parsed.value));
+        const params = incoming.parsed.value.object.get("params") orelse return error.MissingLargeHttpParams;
+        try std.testing.expectEqualStrings("large", (params.object.get("name") orelse return error.MissingLargeHttpName).string);
+        try std.testing.expectEqualStrings(self.expected, (params.object.get("payload") orelse return error.MissingLargeHttpPayload).string);
+        const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"payloadBytes\":{d},\"exact\":true}}}}", .{ try rpcId(incoming.parsed.value), self.expected.len });
+        defer allocator.free(body);
+        try incoming.respond(self.io, "200 OK", "application/json", null, body);
+    }
+};
+
+test "mcp HTTP CLI preserves large quoted multiline UTF-8 tool arguments exactly" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    const io = std.testing.io;
+    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-large-payload");
+    defer {
+        Io.Dir.cwd().deleteTree(io, root) catch {};
+        allocator.free(root);
+    }
+    const unit = "line one\nquote: \"snowman ☃ and emoji 😀\"\n";
+    const repeat_count = @divTrunc(256 * 1024 + unit.len - 1, unit.len);
+    const payload = try allocator.alloc(u8, repeat_count * unit.len);
+    defer allocator.free(payload);
+    for (0..repeat_count) |index| @memcpy(payload[index * unit.len ..][0..unit.len], unit);
+
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, null, "5");
+    defer env.deinit();
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/endpoint.sock", .{root});
+    defer allocator.free(endpoint);
+    var owner = try startHttpOwner(io, &env, endpoint);
+    defer stopOwner(io, &owner);
+    var peer: LargePayloadPeer = .{ .io = io, .server = &server, .expected = payload };
+    var peer_task = try io.concurrent(LargePayloadPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const address = try Io.net.UnixAddress.init(endpoint);
+    var client = try connect(io, address);
+    defer client.close(io);
+    const request = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = "large-payload", .method = "tools/call", .params = .{ .name = "large", .payload = payload } }, .{});
+    defer allocator.free(request);
+    try send(io, client, request);
+    const reply = try response(io, client);
+    defer reply.deinit();
+    try std.testing.expectEqualStrings("large-payload", (reply.value.object.get("id") orelse return error.MissingLargePayloadId).string);
+    const result = reply.value.object.get("result") orelse return error.MissingLargePayloadResult;
+    try std.testing.expectEqual(@as(i64, @intCast(payload.len)), (result.object.get("payloadBytes") orelse return error.MissingLargePayloadBytes).integer);
+    try std.testing.expect((result.object.get("exact") orelse return error.MissingLargePayloadExact).bool);
+    try peer_task.await(io);
+}
+
+
+const PublicHttpPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    mode: enum { service_unavailable, fragmented_sse, server_request_sse },
+
+    fn expectCall(incoming: IncomingHttp, name: []const u8) !i64 {
+        try std.testing.expectEqualStrings("tools/call", try rpcMethod(incoming.parsed.value));
+        try std.testing.expectEqualStrings(name, try rpcCallName(incoming.parsed.value));
+        return rpcId(incoming.parsed.value);
+    }
+
+    fn serve(self: *PublicHttpPeer) !void {
+        const session = switch (self.mode) {
+            .service_unavailable => "http-503-session",
+            .fragmented_sse => "fragmented-sse-session",
+            .server_request_sse => "call-sse-server-request-session",
+        };
+        try httpHandshake(self.io, self.server, session, null);
+        switch (self.mode) {
+            .service_unavailable => {
+                {
+                    var failed = try receiveHttp(self.io, self.server, session, null);
+                    defer failed.deinit(self.io);
+                    _ = try expectCall(failed, "unavailable");
+                    try failed.respond(self.io, "503 Service Unavailable", null, null, "");
+                }
+                var future = try receiveHttp(self.io, self.server, session, null);
+                defer future.deinit(self.io);
+                try std.testing.expectEqualStrings("future", try rpcCallName(future.parsed.value));
+                const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"future-after-503\"}}}}", .{try rpcId(future.parsed.value)});
+                defer allocator.free(body);
+                try future.respond(self.io, "200 OK", "application/json", null, body);
+            },
+            .fragmented_sse => {
+                var call = try receiveHttp(self.io, self.server, session, null);
+                defer call.deinit(self.io);
+                const id = try expectCall(call, "sse");
+                const unrelated = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"unrelated\":true}}\r\n\r\n";
+                const comment = ": valid keepalive\r\n\r\n";
+                const final = try std.fmt.allocPrint(allocator, "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"fragmented-sse\"}}}}\r\n\r\n", .{id});
+                defer allocator.free(final);
+                try fragmentedResponse(self.io, call, session, &.{ unrelated, comment, "event: message\r\n", "data: ", final[std.mem.indexOf(u8, final, "data: ").? + 6 ..] });
+            },
+            .server_request_sse => {
+                var call = try receiveHttp(self.io, self.server, session, null);
+                defer call.deinit(self.io);
+                const id = try expectCall(call, "server-request");
+                const server_request = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"during-call-ping\",\"method\":\"ping\"}\r\n\r\n";
+                const final = try std.fmt.allocPrint(allocator, "data: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"which\":\"call-server-request-answered\"}}}}\r\n\r\n", .{id});
+                defer allocator.free(final);
+                try fragmentedResponseHeaders(self.io, call, session, server_request.len + final.len);
+                var call_writer_storage: [1024]u8 = undefined;
+                var call_writer = call.stream.writer(self.io, &call_writer_storage);
+                try call_writer.interface.writeAll(server_request);
+                try call_writer.interface.flush();
+                var answer = try receiveHttp(self.io, self.server, session, null);
+                defer answer.deinit(self.io);
+                try std.testing.expectEqualStrings("during-call-ping", (answer.parsed.value.object.get("id") orelse return error.MissingCallPingId).string);
+                try std.testing.expect((answer.parsed.value.object.get("result") orelse return error.MissingCallPingResult) == .object);
+                try std.testing.expect(answer.parsed.value.object.get("error") == null);
+                try answer.respond(self.io, "202 Accepted", null, null, "");
+                call_writer.interface.writeAll(final) catch {};
+                call_writer.interface.flush() catch {};
+            },
+        }
+    }
+};
+
+fn fragmentedResponseHeaders(io: Io, call: IncomingHttp, session: []const u8, body_length: usize) !void {
+    const headers = try std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMCP-Session-Id: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ session, body_length });
+    defer allocator.free(headers);
+    var buffer: [1024]u8 = undefined;
+    var writer = call.stream.writer(io, &buffer);
+    try writer.interface.writeAll(headers);
+    try writer.interface.flush();
+}
+
+fn fragmentedResponse(io: Io, call: IncomingHttp, session: []const u8, chunks: []const []const u8) !void {
+    var length: usize = 0;
+    for (chunks) |chunk| length += chunk.len;
+    try fragmentedResponseHeaders(io, call, session, length);
+    var buffer: [2048]u8 = undefined;
+    var writer = call.stream.writer(io, &buffer);
+    for (chunks) |chunk| {
+        try writer.interface.writeAll(chunk);
+        try writer.interface.flush();
+    }
+}
+
+fn runPublicHttpCase(io: Io, mode: @FieldType(PublicHttpPeer, "mode")) !void {
+    const root = try @import("test_tmp.zig").make(allocator, io, "mcp-http-public-outcome");
+    defer {
+        Io.Dir.cwd().deleteTree(io, root) catch {};
+        allocator.free(root);
+    }
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, null, "3");
+    defer env.deinit();
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/endpoint.sock", .{root});
+    defer allocator.free(endpoint);
+    var owner = try startHttpOwner(io, &env, endpoint);
+    defer stopOwner(io, &owner);
+    var peer: PublicHttpPeer = .{ .io = io, .server = &server, .mode = mode };
+    var peer_task = try io.concurrent(PublicHttpPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const address = try Io.net.UnixAddress.init(endpoint);
+
+    if (mode == .service_unavailable) {
+        try expectPublicCallError(io, address, "unavailable-id", "unavailable");
+        var future = try connect(io, address);
+        defer future.close(io);
+        try send(io, future, "{\"jsonrpc\":\"2.0\",\"id\":\"future-503\",\"method\":\"tools/call\",\"params\":{\"name\":\"future\"}}");
+        const reply = try response(io, future);
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("future-503", (reply.value.object.get("id") orelse return error.MissingFuture503Id).string);
+        try std.testing.expectEqualStrings("future-after-503", (reply.value.object.get("result") orelse return error.MissingFuture503Result).object.get("which").?.string);
+    } else {
+        const method = if (mode == .fragmented_sse) "sse" else "server-request";
+        var client = try connect(io, address);
+        defer client.close(io);
+        const request = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = "sse-cli", .method = "tools/call", .params = .{ .name = method } }, .{});
+        defer allocator.free(request);
+        try send(io, client, request);
+        const reply = try response(io, client);
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("sse-cli", (reply.value.object.get("id") orelse return error.MissingSseClientId).string);
+        const expected = if (mode == .fragmented_sse) "fragmented-sse" else "call-server-request-answered";
+        const result = reply.value.object.get("result") orelse return error.MissingSseResult;
+        try std.testing.expectEqualStrings(expected, (result.object.get("which") orelse return error.MissingSseWhich).string);
+    }
+    try peer_task.await(io);
+}
+
+test "mcp HTTP CLI preserves errors and session after upstream HTTP 503" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    try runPublicHttpCase(std.testing.io, .service_unavailable);
+}
+
+test "mcp HTTP CLI accepts fragmented SSE with unrelated event before matching tool reply" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    try runPublicHttpCase(std.testing.io, .fragmented_sse);
+}
+
+test "mcp HTTP CLI answers server request during call SSE before final reply" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    try runPublicHttpCase(std.testing.io, .server_request_sse);
+}
+
+
+const McpRequestOutput = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
+
+fn writeRequestInput(io: Io, child: *std.process.Child, bytes: []const u8) !void {
+    const stdin = child.stdin orelse return error.MissingMcpRequestStdin;
+    try stdin.writeStreamingAll(io, bytes);
+    stdin.close(io);
+    child.stdin = null;
+}
+
+fn runMcpRequest(io: Io, env: *const std.process.Environ.Map, argv: []const []const u8) !McpRequestOutput {
+    const result = try std.process.run(allocator, io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdout_limit = .limited(8192),
+        .stderr_limit = .limited(8192),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } },
+    });
+    return .{ .term = result.term, .stdout = result.stdout, .stderr = result.stderr };
+}
+
+fn expectMcpRequest(output: McpRequestOutput, method: []const u8) !void {
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, output.term);
+    try std.testing.expectEqualStrings("", output.stderr);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, output.stdout, "\r\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(method, (parsed.value.object.get("fixtureMethod") orelse return error.MissingComposedFixtureMethod).string);
+    const content = (parsed.value.object.get("content") orelse return error.MissingComposedFixtureContent).array.items;
+    try std.testing.expectEqual(@as(usize, 1), content.len);
+    try std.testing.expectEqualStrings("http-ok", (content[0].object.get("text") orelse return error.MissingComposedFixtureText).string);
+}
+
+fn respondMcpRequest(io: Io, incoming: *IncomingHttp) !void {
+    const method = try rpcMethod(incoming.parsed.value);
+    const result = try std.json.Stringify.valueAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .id = incoming.parsed.value.object.get("id") orelse return error.MissingMcpRequestId,
+        .result = .{ .content = .{.{ .type = "text", .text = "http-ok" }}, .fixtureMethod = method },
+    }, .{});
+    defer allocator.free(result);
+    try incoming.respond(io, "200 OK", "application/json", null, result);
+}
+
+const ServiceCompositionPeer = struct {
+    io: Io,
+    server: *Io.net.Server,
+    large_payload: []const u8,
+
+    fn serve(self: *ServiceCompositionPeer) !void {
+        try httpHandshake(self.io, self.server, "composed-http-session", "offline-fixture-token");
+        for (0..2) |_| {
+            var incoming = try receiveHttp(self.io, self.server, "composed-http-session", "offline-fixture-token");
+            defer incoming.deinit(self.io);
+            try std.testing.expectEqualStrings("fixture/json", try rpcMethod(incoming.parsed.value));
+            const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"http-ok\"}}],\"fixtureMethod\":\"fixture/json\"}}}}", .{try rpcId(incoming.parsed.value)});
+            defer allocator.free(body);
+            try incoming.respond(self.io, "200 OK", "application/json", null, body);
+        }
+
+        var slow = try receiveHttp(self.io, self.server, "composed-http-session", "offline-fixture-token");
+        defer slow.deinit(self.io);
+        var fast = try receiveHttp(self.io, self.server, "composed-http-session", "offline-fixture-token");
+        defer fast.deinit(self.io);
+        const slow_method = try rpcMethod(slow.parsed.value);
+        const fast_method = try rpcMethod(fast.parsed.value);
+        try std.testing.expect((std.mem.eql(u8, slow_method, "fixture/delay-0.35") and std.mem.eql(u8, fast_method, "fixture/delay-0.05")) or
+            (std.mem.eql(u8, slow_method, "fixture/delay-0.05") and std.mem.eql(u8, fast_method, "fixture/delay-0.35")));
+        try std.testing.expect(try rpcId(slow.parsed.value) != try rpcId(fast.parsed.value));
+        try respondMcpRequest(self.io, &fast);
+        try respondMcpRequest(self.io, &slow);
+
+        var large = try receiveHttp(self.io, self.server, "composed-http-session", "offline-fixture-token");
+        defer large.deinit(self.io);
+        try std.testing.expectEqualStrings("fixture/large", try rpcMethod(large.parsed.value));
+        const params = large.parsed.value.object.get("params") orelse return error.MissingComposedLargeParams;
+        const payload = (params.object.get("payload") orelse return error.MissingComposedLargePayload).string;
+        try std.testing.expectEqualStrings(self.large_payload, payload);
+        const echo = try std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = large.parsed.value.object.get("id") orelse return error.MissingComposedLargeId, .result = .{ .payload = payload } }, .{});
+        defer allocator.free(echo);
+        try large.respond(self.io, "200 OK", "application/json", null, echo);
+
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = stream.reader(self.io, &read_buffer);
+        var write_buffer: [1024]u8 = undefined;
+        var writer = stream.writer(self.io, &write_buffer);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        if (request.head.method != .DELETE or !std.mem.eql(u8, request.head.target, "/mcp")) return error.ExpectedServiceStopDelete;
+        var session: ?[]const u8 = null;
+        var protocol: ?[]const u8 = null;
+        var authorization: ?[]const u8 = null;
+        var headers = request.iterateHeaders();
+        while (headers.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "MCP-Session-Id")) session = header.value else if (std.ascii.eqlIgnoreCase(header.name, "MCP-Protocol-Version")) protocol = header.value else if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) authorization = header.value;
+        }
+        try std.testing.expectEqualStrings("composed-http-session", session orelse return error.MissingDeleteSession);
+        try std.testing.expectEqualStrings("2025-03-26", protocol orelse return error.MissingDeleteProtocol);
+        try std.testing.expectEqualStrings("Bearer offline-fixture-token", authorization orelse return error.MissingDeleteAuthorization);
+        try request.respond("", .{ .status = .ok, .keep_alive = false });
+    }
+};
+
+test "mcp HTTP CLI composes request through service connect and service stop sends authenticated DELETE" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.UnsupportedPlatform;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const bind = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(allocator, "http://{f}/mcp", .{server.socket.address});
+    defer allocator.free(url);
+    var env = try httpEnv(root, url, "offline-fixture-token", "5");
+    defer env.deinit();
+    try env.put("M8_MOB_DIR", root);
+    const large_unit = "line one\nquote: \"snowman ☃ and emoji 😀\"\n";
+    const large_repeats = @divTrunc(256 * 1024 + large_unit.len - 1, large_unit.len);
+    const large_payload = try allocator.alloc(u8, large_repeats * large_unit.len);
+    defer allocator.free(large_payload);
+    for (0..large_repeats) |index| @memcpy(large_payload[index * large_unit.len ..][0..large_unit.len], large_unit);
+
+    var peer: ServiceCompositionPeer = .{ .io = io, .server = &server, .large_payload = large_payload };
+    var peer_task = try io.concurrent(ServiceCompositionPeer.serve, .{&peer});
+    defer _ = peer_task.cancel(io) catch {};
+    const connector: []const []const u8 = &.{ options.launcher, "mcp", "request", "fixture/json", "--", options.launcher, "service", "connect", "remote", "h", "--", options.launcher, "mcp", "stream" };
+    for (0..2) |_| {
+        const result = try std.process.run(allocator, io, .{ .argv = connector, .environ_map = &env, .stdout_limit = .limited(4096), .stderr_limit = .limited(4096), .timeout = .{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } } });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, result.stdout, "\r\n"), .{});
+        defer parsed.deinit();
+        const items = (parsed.value.object.get("content") orelse return error.MissingComposedContent).array.items;
+        try std.testing.expectEqual(@as(usize, 1), items.len);
+        try std.testing.expectEqualStrings("http-ok", (items[0].object.get("text") orelse return error.MissingComposedText).string);
+        try std.testing.expectEqualStrings("fixture/json", (parsed.value.object.get("fixtureMethod") orelse return error.MissingComposedMethod).string);
+    }
+
+    const slow_call: []const []const u8 = &.{ options.launcher, "mcp", "request", "fixture/delay-0.35", "--", options.launcher, "service", "connect", "remote", "h", "--", options.launcher, "mcp", "stream" };
+    const fast_call: []const []const u8 = &.{ options.launcher, "mcp", "request", "fixture/delay-0.05", "--", options.launcher, "service", "connect", "remote", "h", "--", options.launcher, "mcp", "stream" };
+    var slow_task = try io.concurrent(runMcpRequest, .{ io, &env, slow_call });
+    var fast_task = try io.concurrent(runMcpRequest, .{ io, &env, fast_call });
+    const slow_result = try slow_task.await(io);
+    defer allocator.free(slow_result.stdout);
+    defer allocator.free(slow_result.stderr);
+    const fast_result = try fast_task.await(io);
+    defer allocator.free(fast_result.stdout);
+    defer allocator.free(fast_result.stderr);
+    try expectMcpRequest(slow_result, "fixture/delay-0.35");
+    try expectMcpRequest(fast_result, "fixture/delay-0.05");
+
+    const large_params = try std.json.Stringify.valueAlloc(allocator, .{ .payload = large_payload }, .{});
+    defer allocator.free(large_params);
+    const large_input = try std.fmt.allocPrint(allocator, "{s}\n", .{large_params});
+    defer allocator.free(large_input);
+    const large_call: []const []const u8 = &.{ options.launcher, "mcp", "request", "fixture/large", "--params", "-", "--", options.launcher, "service", "connect", "remote", "h", "--", options.launcher, "mcp", "stream" };
+    var large_cli = try std.process.spawn(io, .{ .argv = large_call, .environ_map = &env, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+    defer large_cli.kill(io);
+    var input_task = try io.concurrent(writeRequestInput, .{ io, &large_cli, large_input });
+    var stdout_storage: [16384]u8 = undefined;
+    var stdout_reader = large_cli.stdout.?.readerStreaming(io, &stdout_storage);
+    const large_output = try stdout_reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+    defer allocator.free(large_output);
+    large_cli.stdout.?.close(io);
+    large_cli.stdout = null;
+    var stderr_storage: [1024]u8 = undefined;
+    var stderr_reader = large_cli.stderr.?.readerStreaming(io, &stderr_storage);
+    const large_stderr = try stderr_reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(large_stderr);
+    large_cli.stderr.?.close(io);
+    large_cli.stderr = null;
+    try input_task.await(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try large_cli.wait(io));
+    try std.testing.expectEqualStrings("", large_stderr);
+    const large_result = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimEnd(u8, large_output, "\r\n"), .{});
+    defer large_result.deinit();
+    try std.testing.expectEqualStrings(large_payload, (large_result.value.object.get("payload") orelse return error.MissingComposedLargePayload).string);
+
+    const stop_argv: []const []const u8 = &.{ options.launcher, "service", "stop", "remote", "h" };
+    const stopped = try std.process.run(allocator, io, .{ .argv = stop_argv, .environ_map = &env, .stdout_limit = .limited(1024), .stderr_limit = .limited(1024), .timeout = .{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } } });
+    defer allocator.free(stopped.stdout);
+    defer allocator.free(stopped.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, stopped.term);
+    try peer_task.await(io);
 }
