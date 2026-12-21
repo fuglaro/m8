@@ -33,6 +33,7 @@ const every = .{
     @import("command/url-provider.zig"),
     @import("command/toy-provider.zig"),
     @import("command/models.zig"),
+    @import("command/agents.zig"),
     @import("command/riff.zig"),
     @import("command/register.zig"),
     @import("command/service.zig"),

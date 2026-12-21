@@ -29,9 +29,6 @@
 * List chats / Threads - like `git log --graph --decorate --oneline --all`.
   * dangling turns, forks, dates
   * structure first, summaries later
-* List agents.
-  * Listing agents and mobs - or just `ls`?
-  * Separate out where skills are stored to distinguishable when listing.
 
 ### Media Extras
 
