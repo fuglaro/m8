@@ -37,55 +37,34 @@ carrying a stack it has no business carrying.
 * Most sit within a few kilobytes of a hello-world against
   this std, and the ones that do not say why: the codecs
   are in the ones that speak to a model.
-* In the default build the command that posts to a url is
-  not among them, because the posting is curl's.
-  `-Dno-curl-dep=true` deliberately puts the
-  standard-library HTTP client in that command instead.
 
 Nothing about the command line changes with what is built
 where. Symlink `m8-cat` to a binary that holds `cat` and
 it *is* `m8-cat`, the way busybox is: same output, same
 status.
 
-The MCP Streamable HTTP adapter and `url-provider` use curl by default.
-`-Dno-curl-dep=true` selects Zig's standard-library HTTP client for both.
-Built apart, that client and its TLS support belong to `m8-mcp` and
-`m8-url-provider`, not to the protocol-blind `m8-service`.
-
 The build fetches no dependencies. Linux executables compile without libc;
 macOS uses its system libSystem.
-The MCP test suites and local fixtures are written in Zig. The curl-backed
-cases use `curl`, and the live TLS tests use `openssl s_server` as a local peer.
 
-The url transport is another build-time choice:
+`-Dsmall=true` selects `ReleaseSmall` and strips debug symbols. On Darwin it
+also removes local symbols Mach-O retains after linking. `small` also changes
+the default wire formats and split commands, as described below.
+
+### HTTP transport
+
+`m8 mcp stream` and `url-provider` use curl by default. Build with
+`-Dno-curl-dep=true` to use Zig's HTTP client and TLS instead; those commands
+then no longer need the curl executable. In a split build, only the commands
+that use the HTTP client carry it, not `m8-service`.
 
 ```bash
-# Small, stripped default: curl is required at runtime.
-zig build -Dsmall=true
-
-# Self-contained url provider: no curl executable is required.
 zig build -Dsmall=true -Dno-curl-dep=true
-
-# The choices apply to commands built apart too.
 zig build -Dsmall=true -Dno-curl-dep=true -Dsplit=url-provider
 ```
 
-Normal command and test artifacts enable in-process concurrency. Commands use
-`std.Io` tasks where independent progress is required, with the application
-selecting the I/O runtime. `small` selects `ReleaseSmall` and explicitly omits
-debug symbols; on Darwin it also removes
-the local symbols Mach-O retains after linking. Neither choice changes the
-command line or stored data. `small` does narrow the wire formats and
-builds the toy provider apart, as below.
+### Wire formats and split commands
 
-`no-curl-dep` is comptime-selected in `url-provider`. Its unused transport is
-not linked: the default url-provider does not carry the standard-library HTTP
-client, and the self-contained build does not carry the curl launcher. The
-latter is larger because TLS and certificate validation have to live somewhere,
-but only commands that use it pay for it when built apart. MCP's HTTP adapter
-makes the same transport choice independently inside `m8-mcp`.
-
-The wire formats are a build-time choice too:
+Select which wire formats to build:
 
 ```bash
 # Only the formats named, for `encode` and `parse` alike.
@@ -101,7 +80,7 @@ zig build -Dformats=openai-completions,openai-responses
   `m8 encode` or `m8 parse` says there is no such format.
 * `m8 encode --help` lists what a build has.
 
-Which commands the binary holds is one as well:
+Choose which commands to build separately:
 
 ```bash
 # `m8-toy-provider` beside `m8`, and out of it.
@@ -186,8 +165,7 @@ zig build test -Dno-curl-dep=true         # Exercise the stdlib HTTP backend ins
 zig build test-compile                    # Compile the same suite without running it
 ```
 
-`zig build test` runs the unit, CLI, process I/O, and live socket/HTTP/TLS tests
-in one suite. It needs local Unix sockets, loopback networking, and OpenSSL;
+The suite needs local Unix sockets, loopback networking, and OpenSSL;
 the default HTTP backend also needs `curl`. Denied local socket binds fail
 rather than skip. On macOS, the TLS fixture looks for Homebrew OpenSSL before
 falling back to `openssl` on `PATH`, because Apple's bundled LibreSSL cannot
