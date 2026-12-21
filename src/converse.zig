@@ -1270,12 +1270,22 @@ fn answerWithCapture(
     if (status == api.ask_exit and said.len > 0) how.* = .refused;
     if (live) |l| try l.finish();
 
+    const interrupted_now = interrupted.load(.monotonic);
+    if (interrupted_now and ctx.chat.len > 0) {
+        // Preserve the active chat address out-of-band if the tool cannot
+        // deliver its own continuation information after an interruption.
+        diagnostic_lock.lock();
+        defer diagnostic_lock.unlock();
+        try ctx.err.writeAll("Interrupted tool chat: ");
+        try ctx.err.writeAll(ctx.chat);
+        try ctx.err.writeByte('\n');
+        try ctx.err.flush();
+    }
     var diag: doc.Diagnostic = .{};
     const records = doc.parse(arena, captured.written(), &diag) catch {
         if (live) |l| l.displayed = 0;
         return malformedToolAnswer(arena, captured.written(), c.id, err_sink.written());
     };
-    const interrupted_now = interrupted.load(.monotonic);
     return toolAnswer(arena, records, c.id, status, complaint, interrupted_now);
 }
 
@@ -1308,7 +1318,9 @@ fn toolAnswer(
     if (disallowed) |which| {
         try kept.append(arena, (try failure(arena, id, "a tool may not hand back {s}", .{which.word()}))[0]);
     } else if (!hasVerdict(kept.items, id)) {
-        const verdict = if (was_interrupted)
+        const verdict = if (was_interrupted and complaint.len > 0)
+            (try failure(arena, id, "Interrupted while it was running: {s}", .{complaint}))[0]
+        else if (was_interrupted)
             (try failure(arena, id, "Interrupted while it was running.", .{}))[0]
         else if (status == 0)
             doc.Record{ .sigil = .ok, .value = id }
@@ -2428,6 +2440,11 @@ test "tool receipts survive a missing verdict" {
     const stopped_result = try toolAnswer(arena, &receipt, "c1", 0, "", true);
     try std.testing.expectEqual(@as(usize, 3), stopped_result.len);
     try std.testing.expectEqual(sigil.Sigil.failed, stopped_result[2].sigil);
+    const interrupted_with_stderr = try toolAnswer(arena, &receipt, "c1", 130, "delegate chatID=abc", true);
+    try std.testing.expectEqualStrings(
+        "Interrupted while it was running: delegate chatID=abc",
+        interrupted_with_stderr[2].content.?,
+    );
 }
 
 test "tool explicit verdict stands and disallowed record is omitted without losing receipts" {

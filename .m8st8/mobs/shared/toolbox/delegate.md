@@ -16,7 +16,7 @@
   >   printf '\n\n[Use chatID=%s to continue the conversation]\n' "$chatID"
   > else
   >   status=$?
-  >   printf '\nDelegate failed (exit %s); continue with chatID=%s\n' "$status" "$chatID" >&2
+  >   printf '\nDelegate failed (exit %s)\n' "$status" >&2
   >   exit "$status"
   > fi
   > ```
