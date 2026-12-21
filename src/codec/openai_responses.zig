@@ -526,6 +526,7 @@ const Stream = struct {
     reason: []const u8 = "",
     incomplete: bool = false,
     terminal: bool = false,
+    failed: bool = false,
     refused: bool = false,
 
     const Item = struct {
@@ -622,7 +623,7 @@ const Stream = struct {
         if (std.mem.eql(u8, kind, "response.failed") or std.mem.eql(u8, kind, "error") or std.mem.eql(u8, status, "failed")) {
             s.terminal = true;
             try s.drain(true);
-            s.calls.clearRetainingCapacity();
+            s.failed = true;
             try fail(s.arena, s.sink, v);
             return true;
         }
@@ -665,6 +666,7 @@ const Stream = struct {
     }
 
     fn finish(s: *Stream) !api.Reply {
+        if (s.failed) return .{ .failed = true };
         for (s.items.items) |item| {
             if (!item.closed and item.built.kind == .function_call) s.incomplete = true;
         }
@@ -722,11 +724,11 @@ fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first:
     if (v != .object) return error.InvalidResponseObject;
     if (v.object.get("error")) |e| if (e != .null) {
         try fail(arena, sink, v);
-        return .{};
+        return .{ .failed = true };
     };
     if (str(v.object.get("status"))) |status| if (std.mem.eql(u8, status, "failed")) {
         try fail(arena, sink, v);
-        return .{};
+        return .{ .failed = true };
     };
 
     var built: Building = .{ .arena = arena, .sink = sink, .io = io };
@@ -739,7 +741,7 @@ fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first:
         // gateway's `{"detail": ...}` on a refused request, say.
         if (built.reason.len == 0) {
             try fail(arena, sink, v);
-            return .{};
+            return .{ .failed = true };
         }
         return built.finish();
     };
@@ -791,7 +793,7 @@ fn failureOf(event_value: std.json.Value) ?std.json.Value {
     // fallback message remains visible in `(message - failed with code)`.
     if (hasFailureText(event_value)) return event_value;
     if (response) |resp| if (hasFailureText(resp)) return resp;
-    if (fallback) |f| if (hasTerm(f)) return f;
+    if (fallback) |f| if (hasFailureFields(f)) return f;
     return null;
 }
 
@@ -804,9 +806,9 @@ fn fail(arena: Allocator, sink: api.Sink, event_value: std.json.Value) !void {
     try api.failedWith(arena, sink, raw.written());
 }
 
-fn hasTerm(value: std.json.Value) bool {
+fn hasFailureFields(value: std.json.Value) bool {
     if (value != .object) return false;
-    for ([_][]const u8{ "code", "type" }) |name| {
+    for ([_][]const u8{ "code", "type", "param" }) |name| {
         if (str(value.object.get(name))) |text| if (text.len > 0) return true;
     }
     return false;
@@ -1596,6 +1598,37 @@ test "a failure nobody has met still says what arrived" {
         _ = try parse(arena, testing.io, &r, collect.sink());
         try testing.expectEqual(@as(usize, 1), collect.got.records.items.len);
         try testing.expectEqualStrings(fixture.want, collect.got.records.items[0].value);
+    }
+}
+
+test "normal Responses errors preserve structured code and param when supplied" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const fixtures = [_]struct { body: []const u8, want: []const u8 }{
+        .{
+            .body =
+            \\{"error":{"message":"Request blocked.","type":"invalid_request_error","code":"invalid_value","param":"input"}}
+            ,
+            .want = "(Request blocked. - failed with invalid_request_error; code: invalid_value; param: input)",
+        },
+        .{
+            .body = "data: {\"type\":\"error\",\"message\":\"Request blocked.\",\"code\":\"invalid_value\",\"param\":\"input\"}\n\n",
+            .want = "(Request blocked. - failed with invalid_value; param: input)",
+        },
+        .{
+            .body = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Request blocked.\",\"type\":\"invalid_request_error\",\"code\":null,\"param\":null}}}\n\n",
+            .want = "(Request blocked. - failed with invalid_request_error)",
+        },
+    };
+    for (fixtures) |fixture| {
+        var r: std.Io.Reader = .fixed(fixture.body);
+        var collect: Collect = .{ .arena = arena };
+        _ = try parse(arena, testing.io, &r, collect.sink());
+        const records = collect.got.records.items;
+        try testing.expectEqual(@as(usize, 1), records.len);
+        try testing.expectEqualStrings(fixture.want, records[0].value);
+        try testing.expect(records[0].content == null);
     }
 }
 

@@ -160,7 +160,8 @@ m8 say --answer --unwrap :crew/devyn//job "Review that."
 * `--no-send` emits the reference and optional submission without running or
   changing a chat.
 * `--answer` selects a reply or question from this run; pair it with `--unwrap`
-  for plain answer text.
+  for plain answer text. A provider rejection is still saved in the chat, but
+  goes to stderr with a nonzero exit status instead of becoming answer text.
 * `-i` explicitly adds stdin as prose. Without it stdin is untouched.
 * `--no-advance`, `--new`, and `--parent` control whether a run moves a chat and
   where it starts. Address suffixes provide the same starting choices and apply

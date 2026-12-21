@@ -119,6 +119,10 @@ fn run(ctx: Ctx) !u8 {
         break :blk reply;
     } else try c.parse(ctx.arena, ctx.io, input, live.sink());
     try live.finish();
+    if (reply.failed and ctx.env.get("M8_PROVIDER_NAME") != null) {
+        try ctx.err.writeAll(codec.failure_diagnostic);
+        try ctx.err.flush();
+    }
     // What a format has to say beside the turn, such as what it cost, is for
     // whoever is watching the run, and only once they have asked to be told.
     if (reply.aside.len > 0 and verbosity(ctx) > 0) {

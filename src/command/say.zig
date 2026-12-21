@@ -237,9 +237,11 @@ fn run(given: Ctx) !u8 {
     };
     const verbosity = @max(ctx.verbosity, o.verbosity);
     var answer_start = records.items.len;
+    var answer_failed = false;
     const result = converse.run(inner, .{
         .owner = a.name,
         .answer_start = if (o.answer) &answer_start else null,
+        .answer_failed = if (o.answer) &answer_failed else null,
         .keep = keeping.keeper(),
         .echo_given = !deferred and ctx.mode == .md,
         .verbosity = verbosity,
@@ -259,6 +261,20 @@ fn run(given: Ctx) !u8 {
     const turn = try result;
     const kept = try keeping.finish(turn);
     if (o.answer) {
+        if (answer_failed) {
+            var n = turn.len;
+            while (n > answer_start) {
+                n -= 1;
+                const r = turn[n];
+                if (r.sigil != .bot or r.content != null or r.value.len == 0) continue;
+                try ctx.err.print("{s}\n", .{r.value});
+                try ctx.err.flush();
+                return 1;
+            }
+            try ctx.err.writeAll("m8 say: the provider returned an error\n");
+            try ctx.err.flush();
+            return 1;
+        }
         var n = turn.len;
         while (n > answer_start) : (n -= 1) {
             const r = turn[n - 1];
@@ -484,6 +500,12 @@ const Invocation = struct {
         try std.Io.Dir.cwd().createDirPath(io, providers);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent, "echo.md" }), .data = "* :brain::/toy/echo\n" });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers, "toy.json" }), .data = "{\"cmd\":[\"m8\",\"toy-provider\"]}\n" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent, "rejected.md" }), .data = "* :brain::/rejected/mock\n" });
+        const rejected = try std.json.Stringify.valueAlloc(arena, .{
+            .cmd = &.{ "/bin/sh", "-c", "cat >/dev/null; printf '%s' \"$1\"", "mock", "{\"error\":{\"message\":\"Request blocked.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_value\",\"param\":\"input\"}}" },
+            .parse = &.{ "m8", "parse", "openai-responses" },
+        }, .{});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers, "rejected.json" }), .data = rejected });
         var env: std.process.Environ.Map = .init(arena);
         try env.put("M8_CALL_ID", "ctx-test");
         try env.put(config.dirs_var, root);
@@ -546,6 +568,29 @@ test "say --answer returns the ordinary run's final reply only" {
     try t.expectEqual(@as(u8, 0), result.status);
     try t.expectEqualStrings("* :robot::\n  > hello\n", result.out);
     try t.expectEqualStrings("", result.err);
+}
+
+test "say --answer reports a provider rejection on stderr and exits nonzero" {
+    const t = std.testing;
+    var heap: std.heap.ArenaAllocator = .init(t.allocator);
+    defer heap.deinit();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{});
+    defer threaded.deinit();
+    const arena = heap.allocator();
+    const notice = "(Request blocked. - failed with invalid_request_error; code: invalid_value; param: input)";
+    for ([_][]const []const u8{
+        &.{ "--answer", ":demo/rejected", "hello" },
+        &.{ "--answer", "--unwrap", ":demo/rejected", "hello" },
+    }) |args| {
+        const result = try Invocation.say(arena, threaded.io(), args, "", false);
+        try t.expectEqual(@as(u8, 1), result.status);
+        try t.expectEqualStrings("", result.out);
+        try t.expectEqualStrings(notice ++ "\n", result.err);
+    }
+    const normal = try Invocation.say(arena, threaded.io(), &.{ ":demo/rejected", "hello" }, "", false);
+    try t.expectEqual(@as(u8, 0), normal.status);
+    try t.expect(std.mem.indexOf(u8, normal.out, notice) != null);
+    try t.expectEqualStrings("", normal.err);
 }
 
 test "say --answer finds a reply after an empty handoff" {

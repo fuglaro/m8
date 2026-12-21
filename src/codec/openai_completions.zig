@@ -411,7 +411,7 @@ fn events(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first
                 if (errorOf(v)) |e| {
                     try built.stop();
                     try api.failed(arena, sink, e);
-                    return built.reply(try finish(arena, io, building.items), "");
+                    return .{ .failed = true };
                 }
                 // Reasoning before content: a server that puts both in one
                 // delta means the thinking came first.
@@ -445,7 +445,7 @@ fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first:
 
     if (errorOf(v)) |e| {
         try api.failed(arena, sink, e);
-        return .{};
+        return .{ .failed = true };
     }
     const message = messageOf(v) orelse return .{};
     var built: Run = .{ .arena = arena, .sink = sink };
@@ -1017,7 +1017,7 @@ test "an error is what the api said, and the reply says so" {
     _ = try parse(arena, testing.io, &r, collect.sink());
     const said = collect.got.records.items;
     try testing.expectEqual(@as(usize, 1), said.len);
-    try testing.expectEqualStrings("(Incorrect API key provided. - failed with invalid_request_error)", said[0].value);
+    try testing.expectEqualStrings("(Incorrect API key provided. - failed with invalid_request_error; code: invalid_api_key)", said[0].value);
     try testing.expect(said[0].content == null);
 }
 

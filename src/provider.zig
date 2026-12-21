@@ -319,6 +319,7 @@ const PipelineReader = struct {
     said: [3]std.ArrayList(u8) = @splat(.empty),
     stages: []const usize,
     input_tokens: ?u64 = null,
+    provider_failed: bool = false,
 
     fn diagnostics(self: *PipelineReader) !void {
         for (self.stages, 1..) |stage, index| {
@@ -334,7 +335,9 @@ const PipelineReader = struct {
                     break;
                 const line = text[start..end];
                 const is_usage = std.mem.startsWith(u8, line, "::usage::");
-                if (is_usage) {
+                if (stage == self.stages[self.stages.len - 1] and std.mem.eql(u8, line, codec.failure_diagnostic)) {
+                    self.provider_failed = true;
+                } else if (is_usage) {
                     if (usageInput(line)) |count| self.input_tokens = count;
                 } else {
                     // Keep the existing bounded failure explanation, but drain and
@@ -478,6 +481,7 @@ pub fn run(
     };
     if (failed) return Error.ProviderFailed;
     turn.input_tokens = r.input_tokens;
+    turn.failed = r.provider_failed;
     for (said) |diagnostic| if (diagnostic.len > 0) {
         try routeDiagnostics(arena, diagnostic, &turn.aside);
     };

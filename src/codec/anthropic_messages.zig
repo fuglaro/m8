@@ -572,7 +572,7 @@ fn events(arena: Allocator, r: *std.Io.Reader, sink: api.Sink, first: []const u8
                 switch (try event(&built, v)) {
                     .more => {},
                     .done => return built.finish(),
-                    .failed => return .{},
+                    .failed => return .{ .failed = true },
                     .interrupted => return built.interrupted(),
                 }
             } else |_| {}
@@ -647,7 +647,7 @@ fn whole(arena: Allocator, r: *std.Io.Reader, sink: api.Sink, first: []const u8)
     if (v != .object) return error.InvalidResponseObject;
     if (v.object.get("type")) |t| if (t == .string and std.mem.eql(u8, t.string, "error")) {
         try api.failed(arena, sink, v.object.get("error"));
-        return .{};
+        return .{ .failed = true };
     };
 
     var built: Building = .{ .arena = arena, .sink = sink };

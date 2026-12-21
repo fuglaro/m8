@@ -104,7 +104,7 @@ Ordinary stage stderr is forwarded as complete lines while the turn streams.
 A final fragment is forwarded when the stage closes stderr.
 
 * A failed provider also has its stderr given as the reason.
-* A complete `::stats::` line is the one exception. It goes to the chat's
+* A complete `::stats::` line goes to the chat's
   `+.log`, and to the terminal under `-v`. See [Stats commands](#stats-commands).
 * `::usage::input_tokens=52341` is a machine diagnostic for an exact total
   input-token count (including cached input). It is consumed by the provider
@@ -113,6 +113,10 @@ A final fragment is forwarded when the stage closes stderr.
   stderr only when it has an exact count. Missing, malformed, or overflowing
   values mean unavailable, never an estimate from `::stats::` or another
   human-readable line.
+* The final stage can emit `::provider::failed` as a complete stderr line when
+  its output contains a terminal provider error notice rather than an answer.
+  The pipeline consumes this line; the notice stays in the turn, and
+  `say --answer` reports it on stderr and exits nonzero.
 * `-v` reaches every stage as `M8_VERBOSITY`, so each says no more than was
   asked for.
 

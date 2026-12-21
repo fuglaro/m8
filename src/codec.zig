@@ -210,11 +210,15 @@ fn mergeParameterObjects(arena: Allocator, left: std.json.ObjectMap, right: std.
     return merged;
 }
 
-///
+/// Machine diagnostic carrying the failure bit across the provider pipeline.
+pub const failure_diagnostic = "::provider::failed\n";
+
 /// Everything said went to the sink, in the order the model produced it. A
 /// call is carried here instead because a tool is run from arguments that are
 /// still JSON, and those mean nothing until the last brace.
 pub const Reply = struct {
+    /// The provider sent a terminal error, already represented in the sink.
+    failed: bool = false,
     calls: []const Call = &.{},
     /// Exact provider-reported input usage, when supplied by its stderr protocol.
     /// Null means unavailable; callers must not infer it from human stats.
@@ -333,6 +337,8 @@ pub fn stoppedAs(
 pub fn failed(arena: Allocator, sink: Sink, e: ?std.json.Value) !void {
     var message: []const u8 = "";
     var term: []const u8 = "error";
+    var code: []const u8 = "";
+    var param: []const u8 = "";
     if (e) |v| switch (v) {
         .string => message = v.string,
         .object => {
@@ -344,25 +350,33 @@ pub fn failed(arena: Allocator, sink: Sink, e: ?std.json.Value) !void {
             }
             // The type is the term, and a code stands in where there is no
             // type, or only an event's own `error`, which says nothing more.
-            for ([_][]const u8{ "code", "type" }) |name| {
-                if (v.object.get(name)) |t| if (t == .string and t.string.len > 0) {
-                    if (std.mem.eql(u8, t.string, "error") and !std.mem.eql(u8, term, "error")) continue;
-                    term = t.string;
-                };
-            }
+            code = try failureField(arena, v.object.get("code"));
+            param = try failureField(arena, v.object.get("param"));
+            const kind = try failureField(arena, v.object.get("type"));
+            if (code.len > 0) term = code;
+            if (kind.len > 0 and !std.mem.eql(u8, kind, "error")) term = kind;
         },
         else => {},
     };
-    if (message.len == 0) return stoppedAs(arena, sink, "failed with", term);
+    var reason = term;
+    if (code.len > 0 and !std.mem.eql(u8, code, term))
+        reason = try std.fmt.allocPrint(arena, "{s}; code: {s}", .{ reason, code });
+    if (param.len > 0)
+        reason = try std.fmt.allocPrint(arena, "{s}; param: {s}", .{ reason, param });
 
     const line = try briefLine(arena, message);
-    if (line.len == 0) return stoppedAs(arena, sink, "failed with", term);
+    if (line.len == 0) return stoppedAs(arena, sink, "failed with", reason);
     try stoppedAs(
         arena,
         sink,
         try std.fmt.allocPrint(arena, "{s} - failed with", .{line}),
-        term,
+        reason,
     );
+}
+
+fn failureField(arena: Allocator, value: ?std.json.Value) ![]const u8 {
+    const v = value orelse return "";
+    return if (v == .string) briefLine(arena, v.string) else "";
 }
 
 /// An api that failed without saying why, in any place anyone knew to look.

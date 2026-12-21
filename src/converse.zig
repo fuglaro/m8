@@ -65,6 +65,8 @@ pub const Options = struct {
     /// Set to the boundary between the final settled input lineage and this
     /// run's answer. A continuation overwrites it with its own boundary.
     answer_start: ?*usize = null,
+    /// Whether the terminal provider reply was an error rather than an answer.
+    answer_failed: ?*bool = null,
     /// Emit transient lineage markers for a downstream `tag` consumer.
     stream_boundaries: bool = false,
     /// Keep the run as it goes rather than once it is over. What a provider
@@ -853,6 +855,10 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
                     if (!std.mem.endsWith(u8, answered.aside, "\n")) try ctx.err.writeByte('\n');
                     try ctx.err.flush();
                 }
+            }
+            if (answered.failed) {
+                if (opts.answer_failed) |failed| failed.* = true;
+                break;
             }
             if (answered.calls.len == 0) break;
             const calls = answered.calls;
