@@ -10,8 +10,15 @@
   >   chatID=$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')
   >   fresh=(--new)
   > fi
-  > "$M8" say --answer --unwrap "${fresh[@]}" --mob "$__mob__" --agent "$__agent__" --chat delegated --chat "$chatID" -- "$__task__"
-  > printf '\n\n[Use chatID=%s to continue the conversation]\n' "$chatID"
+  > # Keep the continuation address even if this command is interrupted before it can answer.
+  > printf 'delegate chatID=%s\n' "$chatID" >&2
+  > if "$M8" say --answer --unwrap "${fresh[@]}" --mob "$__mob__" --agent "$__agent__" --chat delegated --chat "$chatID" -- "$__task__"; then
+  >   printf '\n\n[Use chatID=%s to continue the conversation]\n' "$chatID"
+  > else
+  >   status=$?
+  >   printf '\nDelegate failed (exit %s); continue with chatID=%s\n' "$status" "$chatID" >&2
+  >   exit "$status"
+  > fi
   > ```
   > * `mob` **string**
   >   The mob containing the target agent.
