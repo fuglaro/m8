@@ -226,6 +226,7 @@ fn runStdlib(ctx: Ctx, endpoint: []const u8, body: ?[]const u8, content_type: []
         var transfer_buf: [64 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buf);
         const output = if (retry_seconds != null) ctx.err else ctx.out;
+        var downstream_closed = false;
         var last_byte: u8 = '\n';
         while (true) {
             reader.fill(1) catch |e| switch (e) {
@@ -233,8 +234,20 @@ fn runStdlib(ctx: Ctx, endpoint: []const u8, body: ?[]const u8, content_type: []
                 else => return e,
             };
             const chunk = reader.buffered();
-            output.writeAll(chunk) catch return 0;
-            output.flush() catch return 0;
+            if (retry_seconds != null) {
+                output.writeAll(chunk) catch return 0;
+                output.flush() catch return 0;
+            } else if (!downstream_closed) {
+                output.writeAll(chunk) catch {
+                    // A streaming parser may finish at its terminal event
+                    // before the HTTP body ends. Keep draining and collecting
+                    // usage so stats still run after downstream closes.
+                    downstream_closed = true;
+                };
+                if (!downstream_closed) output.flush() catch {
+                    downstream_closed = true;
+                };
+            }
             last_byte = chunk[chunk.len - 1];
             if (settings) |s| if (s.body.len > 0) try response_body.appendSlice(ctx.arena, chunk);
             reader.toss(chunk.len);
@@ -377,6 +390,7 @@ fn runCurl(ctx: Ctx, args: []const []const u8, forward_stdin: bool) !u8 {
         var pending: std.ArrayList(u8) = .empty;
         var retry_seconds: ?u64 = null;
         var retry_body_last: u8 = '\n';
+        var downstream_closed = false;
         const response = streams.reader(0);
         while (streams.fill(4096, .none)) |_| {
             // Both pipes are drained together. Body bytes may be observed before
@@ -400,13 +414,21 @@ fn runCurl(ctx: Ctx, args: []const []const u8, forward_stdin: bool) !u8 {
                 try ctx.err.flush();
                 pending.clearRetainingCapacity();
             } else {
-                ctx.out.writeAll(pending.items) catch return 0;
-                ctx.out.writeAll(chunk) catch return 0;
-                ctx.out.flush() catch return 0;
                 if (settings) |s| if (s.body.len > 0) {
                     try body.appendSlice(ctx.arena, pending.items);
                     try body.appendSlice(ctx.arena, chunk);
                 };
+                if (!downstream_closed) {
+                    ctx.out.writeAll(pending.items) catch {
+                        downstream_closed = true;
+                    };
+                    if (!downstream_closed) ctx.out.writeAll(chunk) catch {
+                        downstream_closed = true;
+                    };
+                    if (!downstream_closed) ctx.out.flush() catch {
+                        downstream_closed = true;
+                    };
+                }
                 pending.clearRetainingCapacity();
             }
             response.toss(chunk.len);
@@ -730,6 +752,38 @@ test "url-provider curl pump forwards supplied input and separates output withou
     try std.testing.expectEqual(@as(u8, 7), try runCurl(ctx, &.{ "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >&2; cat; printf diagnostic >&2; exit 7", "test transport" }, true));
     try std.testing.expectEqualStrings(request, invocation.out.written());
     try std.testing.expectEqualStrings("diagnostic", invocation.err.written());
+}
+
+test "curl stats are collected after a streaming downstream closes early" {
+    if (comptime no_curl_dep) return error.SkipZigTest;
+    const Invocation = @import("../command_input_test.zig").Invocation;
+    const BrokenOutput = struct {
+        writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+        fn drain(_: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+            return error.WriteFailed;
+        }
+    };
+
+    var invocation = try Invocation.init();
+    defer invocation.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const marker = try std.fs.path.join(invocation.arena.allocator(), &.{ try tmp.dir.realPathFileAlloc(std.testing.io, ".", invocation.arena.allocator()), "stats-ran" });
+    try invocation.env.put("M8_TEST_STATS_MARKER", marker);
+    try invocation.env.put(
+        "M8_PROVIDER_stats",
+        "{\"body\":[\"usage.input_tokens\"],\"cmd\":[\"sh\",\"-c\",\"cat >/dev/null; printf x >> \\\"$M8_TEST_STATS_MARKER\\\"\"]}",
+    );
+    var broken: BrokenOutput = .{};
+    var ctx = invocation.ctx(&.{}, null);
+    ctx.out = &broken.writer;
+    try std.testing.expectEqual(@as(u8, 0), try runCurl(
+        ctx,
+        &.{ "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >&2; printf '{\"usage\":{\"input_tokens\":12}}'", "test transport" },
+        false,
+    ));
+    try std.testing.expectEqualStrings("x", try tmp.dir.readFileAlloc(std.testing.io, "stats-ran", invocation.arena.allocator(), .unlimited));
 }
 
 test "url-provider curl pump treats absent stdin as EOF and no-input modes leave it unread" {
