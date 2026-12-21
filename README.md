@@ -63,9 +63,7 @@ that are easy to write, generate and share.
 
 ## Getting started
 
-The Zig toolchain builds the project without fetching dependencies. Linux
-production and test artifacts compile without libc on amd64 and arm64. macOS
-uses its mandatory system `libSystem`.
+Building requires only Zig and standard system tools. No dependencies are fetched.
 
 ```bash
 zig build -Dsmall=true

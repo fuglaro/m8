@@ -194,6 +194,7 @@ pub fn explain(err: *std.Io.Writer, name: []const u8, e: anyerror) !void {
         ),
         error.UnknownProvider => try err.writeAll("m8: no core/providers/NAME.json for that provider\n"),
         error.NoModel => try err.writeAll("m8: nothing in that ledger names a model\n"),
+        error.IncompleteResponse => try err.writeAll("m8: provider response interrupted or incomplete\n"),
         error.BadSignature => try err.writeAll("m8: a 🔏 is followed by its signature as one code span\n"),
         error.NoProvider => try err.writeAll(
             "m8: that ledger names a model but not whose; write it /PROVIDER/MODEL\n",

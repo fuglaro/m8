@@ -400,15 +400,30 @@ fn briefLine(arena: Allocator, text: []const u8) ![]const u8 {
     return line.items;
 }
 
-/// The records an api can be told, which is all of them but a 🤖 with nothing
-/// under it. How a reply stopped is the ledger's to keep and no api takes it
-/// back, and an empty assistant turn is something several refuse outright.
-/// Dropped here, once, so no codec's pairing of a reply with its calls has to
-/// step around one.
+/// A local, value-only notice immediately after a streamed block that never
+/// closed. The transcript keeps the text; provider projections must not.
+pub const partial_block_notice = "(response interrupted; partial block not replayed)";
+
+/// The records an api can be told. Stop notices and interrupted blocks are
+/// the ledger's to keep; no API takes them back.
 pub fn spoken(arena: Allocator, records: []const doc.Record) ![]const doc.Record {
     var out: std.ArrayList(doc.Record) = .empty;
     for (records) |r| {
-        if (r.sigil == .bot and r.content == null) continue;
+        if (r.sigil == .bot and r.content == null) {
+            if (std.mem.eql(u8, r.value, partial_block_notice)) {
+                // A snipped thought can have a visible prefix plus an aside.
+                while (out.getLastOrNull()) |prev| {
+                    if (prev.sigil == .thought and std.mem.eql(u8, prev.value, extended_thought_value)) {
+                        _ = out.pop();
+                        continue;
+                    }
+                    if ((prev.sigil == .thought and !std.mem.eql(u8, prev.value, signature_value)) or
+                        (prev.sigil == .bot and prev.content != null)) _ = out.pop();
+                    break;
+                }
+            }
+            continue;
+        }
         try out.append(arena, r);
     }
     return out.items;

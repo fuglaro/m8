@@ -53,8 +53,7 @@ Built apart, that client and its TLS support belong to `m8-mcp` and
 `m8-url-provider`, not to the protocol-blind `m8-service`.
 
 The build fetches no dependencies. Linux executables compile without libc;
-macOS uses its system libSystem. A sandbox may deny Unix sockets or loopback
-networking; compile success does not establish live transport behavior there.
+macOS uses its system libSystem.
 The MCP test suites and local fixtures are written in Zig. The curl-backed
 cases use `curl`, and the live TLS tests use `openssl s_server` as a local peer.
 

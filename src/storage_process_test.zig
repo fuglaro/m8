@@ -241,7 +241,7 @@ test "incomplete Responses turn persists partial output without dispatching call
     try put(try path(a, &.{ s.root, "project/mobs/demo/incomplete.md" }), agent);
     const result = try s.run(&.{ "say", "--answer", "--unwrap", ":demo/incomplete", "please" });
     try std.testing.expect(!result.ok);
-    try std.testing.expect(std.mem.indexOf(u8, result.err, "IncompleteResponse") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.err, "provider response interrupted or incomplete") != null);
     try std.testing.expect(!exists(marker));
     const saved = try s.run(&.{ "cat", ":demo/incomplete" });
     try std.testing.expect(saved.ok);
@@ -261,6 +261,56 @@ test "incomplete Responses turn persists partial output without dispatching call
     if (!finished.ok) std.debug.print("completed control:\n{s}\n{s}\n", .{ finished.out, finished.err });
     try std.testing.expect(finished.ok);
     try std.testing.expect(exists(marker));
+}
+
+test "Anthropic stream dropout saves the transcript without dispatch or retry" {
+    if (!build_options.format_anthropic_messages) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+    const marker = try path(a, &.{ s.root, "tool-dispatched" });
+    const response = try path(a, &.{ s.root, "anthropic.sse" });
+    const seen = try path(a, &.{ s.root, "provider-seen" });
+    const body =
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"closed assistant text"}}
+        \\data: {"type":"content_block_stop","index":0}
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"shell","input":{}}}
+        \\
+    ;
+    try put(response, body);
+    const provider_json = try std.json.Stringify.valueAlloc(a, .{
+        .cmd = [_][]const u8{ "/bin/sh", "-c", "/bin/cat >/dev/null; printf x >> \"$M8_PROVIDER_seen\"; /bin/cat \"$M8_PROVIDER_response\"" },
+        .encode = [_][]const u8{ "m8", "encode", "anthropic-messages" },
+        .parse = [_][]const u8{ "m8", "parse", "anthropic-messages" },
+        .response = response,
+        .seen = seen,
+    }, .{});
+    try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+    const agent = try std.fmt.allocPrint(a,
+        \\* :brain::/toy/test
+        \\
+        \\* :toolbox::shell
+        \\  > `/usr/bin/touch` `{s}`
+        \\
+        \\* :toolbox::shell
+        \\
+    , .{marker});
+    try put(try path(a, &.{ s.root, "project/mobs/demo/incomplete.md" }), agent);
+    const result = try s.run(&.{ "say", ":demo/incomplete", "please" });
+    try std.testing.expect(!result.ok);
+    try std.testing.expect(std.mem.indexOf(u8, result.err, "provider response interrupted or incomplete") != null);
+    try std.testing.expect(!exists(marker));
+    try std.testing.expectEqualStrings("x", try std.Io.Dir.cwd().readFileAlloc(io, seen, a, .limited(100)));
+    const saved = try s.run(&.{ "cat", ":demo/incomplete" });
+    try std.testing.expect(saved.ok);
+    try std.testing.expect(std.mem.indexOf(u8, saved.out, "closed assistant text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.out, "response stream ended before completion") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.out, "toolu_1") == null);
 }
 
 test "interrupted say prints its saved checkpoint without polluting answer payloads" {

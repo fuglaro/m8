@@ -423,11 +423,10 @@ fn signed(arena: Allocator, record: doc.Record) !?Thought {
         mark = value;
     };
     const cut = std.mem.indexOfScalar(u8, mark, ',') orelse return null;
-    return .{
-        .parts = &.{},
-        .id = std.mem.trim(u8, mark[0..cut], " \t"),
-        .encrypted = std.mem.trim(u8, mark[cut + 1 ..], " \t"),
-    };
+    const id = std.mem.trim(u8, mark[0..cut], " \t");
+    const encrypted = std.mem.trim(u8, mark[cut + 1 ..], " \t");
+    if (id.len == 0 or encrypted.len == 0) return null;
+    return .{ .id = id, .encrypted = encrypted };
 }
 
 /// A signed thought with the unsigned 💭 just before it gathered back in as
@@ -436,7 +435,7 @@ fn signed(arena: Allocator, record: doc.Record) !?Thought {
 fn owedTo(arena: Allocator, records: []const doc.Record, at: usize, thought: Thought) !Thought {
     var from = at;
     while (from > 0 and records[from - 1].sigil == .thought and
-        (try signed(arena, records[from - 1])) == null) from -= 1;
+        !std.mem.eql(u8, records[from - 1].value, api.signature_value)) from -= 1;
     if (from == at) return thought;
 
     var parts: std.ArrayList([]const u8) = .empty;
@@ -995,7 +994,7 @@ const Building = struct {
                 // The last part closes, and the 🔏 — known only now the item
                 // has ended — follows as a record of its own.
                 try b.nextPart(b.part + 1);
-                if (b.id.len > 0 or b.encrypted.len > 0)
+                if (std.mem.trim(u8, b.id, " \t").len > 0 and std.mem.trim(u8, b.encrypted, " \t").len > 0)
                     try b.sink.record(.thought, api.signature_value, try sealed(b.arena, b.id, b.encrypted));
             },
             .function_call => {
@@ -1206,6 +1205,30 @@ test "a thought goes out only when it is signed, with the id this api needs" {
     try testing.expectEqualStrings("summary_text", field(summary[0], "type").string);
     try testing.expectEqualStrings("hmm", field(summary[0], "text").string);
     try testing.expectEqualStrings("assistant", field(input[1], "role").string);
+}
+
+test "legacy incomplete reasoning signatures are not replayed or treated as summaries" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+
+    const records = [_]doc.Record{
+        .{ .sigil = .thought, .value = "unsigned summary" },
+        .{ .sigil = .thought, .value = api.signature_value, .content = "`rs_partial,`" },
+        .{ .sigil = .thought, .value = api.signature_value, .content = "`,OPAQUE`" },
+        .{ .sigil = .thought, .value = "signed summary" },
+        .{ .sigil = .thought, .value = api.signature_value, .content = "`rs_good,OPAQUE`" },
+        .{ .sigil = .user, .content = "hi" },
+    };
+    const v = try requestOf(arena, &records, .{ .model = "gpt-5.5" });
+    const input = field(v, "input").array.items;
+    try testing.expectEqual(@as(usize, 2), input.len);
+    try testing.expectEqualStrings("rs_good", field(input[0], "id").string);
+    try testing.expectEqualStrings("OPAQUE", field(input[0], "encrypted_content").string);
+    const summary = field(input[0], "summary").array.items;
+    try testing.expectEqual(@as(usize, 1), summary.len);
+    try testing.expectEqualStrings("signed summary", field(summary[0], "text").string);
+    try testing.expectEqualStrings("hi", field(input[1], "content").string);
 }
 
 test "a tool is flat here, where chat completions nests the same schema" {
@@ -1428,6 +1451,29 @@ test "each summary part is a 💭, and they go back as one item" {
         try testing.expect(std.mem.indexOf(u8, request,
             \\"summary":[{"type":"summary_text","text":"**Verifying**"},{"type":"summary_text","text":"**Refining**"}],"encrypted_content":"ENC"
         ) != null);
+    }
+}
+
+test "a finished reasoning item without both signature fields keeps only its summary" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const items = [_][]const u8{
+        \\{"type":"reasoning","id":"rs_partial","summary":[{"text":"thinking"}]}
+        ,
+        \\{"type":"reasoning","id":"rs_partial","summary":[{"text":"thinking"}],"encrypted_content":""}
+        ,
+        \\{"type":"reasoning","summary":[{"text":"thinking"}],"encrypted_content":"OPAQUE"}
+        ,
+    };
+    for (items) |item| {
+        const body = try std.mem.concat(arena, u8, &.{ "{\"output\":[", item, "]}" });
+        var r: std.Io.Reader = .fixed(body);
+        var collect: Collect = .{ .arena = arena };
+        _ = try parse(arena, testing.io, &r, collect.sink());
+        const records = collect.got.records.items;
+        try testing.expectEqual(@as(usize, 1), records.len);
+        try testing.expectEqualStrings("thinking", records[0].value);
     }
 }
 
@@ -1881,11 +1927,10 @@ test "interleaved items drain separately on EOF and response termination" {
             try testing.expectError(error.IncompleteResponse, parse(arena, testing.io, &r, collect.sink()));
         } else _ = try parse(arena, testing.io, &r, collect.sink());
         const records = collect.got.records.items;
-        // The interrupted reasoning item keeps its summary and opaque id.
+        // Keep the interrupted item's summary, but there is no signature to replay.
+        try testing.expectEqual(@as(usize, if (i >= 3) 3 else 2), records.len);
         try testing.expectEqualStrings("thinking", records[0].value);
-        try testing.expectEqualStrings(api.signature_value, records[1].value);
-        try testing.expectEqualStrings("answer", records[2].content.?);
-        try testing.expectEqual(@as(usize, if (i >= 3) 4 else 3), records.len);
+        try testing.expectEqualStrings("answer", records[1].content.?);
     }
 }
 

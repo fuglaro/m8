@@ -569,28 +569,40 @@ fn events(arena: Allocator, r: *std.Io.Reader, sink: api.Sink, first: []const u8
         if (std.mem.startsWith(u8, line, "data:")) {
             const payload = std.mem.trim(u8, line["data:".len..], " ");
             if (std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{})) |v| {
-                if (try event(&built, v)) break;
+                switch (try event(&built, v)) {
+                    .more => {},
+                    .done => return built.finish(),
+                    .failed => return .{},
+                    .interrupted => return built.interrupted(),
+                }
             } else |_| {}
         }
-        const raw = (try api.nextLine(arena, r)) orelse break;
+        const raw = (api.nextLine(arena, r) catch |err| switch (err) {
+            error.ReadFailed => return built.interrupted(),
+            else => return err,
+        }) orelse return built.interrupted();
         line = std.mem.trimEnd(u8, raw, "\r\n");
     }
-    return built.finish();
 }
 
-/// One event. True when the message is over.
-fn event(built: *Building, v: std.json.Value) !bool {
-    if (v != .object) return false;
-    const kind = str(v.object.get("type")) orelse return false;
+const Event = enum { more, done, failed, interrupted };
+
+fn event(built: *Building, v: std.json.Value) !Event {
+    if (v != .object) return .more;
+    const kind = str(v.object.get("type")) orelse return .more;
+    const index = v.object.get("index") orelse .null;
 
     if (std.mem.eql(u8, kind, "content_block_start")) {
-        const block = v.object.get("content_block") orelse return false;
-        if (block != .object) return false;
+        if (built.index != null or index != .integer) return .interrupted;
+        const block = v.object.get("content_block") orelse return .interrupted;
+        if (block != .object) return .interrupted;
+        built.index = index.integer;
         try built.start(block);
     } else if (std.mem.eql(u8, kind, "content_block_delta")) {
-        const d = v.object.get("delta") orelse return false;
-        if (d != .object) return false;
-        const which = str(d.object.get("type")) orelse return false;
+        if (index != .integer or built.index != index.integer) return .interrupted;
+        const d = v.object.get("delta") orelse return .interrupted;
+        if (d != .object) return .interrupted;
+        const which = str(d.object.get("type")) orelse return .interrupted;
         const carries = if (std.mem.eql(u8, which, "text_delta"))
             "text"
         else if (std.mem.eql(u8, which, "thinking_delta"))
@@ -600,27 +612,28 @@ fn event(built: *Building, v: std.json.Value) !bool {
         else if (std.mem.eql(u8, which, "input_json_delta"))
             "partial_json"
         else
-            return false;
+            return .more;
         if (str(d.object.get(carries))) |fragment| try built.delta(which, fragment);
     } else if (std.mem.eql(u8, kind, "content_block_stop")) {
+        if (index != .integer or built.index != index.integer) return .interrupted;
         try built.stop();
+        built.index = null;
     } else if (std.mem.eql(u8, kind, "message_delta")) {
-        const d = v.object.get("delta") orelse return false;
+        const d = v.object.get("delta") orelse return .more;
         if (d == .object) {
             if (str(d.object.get("stop_reason"))) |why| built.reason = why;
             built.category = categoryOf(d);
         }
     } else if (std.mem.eql(u8, kind, "message_stop")) {
-        return true;
+        return if (built.index == null) .done else .interrupted;
     } else if (std.mem.eql(u8, kind, "error")) {
-        // An overload or a bad request arrives here with a 200, so this is
-        // the only thing that would notice it. Saying nothing would record a
-        // turn in which the model simply said nothing.
-        if (built.kind != .none) try built.stop();
+        // An overload or a bad request can arrive here with a 200. Keep the
+        // provider's error, but do not commit an open block or return calls.
+        try built.discardOpen();
         try api.failed(built.arena, built.sink, v.object.get("error"));
-        return true;
+        return .failed;
     }
-    return false;
+    return .more;
 }
 
 /// One JSON object, from a provider that answered all at once.
@@ -682,6 +695,8 @@ const Building = struct {
     calls: std.ArrayList(api.Call) = .empty,
 
     kind: Kind = .none,
+    /// The open SSE block, even if its type is not one we render.
+    index: ?i64 = null,
     shown: bool = false,
     signature: std.ArrayList(u8) = .empty,
     id: []const u8 = "",
@@ -775,11 +790,26 @@ const Building = struct {
         b.shown = false;
     }
 
-    /// A stream that stopped without closing its block still gives up what it
-    /// had: a thought that was cut off is a thought that was cut off, and the
-    /// ledger says so rather than losing it.
+    /// Close the visible record without committing a signature or tool call.
+    fn discardOpen(b: *Building) !void {
+        if (b.shown) {
+            try b.sink.end();
+            try b.sink.record(.bot, api.partial_block_notice, "");
+        }
+        b.shown = false;
+        b.kind = .none;
+        b.index = null;
+    }
+
+    fn interrupted(b: *Building) !api.Reply {
+        const partial = b.shown;
+        try b.discardOpen();
+        if (!partial) try b.sink.record(.bot, "(response stream ended before completion)", "");
+        return error.IncompleteResponse;
+    }
+
     fn finish(b: *Building) !api.Reply {
-        if (b.kind != .none) try b.stop();
+        std.debug.assert(b.kind == .none and b.index == null);
         if (b.category.len > 0 and std.mem.eql(u8, b.reason, "refusal")) {
             // Which policy, in its own word, ahead of the reason's.
             const how = try std.fmt.allocPrint(b.arena, "declined by {s}", .{b.category});
@@ -1101,13 +1131,70 @@ test "a whole reply reads the same as a streamed one" {
     , reply.calls[0].arguments);
 }
 
+test "an interrupted thinking block is visible but not replayed" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const body =
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"complete"}}
+        \\data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"COMPLETE"}}
+        \\data: {"type":"content_block_stop","index":0}
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"partial"}}
+        \\data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"PARTIAL"}}
+        \\
+    ;
+    for ([_][]const u8{
+        "",
+        "data: {\"type\":\"message_stop\"}",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}",
+    }) |ending| {
+        var r: std.Io.Reader = .fixed(try std.mem.concat(arena, u8, &.{ body, ending }));
+        var collect: Collect = .{ .arena = arena };
+        try testing.expectError(error.IncompleteResponse, parse(arena, testing.io, &r, collect.sink()));
+        const records = collect.got.records.items;
+        try testing.expectEqual(@as(usize, 4), records.len);
+        try testing.expectEqualStrings("`COMPLETE`", records[1].content.?);
+        try testing.expectEqualStrings("partial", records[2].content.?);
+        try testing.expectEqualStrings(api.partial_block_notice, records[3].value);
+
+        var history: std.ArrayList(doc.Record) = .empty;
+        try history.appendSlice(arena, records);
+        try history.appendSlice(arena, &.{
+            .{ .sigil = .thought, .content = "later" },
+            .{ .sigil = .thought, .value = api.signature_value, .content = "`LATER`" },
+        });
+        const request = try encode(arena, history.items, .{ .model = "claude" });
+        try testing.expect(std.mem.indexOf(u8, request, "partial") == null);
+        try testing.expect(std.mem.indexOf(u8, request, "PARTIAL") == null);
+        try testing.expect(std.mem.indexOf(u8, request, "\"thinking\":\"later\",\"signature\":\"LATER\"") != null);
+    }
+}
+
+test "an incomplete stream does not return tool calls even if a block closed" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const body =
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"say","input":{}}}
+        \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+        \\
+    ;
+    for ([_][]const u8{ "", "data: {\"type\":\"content_block_stop\",\"index\":0}" }) |ending| {
+        var r: std.Io.Reader = .fixed(try std.mem.concat(arena, u8, &.{ body, ending }));
+        var collect: Collect = .{ .arena = arena };
+        try testing.expectError(error.IncompleteResponse, parse(arena, testing.io, &r, collect.sink()));
+        try testing.expectEqual(@as(usize, 1), collect.got.records.items.len);
+        try testing.expectEqualStrings("(response stream ended before completion)", collect.got.records.items[0].value);
+    }
+}
+
 test "a message cut off says so last, in this api's own word" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
 
-    // Cut off inside a tool call: the call is kept as the model wrote it,
-    // and run as asked — how it stopped is said, not acted on.
+    // A provider-reported token limit after an explicit block and message
+    // close is not a transport interruption.
     const body =
         \\event: content_block_start
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
