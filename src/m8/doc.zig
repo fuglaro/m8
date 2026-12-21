@@ -177,6 +177,18 @@ pub fn parseMode(arena: Allocator, src: []const u8, mode: Mode, diag: *Diagnosti
     return gather(arena, src, mode, diag);
 }
 
+pub const Located = struct { records: []Record, lines: []usize, mode: Mode };
+
+/// Parse and return the physical header line for each record. Packed Markdown
+/// records share their physical line number.
+pub fn parseLocated(arena: Allocator, src: []const u8, diag: *Diagnostic) ParseError!Located {
+    var p: Parser = .{ .arena = arena, .diag = diag };
+    var c: Collect = .{ .arena = arena, .locate = true };
+    try p.feed(src, &c);
+    try p.finish(&c);
+    return .{ .records = try c.records.toOwnedSlice(arena), .lines = try c.record_lines.toOwnedSlice(arena), .mode = p.mode orelse detect(src) orelse .md };
+}
+
 fn gather(arena: Allocator, src: []const u8, mode: ?Mode, diag: *Diagnostic) ParseError![]Record {
     var p: Parser = .{ .arena = arena, .mode = mode, .diag = diag };
     var c: Collect = .{ .arena = arena };
@@ -189,11 +201,18 @@ fn gather(arena: Allocator, src: []const u8, mode: ?Mode, diag: *Diagnostic) Par
 const Collect = struct {
     arena: Allocator,
     records: std.ArrayList(Record) = .empty,
+    record_lines: std.ArrayList(usize) = .empty,
+    locate: bool = false,
     content: std.ArrayList(u8) = .empty,
     lines: usize = 0,
 
     pub fn begin(c: *Collect, s: Sigil, value: []const u8) Allocator.Error!void {
+        try c.beginLocated(s, value, 0);
+    }
+
+    pub fn beginLocated(c: *Collect, s: Sigil, value: []const u8, line_number: usize) Allocator.Error!void {
         try c.records.append(c.arena, .{ .sigil = s, .value = try c.arena.dupe(u8, value) });
+        if (c.locate) try c.record_lines.append(c.arena, line_number);
         c.lines = 0;
     }
 
@@ -377,7 +396,10 @@ pub const Parser = struct {
                 return error.UnexpectedValue;
             }
             if (p.cur != null) try h.end();
-            try h.begin(m.sigil, value);
+            if (comptime @hasDecl(@TypeOf(h.*), "beginLocated"))
+                try h.beginLocated(m.sigil, value, line_no)
+            else
+                try h.begin(m.sigil, value);
             p.cur = m.sigil;
             p.open = true;
             return;
@@ -713,6 +735,16 @@ test "both spellings parse the same document" {
     const m8 = try parse(b.allocator(), "\u{2590} \u{1F9ED}:\n\u{2502} hi\n", &d2);
     try testing.expectEqual(md[0].sigil, m8[0].sigil);
     try testing.expectEqualStrings(md[0].content.?, m8[0].content.?);
+}
+
+test "parseLocated preserves physical header lines and mode" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const parsed = try parseLocated(a.allocator(), "\n* :brain::one\n\n* :compass::\n  > hi\n", &diag);
+    try testing.expectEqual(Mode.md, parsed.mode);
+    try testing.expectEqual(@as(usize, 2), parsed.lines[0]);
+    try testing.expectEqual(@as(usize, 4), parsed.lines[1]);
 }
 
 test "detect finds the spelling, or says it is not a document" {

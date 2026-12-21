@@ -23,6 +23,18 @@ pub const Error = error{ NoModel, NoProvider, InvalidM8Parameter };
 
 pub const LoadError = Error || ledger.ExpandError || shield.Error;
 
+/// Projection failures with ledger-record coordinates. The CLI can combine
+/// these coordinates with provenance without embedding provenance here.
+pub const Diagnostic = struct {
+    record_index: usize = 0,
+    previous_owner_index: ?usize = null,
+    detail: union(enum) {
+        none,
+        tool_name: []const u8,
+        bad_environment_name: struct { tool_name: []const u8, token: []const u8 },
+    } = .none,
+};
+
 /// m8-owned execution settings carried beside a model's api parameters.
 pub const M8Params = struct {
     parallel_wait: ?u64 = null,
@@ -82,6 +94,50 @@ pub fn load(
 /// error here: a ledger arriving on stdin may be handed one on the command
 /// line instead, and only the caller knows whether that happened.
 pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definition {
+    var diagnostic: Diagnostic = .{};
+    return projectWithDiagnostic(arena, records, &diagnostic);
+}
+
+pub fn projectLocated(arena: Allocator, input: ledger.Ledger, w: *std.Io.Writer, label: []const u8) !Definition {
+    var diagnostic: Diagnostic = .{};
+    return projectWithDiagnostic(arena, input.records, &diagnostic) catch |err| {
+        if (diagnostic.detail == .none) return err;
+        try w.print("{s}: ", .{label});
+        try writeOrigin(w, input, diagnostic.record_index);
+        switch (diagnostic.detail) {
+            .tool_name => |name| try w.print(": conflicting definition for tool '{s}'\n", .{name}),
+            .bad_environment_name => |bad| try w.print(": tool '{s}': invalid environment name '{s}'\n", .{ bad.tool_name, bad.token }),
+            .none => unreachable,
+        }
+        try writeIncludes(w, input, diagnostic.record_index);
+        if (diagnostic.previous_owner_index) |index| {
+            try w.writeAll("  previous definition: ");
+            try writeOrigin(w, input, index);
+            try w.writeByte('\n');
+            try writeIncludes(w, input, index);
+        }
+        return error.Said;
+    };
+}
+
+fn writeOrigin(w: *std.Io.Writer, input: ledger.Ledger, index: usize) !void {
+    if (input.provenance.len == 0) return w.print("record {d}", .{index + 1});
+    const origin = input.provenance[index];
+    try ledger.writeLocation(w, if (origin.path.len > 0) origin.path else origin.name, origin.line);
+}
+
+fn writeIncludes(w: *std.Io.Writer, input: ledger.Ledger, index: usize) !void {
+    if (input.provenance.len == 0) return;
+    var via = input.provenance[index].via;
+    while (via) |edge| : (via = edge.parent) {
+        try w.writeAll("  included from ");
+        try ledger.writeLocation(w, edge.source, edge.line);
+        try w.writeByte('\n');
+    }
+}
+
+pub fn projectWithDiagnostic(arena: Allocator, records: []const doc.Record, diagnostic: *Diagnostic) LoadError!Definition {
+    diagnostic.* = .{};
     var def: Definition = .{};
     var tools: std.ArrayList(toolbox.Tool) = .empty;
     var allowed: std.ArrayList([]const u8) = .empty;
@@ -89,8 +145,11 @@ pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definiti
     var tool_vars: std.ArrayList(ToolVar) = .empty;
     // Top-level activations scope forward over command-bearing toolbox records.
     var active: std.ArrayList(shield.Activation) = .empty;
+    // Kept index-aligned with `tools`: description-only entries have no
+    // executable/schema owner until their first command-bearing definition.
+    var owner_indices: std.ArrayList(?usize) = .empty;
 
-    for (records) |r| switch (r.sigil) {
+    for (records, 0..) |r, record_index| switch (r.sigil) {
         // Every 🧠 that named an agent was replaced by what it named, so
         // whatever is left is in the model form. The last model wins, as an
         // agent names its own model after one it includes.
@@ -128,7 +187,17 @@ pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definiti
         // definition configuration; a bare blockless header offers it. The
         // three forms stay separate, while all carry the same tool name.
         .tool => {
-            var parsed = try toolbox.parse(arena, .md, r.value, r.content orelse "");
+            var tool_diagnostic: toolbox.Diagnostic = .{};
+            var parsed = toolbox.parseWithDiagnostic(arena, .md, r.value, r.content orelse "", &tool_diagnostic) catch |err| {
+                if (err == toolbox.Error.BadEnvironmentName) {
+                    diagnostic.record_index = record_index;
+                    diagnostic.detail = .{ .bad_environment_name = .{
+                        .tool_name = tool_diagnostic.tool_name,
+                        .token = tool_diagnostic.bad_environment_name orelse "",
+                    } };
+                }
+                return err;
+            };
             if (r.content != null) {
                 if (parsed.env_var.len > 0) return toolbox.Error.VariableOnDefinition;
                 if (parsed.command != .none and active.items.len > 0) {
@@ -137,13 +206,26 @@ pub fn project(arena: Allocator, records: []const doc.Record) LoadError!Definiti
                     try shields.appendSlice(arena, parsed.shields);
                     parsed.shields = shields.items;
                 }
-                var merged = false;
-                for (tools.items) |*old| if (std.mem.eql(u8, old.name, parsed.name)) {
-                    try mergeTool(arena, old, parsed);
-                    merged = true;
+                var tool_index: ?usize = null;
+                for (tools.items, 0..) |*old, i| if (std.mem.eql(u8, old.name, parsed.name)) {
+                    tool_index = i;
+                    const previous_owner = owner_indices.items[i];
+                    const establishes_owner = old.command == .none and parsed.command != .none;
+                    mergeTool(arena, old, parsed) catch |err| {
+                        if (err == toolbox.Error.ConflictingDefinition) {
+                            diagnostic.record_index = record_index;
+                            diagnostic.previous_owner_index = previous_owner;
+                            diagnostic.detail = .{ .tool_name = parsed.name };
+                        }
+                        return err;
+                    };
+                    if (establishes_owner) owner_indices.items[i] = record_index;
                     break;
                 };
-                if (!merged) try tools.append(arena, parsed);
+                if (tool_index == null) {
+                    try tools.append(arena, parsed);
+                    try owner_indices.append(arena, if (parsed.command != .none) record_index else null);
+                }
             } else if (parsed.env_var.len > 0) {
                 try tool_vars.append(arena, .{ .name = parsed.name, .value = .{
                     .key = parsed.env_var,
@@ -453,6 +535,49 @@ test "shields accumulate over the lineage, so including cannot widen" {
     // Activation order is wrapping order, and the outer one is further out.
     try testing.expectEqualStrings("no-edit-git", d.active[0].name);
     try testing.expectEqualStrings("airgap", d.active[1].name);
+}
+
+test "projection diagnostics report executable ownership and bad environment details" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var parse_diag: doc.Diagnostic = .{};
+    const conflict = try doc.parse(arena,
+        \\* :toolbox::runner
+        \\  > `echo` `one`
+        \\
+        \\* :toolbox::runner
+        \\  > `echo` `two`
+    , &parse_diag);
+    var diagnostic: Diagnostic = .{};
+    try testing.expectError(toolbox.Error.ConflictingDefinition, projectWithDiagnostic(arena, conflict, &diagnostic));
+    try testing.expectEqual(@as(usize, 1), diagnostic.record_index);
+    try testing.expectEqual(@as(?usize, 0), diagnostic.previous_owner_index);
+    try testing.expectEqualStrings("runner", diagnostic.detail.tool_name);
+
+    // A descriptive record creates the tool entry, not the executable owner.
+    const delayed_owner = try doc.parse(arena,
+        \\* :toolbox::runner
+        \\  > > Descriptive only.
+        \\
+        \\* :toolbox::runner
+        \\  > `echo` `one`
+        \\
+        \\* :toolbox::runner
+        \\  > `echo` `two`
+    , &parse_diag);
+    diagnostic = .{};
+    try testing.expectError(toolbox.Error.ConflictingDefinition, projectWithDiagnostic(arena, delayed_owner, &diagnostic));
+    try testing.expectEqual(@as(usize, 2), diagnostic.record_index);
+    try testing.expectEqual(@as(?usize, 1), diagnostic.previous_owner_index);
+    try testing.expectEqualStrings("runner", diagnostic.detail.tool_name);
+
+    const bad_env = try doc.parse(arena, "* :toolbox::runner BAD-NAME value\n", &parse_diag);
+    diagnostic = .{};
+    try testing.expectError(toolbox.Error.BadEnvironmentName, projectWithDiagnostic(arena, bad_env, &diagnostic));
+    try testing.expectEqual(@as(usize, 0), diagnostic.record_index);
+    try testing.expectEqualStrings("runner", diagnostic.detail.bad_environment_name.tool_name);
+    try testing.expectEqualStrings("BAD-NAME", diagnostic.detail.bad_environment_name.token);
 }
 
 test "a conflicting tool command definition is an error" {

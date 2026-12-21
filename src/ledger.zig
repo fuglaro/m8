@@ -56,8 +56,47 @@ pub const Error = error{
 
 pub const ExpandError = Error || session.ReadError || toolbox.Error || std.Io.Writer.Error || config.DefinitionError;
 
+pub const Include = struct { source: []const u8, line: usize, parent: ?*const Include = null };
+pub const RecordOrigin = struct { name: []const u8 = "", path: []const u8 = "", line: usize = 0, via: ?*const Include = null };
+
+/// Best-effort explanation for an expansion failure. `chain` is the active
+/// inclusion path; `edge` is the spelling on the failing record.
+pub const Diagnostic = struct {
+    edge: []const u8 = "",
+    target: []const u8 = "",
+    chain: []const []const u8 = &.{},
+    path: []const u8 = "",
+    line: usize = 0,
+    detail: []const u8 = "",
+
+    pub fn report(d: Diagnostic, w: *std.Io.Writer, label: []const u8, cause: anyerror) anyerror {
+        if (d.detail.len == 0) return cause;
+        try w.print("{s}: ", .{label});
+        try writeLocation(w, d.path, d.line);
+        try w.print(": {s}", .{d.detail});
+        if (d.edge.len > 0) try w.print(" (reference '{s}')", .{d.edge});
+        try w.writeByte('\n');
+        if (d.chain.len > 1) {
+            try w.writeAll("  include chain: ");
+            for (d.chain, 0..) |name, i| {
+                if (i != 0) try w.writeAll(" -> ");
+                try w.writeAll(name);
+            }
+            try w.writeByte('\n');
+        }
+        return error.Said;
+    }
+};
+
+pub fn writeLocation(w: *std.Io.Writer, source_name: []const u8, line: usize) std.Io.Writer.Error!void {
+    try w.writeAll(if (source_name.len > 0) source_name else "stdin");
+    if (line != 0) try w.print(":{d}", .{line});
+}
+
 pub const Ledger = struct {
     records: []const doc.Record = &.{},
+    /// Parallel to records on diagnosed expansion paths.
+    provenance: []const RecordOrigin = &.{},
     /// The agent this is really with: the first authored name met on the way,
     /// skipping the turns and chats m8 generated. Not a record — it is
     /// something the walk knew that the flattened order cannot say, and it is
@@ -147,6 +186,9 @@ const Frame = struct {
     /// records handed straight in: they were never a document, so nothing can
     /// name them again and they are nobody's origin.
     name: []const u8 = "",
+    path: []const u8 = "",
+    lines: []const usize = &.{},
+    via: ?*const Include = null,
     /// The first origin anything under it settled on.
     origin: []const u8 = "",
     /// Config root that supplied an authored definition, if any.
@@ -168,6 +210,10 @@ const Frame = struct {
 /// nearest-project order. These are ordinary m8 documents, not a separate
 /// policy language. Missing files contribute nothing.
 pub fn inheritedInit(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandError![]const doc.Record {
+    return (try inheritedInitImpl(arena, io, dirs, null)).records;
+}
+
+fn inheritedInitImpl(arena: Allocator, io: std.Io, dirs: config.Dirs, diagnostic: ?*Diagnostic) ExpandError!Ledger {
     var roots: std.ArrayList([]const u8) = .empty;
     // The selected roots are nearest-project, user, system. Reorder explicitly
     // here: inherited definitions are deliberately prefixed system-first.
@@ -181,18 +227,29 @@ pub fn inheritedInit(arena: Allocator, io: std.Io, dirs: config.Dirs) ExpandErro
     }
 
     var out: std.ArrayList(doc.Record) = .empty;
+    var origins: std.ArrayList(RecordOrigin) = .empty;
     for (roots.items) |root| {
         const path = try std.fs.path.join(arena, &.{ root, "core", "init.md" });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        var diag: doc.Diagnostic = .{};
-        const parsed = try doc.parse(arena, bytes, &diag);
-        const expanded = try expandRecords(arena, io, dirs, parsed, doc.detect(bytes) orelse .md);
-        try out.appendSlice(arena, expanded.records);
+        var parse_diag: doc.Diagnostic = .{};
+        const expanded = if (diagnostic) |info| blk: {
+            const located = doc.parseLocated(arena, bytes, &parse_diag) catch |err| {
+                info.* = .{ .path = path, .line = parse_diag.line, .detail = parse_diag.detail };
+                return err;
+            };
+            break :blk expandLocated(arena, io, dirs, located, .{}, info, path);
+        } else blk: {
+            const parsed = try doc.parse(arena, bytes, &parse_diag);
+            break :blk expandRecords(arena, io, dirs, parsed, doc.detect(bytes) orelse .md);
+        };
+        const result = try expanded;
+        try out.appendSlice(arena, result.records);
+        try origins.appendSlice(arena, result.provenance);
     }
-    return out.items;
+    return .{ .records = out.items, .provenance = origins.items };
 }
 
 /// Prefix inherited init records once. Only an exact opening sequence counts;
@@ -206,15 +263,34 @@ pub fn withInheritedInit(
     return prefixOnce(arena, try inheritedInit(arena, io, dirs), records);
 }
 
-fn prefixOnce(arena: Allocator, prefix: []const doc.Record, records: []const doc.Record) Allocator.Error![]const doc.Record {
-    if (records.len >= prefix.len) {
-        for (prefix, records[0..prefix.len]) |a, b| {
-            if (a.sigil != b.sigil or !std.mem.eql(u8, a.value, b.value)) break;
-            if (a.content) |content| {
-                if (!std.mem.eql(u8, content, b.content orelse break)) break;
-            } else if (b.content != null) break;
-        } else return records;
+pub fn withInheritedInitDiagnosed(
+    arena: Allocator,
+    io: std.Io,
+    dirs: config.Dirs,
+    input: Ledger,
+    diagnostic: *Diagnostic,
+) ExpandError!Ledger {
+    diagnostic.* = .{};
+    const inherited = try inheritedInitImpl(arena, io, dirs, diagnostic);
+    if (isPrefix(inherited.records, input.records)) return input;
+    const records = try std.mem.concat(arena, doc.Record, &.{ inherited.records, input.records });
+    const provenance = try std.mem.concat(arena, RecordOrigin, &.{ inherited.provenance, input.provenance });
+    return .{ .records = records, .provenance = provenance, .origin = input.origin };
+}
+
+fn isPrefix(prefix: []const doc.Record, records: []const doc.Record) bool {
+    if (records.len < prefix.len) return false;
+    for (prefix, records[0..prefix.len]) |a, b| {
+        if (a.sigil != b.sigil or !std.mem.eql(u8, a.value, b.value)) return false;
+        if (a.content) |content| {
+            if (!std.mem.eql(u8, content, b.content orelse return false)) return false;
+        } else if (b.content != null) return false;
     }
+    return true;
+}
+
+fn prefixOnce(arena: Allocator, prefix: []const doc.Record, records: []const doc.Record) Allocator.Error![]const doc.Record {
+    if (isPrefix(prefix, records)) return records;
     return std.mem.concat(arena, doc.Record, &.{ prefix, records });
 }
 
@@ -234,12 +310,13 @@ pub fn expand(
     const body = (try Split.of(parsed)).body;
     return walk(arena, io, scoped, .{
         .records = body,
+        .path = "",
         .starts_document = body.len == parsed.len,
         .mode = doc.detect(src) orelse .md,
         .name = name,
         .source_root = if (definition) |d| d.root else "",
         .state_context = session.isGenerated(name) or session.isChat(name),
-    }, .{});
+    }, .{}, null);
 }
 
 /// Expand the 🧠 references inside records that are already in hand.
@@ -273,6 +350,43 @@ pub const Breaks = struct {
     }
 };
 
+/// Parse input once and retain physical record header lines for diagnosed expansion.
+pub fn parseInput(arena: Allocator, src: []const u8, diagnostic: *Diagnostic) ExpandError!doc.Located {
+    diagnostic.* = .{};
+    var parse_diag: doc.Diagnostic = .{};
+    return doc.parseLocated(arena, src, &parse_diag) catch |err| {
+        diagnostic.line = parse_diag.line;
+        diagnostic.detail = parse_diag.detail;
+        return err;
+    };
+}
+
+/// Expand already-parsed input. Keeping parsing separate lets converse retain
+/// the same source locations it parsed while applying breaks.
+pub fn expandInput(
+    arena: Allocator,
+    io: std.Io,
+    dirs: config.Dirs,
+    located: doc.Located,
+    breaks: Breaks,
+    diagnostic: *Diagnostic,
+) ExpandError!Ledger {
+    diagnostic.* = .{};
+    return expandLocated(arena, io, dirs, located, breaks, diagnostic, "");
+}
+
+fn expandLocated(arena: Allocator, io: std.Io, dirs: config.Dirs, located: doc.Located, breaks: Breaks, diagnostic: *Diagnostic, path: []const u8) ExpandError!Ledger {
+    const records = located.records;
+    const body = (try Split.of(records)).body;
+    return walk(arena, io, dirs, .{
+        .records = body,
+        .lines = located.lines[records.len - body.len ..],
+        .path = path,
+        .starts_document = body.len == records.len,
+        .mode = located.mode,
+    }, breaks, diagnostic);
+}
+
 /// `expandRecords`, stopping at whatever `breaks` names.
 pub fn expandUntil(
     arena: Allocator,
@@ -287,7 +401,7 @@ pub fn expandUntil(
         .records = body,
         .starts_document = body.len == records.len,
         .mode = mode,
-    }, breaks);
+    }, breaks, null);
 }
 
 /// Read a document and everything it names, in order.
@@ -307,9 +421,11 @@ fn walk(
     dirs: config.Dirs,
     root: Frame,
     breaks: Breaks,
+    diagnostic: ?*Diagnostic,
 ) ExpandError!Ledger {
     var scoped = dirs;
     var out: std.ArrayList(doc.Record) = .empty;
+    var provenance: std.ArrayList(RecordOrigin) = .empty;
     var stack: std.ArrayList(Frame) = .empty;
     // One path map per document half. Keys include the physical source root,
     // so same-name overlay layers can wrap without making cycle checks linear.
@@ -354,7 +470,7 @@ fn walk(
         // ledger (for example, when a streamed run is tagged). They are
         // historical markers, never instructions to a later read.
         if (context_directive.isDirective(r)) {
-            try out.append(arena, try canonical(arena, top.mode, r));
+            try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
             continue;
         }
         if (r.sigil == .agent and r.content == null and
@@ -372,7 +488,7 @@ fn walk(
             if (scoped.mob) |scope| {
                 if (!std.mem.eql(u8, scope, config.mobName(r.value).?)) return Error.CrossMobReference;
             }
-            try out.append(arena, try canonical(arena, top.mode, r));
+            try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
             continue;
         }
 
@@ -391,17 +507,24 @@ fn walk(
             const target = if (r.sigil == .agent) reference.name else r.value;
             const state_target = session.isGenerated(target) or session.isChat(target);
             if (state_target or top.state_context or (scoped.mob == null and config.authored(target))) {
-                scoped = try config.pin(arena, io, scoped, target);
+                scoped = config.pin(arena, io, scoped, target) catch |err| {
+                    if (diagnostic) |info| try setDiagnostic(arena, info, stack.items, r.value, target, switch (err) {
+                        error.UnknownAgent => "target not found",
+                        error.CrossMobReference => "reference crosses the active mob",
+                        else => @errorName(err),
+                    }, "");
+                    return err;
+                };
             }
         }
         const want: Part = switch (r.sigil) {
             .agent => if (model.is(r.value) or breaks.at(reference.name)) {
-                try out.append(arena, try canonical(arena, top.mode, r));
+                try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
                 continue;
             } else .body,
             .skill => .top,
             else => {
-                try out.append(arena, try canonical(arena, top.mode, r));
+                try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
                 continue;
             },
         };
@@ -412,21 +535,52 @@ fn walk(
             try config.definition(arena, io, scoped, target, if (direct_self) top.source_root else null)
         else
             null;
-        const src = if (definition) |d| d.bytes else if (config.authored(target))
-            return Error.UnknownAgent
-        else
-            (try source(arena, io, scoped, target)) orelse return Error.UnknownAgent;
+        const src = if (definition) |d| d.bytes else if (config.authored(target)) {
+            if (diagnostic) |info| try setDiagnostic(arena, info, stack.items, r.value, target, "target not found", "");
+            return Error.UnknownAgent;
+        } else (try source(arena, io, scoped, target)) orelse {
+            if (diagnostic) |info| try setDiagnostic(arena, info, stack.items, r.value, target, "target not found", "");
+            return Error.UnknownAgent;
+        };
         const next_root = if (definition) |d| d.root else "";
 
         const identity = try pathKey(arena, target, next_root);
-        if (paths[@backingInt(want)].contains(identity)) return if (session.isGenerated(target)) Error.LineageLoops else Error.IncludeLoops;
+        if (paths[@backingInt(want)].contains(identity)) {
+            if (diagnostic) |info| try setDiagnostic(arena, info, stack.items, r.value, target, "reference closes a cycle", "");
+            return if (session.isGenerated(target)) Error.LineageLoops else Error.IncludeLoops;
+        }
         var diag: doc.Diagnostic = .{};
-        const parsed = try doc.parse(arena, src, &diag);
-        const half = (try Split.of(parsed)).half(want);
+        const located: doc.Located = if (diagnostic != null) blk: {
+            const parsed_located = doc.parseLocated(arena, src, &diag) catch |err| {
+                if (diagnostic) |info| {
+                    try setDiagnostic(arena, info, stack.items, r.value, target, diag.detail, if (definition != null) try recordPath(arena, definition, target) else target);
+                    info.line = diag.line;
+                }
+                return err;
+            };
+            break :blk parsed_located;
+        } else blk: {
+            const parsed_records = try doc.parse(arena, src, &diag);
+            break :blk .{ .records = parsed_records, .lines = &.{}, .mode = doc.detect(src) orelse .md };
+        };
+        const parsed = located.records;
+        const split = try Split.of(parsed);
+        const half = split.half(want);
+        const half_start = if (want == .top and half.len > 0) @as(usize, 1) else parsed.len - half.len;
+        const parent = top.*;
+        const edge_line = if (parent.at > 0 and parent.at - 1 < parent.lines.len) parent.lines[parent.at - 1] else 0;
+        const via: ?*const Include = if (diagnostic != null) blk: {
+            const node = try arena.create(Include);
+            node.* = .{ .source = if (parent.path.len > 0) parent.path else parent.name, .line = edge_line, .parent = parent.via };
+            break :blk node;
+        } else null;
         const next: Frame = .{
             .records = half,
+            .lines = if (diagnostic != null) located.lines[half_start .. half_start + half.len] else &.{},
+            .path = if (diagnostic != null) try recordPath(arena, definition, target) else "",
+            .via = via,
             .starts_document = half.len == parsed.len,
-            .mode = doc.detect(src) orelse .md,
+            .mode = located.mode,
             .name = target,
             .part = want,
             .source_root = next_root,
@@ -441,7 +595,55 @@ fn walk(
         try stack.append(arena, next);
     }
 
-    return .{ .records = out.items, .origin = origin };
+    return .{ .records = out.items, .provenance = provenance.items, .origin = origin };
+}
+
+fn recordPath(arena: Allocator, definition: ?config.Definition, name: []const u8) ![]const u8 {
+    if (definition) |d| return std.fs.path.join(arena, &.{ d.root, try config.nameFile(arena, name) });
+    return "";
+}
+
+fn appendExpanded(
+    arena: Allocator,
+    records: *std.ArrayList(doc.Record),
+    origins: *std.ArrayList(RecordOrigin),
+    record: doc.Record,
+    frame: Frame,
+    enabled: bool,
+) Allocator.Error!void {
+    try records.append(arena, record);
+    if (!enabled) return;
+    const index = frame.at - 1;
+    try origins.append(arena, .{
+        .name = frame.name,
+        .path = frame.path,
+        .line = if (index < frame.lines.len) frame.lines[index] else 0,
+        .via = frame.via,
+    });
+}
+
+fn setDiagnostic(
+    arena: Allocator,
+    info: *Diagnostic,
+    stack: []const Frame,
+    edge: []const u8,
+    target: []const u8,
+    detail: []const u8,
+    path: []const u8,
+) Allocator.Error!void {
+    var chain: std.ArrayList([]const u8) = .empty;
+    for (stack) |frame| if (frame.name.len > 0) try chain.append(arena, frame.name);
+    if (target.len > 0) try chain.append(arena, target);
+    const referring = if (stack.len > 0) stack[stack.len - 1] else null;
+    const line = if (referring) |frame| if (frame.at > 0 and frame.at - 1 < frame.lines.len) frame.lines[frame.at - 1] else 0 else 0;
+    info.* = .{
+        .edge = edge,
+        .target = target,
+        .chain = try chain.toOwnedSlice(arena),
+        .path = if (path.len > 0) path else if (referring) |frame| (if (frame.path.len > 0) frame.path else frame.name) else "",
+        .line = line,
+        .detail = detail,
+    };
 }
 
 const AgentReference = struct {
@@ -1607,7 +1809,11 @@ test "inherited init fails when a document include is missing" {
     try std.Io.Dir.cwd().createDirPath(f.io, std.fs.path.dirname(init).?);
     try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = init, .data = "* :brain::missing/agent\n" });
     const dirs = config.Dirs{ .system_root = system };
-    try testing.expectError(Error.UnknownAgent, inheritedInit(arena, f.io, dirs));
+    var diagnostic: Diagnostic = .{};
+    try testing.expectError(Error.UnknownAgent, withInheritedInitDiagnosed(arena, f.io, dirs, .{}, &diagnostic));
+    try testing.expectEqualStrings(init, diagnostic.path);
+    try testing.expectEqual(@as(usize, 1), diagnostic.line);
+    try testing.expectEqualStrings("missing/agent", diagnostic.target);
 }
 test "inherited prefix is added once and only an exact opening match counts" {
     const t = std.testing;

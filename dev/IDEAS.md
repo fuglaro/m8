@@ -15,17 +15,14 @@
     is suspect unless it removes a real conceptual boundary—not merely several nearby lines.
     Tests should not push complexity into the code - but they may hold the complexity.
 
+* Benchmarks.
+
 
 ## Framework
 
 ### Tools
 
-* MAYBE: MCP - generic runner tool; output schemas.
-  * How would it apply without? 🧰 rendered from a server, per the README?
-  * Generic MCP wrapper launcher/runner tool (one for local one for remote).
-  * Test with Blender. Test with web service.
-  * See MCP_RESEARCH.md
-* Options on build for each MCP type - MCP might NOT stand the test of time for a few reasons.
+* MCP - Test with Blender. Test with web service.
 
 ## Commands and UX
 
@@ -35,9 +32,6 @@
 * List agents.
   * Listing agents and mobs - or just `ls`?
   * Separate out where skills are stored to distinguishable when listing.
-* Errors that say where.
-  * path, record, line, value, include lineage
-  * `m8: BadEnvironmentName` alone costs a hunt.
 
 ### Media Extras
 

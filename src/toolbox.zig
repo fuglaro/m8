@@ -77,6 +77,12 @@ pub const Command = union(enum) {
     block: shield.Fence,
 };
 
+/// Targeted parse detail for callers that attach record provenance.
+pub const Diagnostic = struct {
+    tool_name: []const u8 = "",
+    bad_environment_name: ?[]const u8 = null,
+};
+
 pub const Tool = struct {
     name: []const u8,
     description: []const u8 = "",
@@ -179,15 +185,25 @@ fn property(arena: Allocator, rest: []const u8) !Property {
 
 /// Parse the content of a 🧰 whose value is `NAME` or `NAME VAR value...`.
 pub fn parse(arena: Allocator, mode: Mode, header: []const u8, content: []const u8) !Tool {
+    var diagnostic: Diagnostic = .{};
+    return parseWithDiagnostic(arena, mode, header, content, &diagnostic);
+}
+
+pub fn parseWithDiagnostic(arena: Allocator, mode: Mode, header: []const u8, content: []const u8, diagnostic: *Diagnostic) !Tool {
+    diagnostic.* = .{};
     // The spaces after the name carry a variable and what to append to it.
     var rest = std.mem.tokenizeAny(u8, header, " \t");
     const name = rest.next() orelse "";
+    diagnostic.tool_name = name;
 
     const raw_env_var = rest.next() orelse "";
     const env_var = if (raw_env_var.len == 0)
         ""
     else
-        (try envName(arena, raw_env_var)) orelse return Error.BadEnvironmentName;
+        (try envName(arena, raw_env_var)) orelse {
+            diagnostic.bad_environment_name = raw_env_var;
+            return Error.BadEnvironmentName;
+        };
     var env_values: std.ArrayList([]const u8) = .empty;
     while (rest.next()) |v| try env_values.append(arena, v);
     const quote = doc.quote(mode);

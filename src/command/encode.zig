@@ -54,32 +54,26 @@ fn run(ctx: Ctx) !u8 {
     };
 
     const arena = ctx.arena;
-    var diag: doc.Diagnostic = .{};
-    const given = try doc.parse(arena, ctx.in, &diag);
-
+    var diagnostic: ledger.Diagnostic = .{};
+    const given = ledger.parseInput(arena, ctx.in, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8 encode", err);
     const dirs = try config.discover(arena, ctx.io, ctx.env);
-    const expanded = try ledger.expandUntil(
-        arena,
-        ctx.io,
-        dirs,
-        given,
-        doc.detect(ctx.in) orelse .md,
-        .{ .names = breaks.items },
-    );
-
-    const records = try ledger.withInheritedInit(arena, ctx.io, dirs, expanded.records);
+    const expanded = ledger.expandInput(arena, ctx.io, dirs, given, .{ .names = breaks.items }, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8 encode", err);
+    const input = ledger.withInheritedInitDiagnosed(arena, ctx.io, dirs, expanded, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8 encode", err);
 
     const env = try api.childEnvironment(arena, ctx, &.{});
-    const handed = try link.handOver(arena, ctx.io, dirs, env, records);
-    try ctx.out.writeAll(try c.encode(arena, handed, try target(ctx, records)));
+    const handed = try link.handOver(arena, ctx.io, dirs, env, input.records);
+    try ctx.out.writeAll(try c.encode(arena, handed, try target(ctx, input)));
     return 0;
 }
 
 /// Provider defaults and model parameters are translated only when the
 /// selected provider declares a `param_keys` table. Without one, legacy
 /// pass-through behavior is retained.
-fn target(ctx: Ctx, records: []const doc.Record) !codec.Target {
-    const def = try agent.project(ctx.arena, records);
+fn target(ctx: Ctx, input: ledger.Ledger) !codec.Target {
+    const def = try agent.projectLocated(ctx.arena, input, ctx.err, "m8 encode");
     var source: std.ArrayList(model.Param) = .empty;
     const matching_provider = def.provider.len > 0 and
         std.mem.eql(u8, ctx.env.get("M8_PROVIDER_NAME") orelse "", def.provider);
@@ -197,7 +191,7 @@ test "provider param env defaults preserve names and explicit values override" {
     const ctx = invocation.ctx(&.{}, null);
     var diag: doc.Diagnostic = .{};
     const records = try doc.parse(ctx.arena, "* :brain::/local/tiny,m8(parallelwait):10,m8(parallelthreads):3,temperature:0.2,x-y_A:null,max_tokens:10\n", &diag);
-    const params = (try target(ctx, records)).params;
+    const params = (try target(ctx, .{ .records = records })).params;
     try std.testing.expectEqual(@as(usize, 2), params.len);
     try std.testing.expectEqualStrings("temperature", params[0].key);
     try std.testing.expectEqualStrings("0.2", params[0].value);
@@ -213,9 +207,9 @@ test "provider param defaults require matching selection" {
     const ctx = invocation.ctx(&.{}, null);
     var diag: doc.Diagnostic = .{};
     const records = try doc.parse(ctx.arena, "* :brain::/local/tiny\n", &diag);
-    try std.testing.expectEqual(@as(usize, 0), (try target(ctx, records)).params.len);
+    try std.testing.expectEqual(@as(usize, 0), (try target(ctx, .{ .records = records })).params.len);
     try invocation.env.put("M8_PROVIDER_NAME", "elsewhere");
-    try std.testing.expectEqual(@as(usize, 0), (try target(ctx, records)).params.len);
+    try std.testing.expectEqual(@as(usize, 0), (try target(ctx, .{ .records = records })).params.len);
 }
 
 test "provider config defaults reach request fields verbatim" {
@@ -233,7 +227,7 @@ test "provider config defaults reach request fields verbatim" {
     const ctx = invocation.ctx(&.{}, null);
     var diag: doc.Diagnostic = .{};
     const records = try doc.parse(ctx.arena, "* :brain::/local/tiny\n", &diag);
-    const params = (try target(ctx, records)).params;
+    const params = (try target(ctx, .{ .records = records })).params;
     const body = try responses.encode(arena, &.{}, .{ .model = "mock", .params = params });
     const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     try std.testing.expect(!request.object.get("store").?.bool);
@@ -253,7 +247,7 @@ test "provider parameter paths and enum values translate into nested request fie
     const ctx = invocation.ctx(&.{}, null);
     var diag: doc.Diagnostic = .{};
     const records = try doc.parse(ctx.arena, "* :brain::/test-provider/model,reasoning_effort:high,trace:{\"enabled\":true}\\n", &diag);
-    const params = (try target(ctx, records)).params;
+    const params = (try target(ctx, .{ .records = records })).params;
     try std.testing.expectEqual(@as(usize, 2), params.len);
     try std.testing.expectEqualStrings("reasoning", params[0].key);
     try std.testing.expectEqual(@as(usize, 2), params[0].path.len);
@@ -302,4 +296,44 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\
     );
     try codec.list(w);
+}
+
+test "encode locates nested include errors and both tool owners" {
+    const testing = std.testing;
+    const Invocation = @import("../command_input_test.zig").Invocation;
+    var invocation = try Invocation.init();
+    defer invocation.deinit();
+    var ctx = invocation.ctx(&.{"m8"}, null);
+    const root = try @import("../testing/test_tmp.zig").make(ctx.arena, ctx.io, "m8-encode-diagnostic");
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(ctx.io, root) catch {};
+    try invocation.env.put("M8_CALL_ID", "fixture");
+    try invocation.env.put(config.dirs_var, root);
+    const outer = try std.fs.path.join(ctx.arena, &.{ root, try config.nameFile(ctx.arena, "demo/outer") });
+    const inner = try std.fs.path.join(ctx.arena, &.{ root, try config.nameFile(ctx.arena, "demo/inner") });
+    try cwd.createDirPath(ctx.io, std.fs.path.dirname(outer).?);
+    try cwd.createDirPath(ctx.io, std.fs.path.dirname(inner).?);
+    try cwd.writeFile(ctx.io, .{ .sub_path = outer, .data = "\n* :brain::demo/inner\n" });
+    const cases = [_]struct { body: []const u8, suffix: []const u8, detail: []const u8 }{
+        .{ .body = "* :brain::demo/missing\n", .suffix = "", .detail = "include chain: demo/outer -> demo/inner -> demo/missing" },
+        .{ .body = "* :brain::demo/outer\n", .suffix = "", .detail = "include chain: demo/outer -> demo/inner -> demo/outer" },
+        .{ .body = "\n* :not-a-sigil::\n", .suffix = "", .detail = "demo/inner" },
+        .{ .body = "* :toolbox::runner bad-name value\n", .suffix = "", .detail = "tool 'runner': invalid environment name 'bad-name'" },
+        .{ .body = "* :toolbox::runner\n  > `echo` `one`\n", .suffix = "\n* :toolbox::runner\n  > `echo` `two`\n", .detail = "previous definition: " },
+    };
+    for (cases) |case| {
+        try cwd.writeFile(ctx.io, .{ .sub_path = inner, .data = case.body });
+        ctx.in = try std.mem.concat(ctx.arena, u8, &.{ "* :brain::demo/outer\n", case.suffix });
+        invocation.err.clearRetainingCapacity();
+        try testing.expectError(error.Said, command.run(ctx));
+        const message = invocation.err.written();
+        const location = try std.fmt.allocPrint(ctx.arena, "{s}:{d}", .{ inner, if (case.body[0] == '\n') @as(usize, 2) else 1 });
+        try testing.expect(std.mem.indexOf(u8, message, location) != null);
+        try testing.expect(std.mem.indexOf(u8, message, case.detail) != null);
+        if (case.suffix.len != 0) {
+            try testing.expect(std.mem.indexOf(u8, message, "stdin:3: conflicting definition for tool 'runner'") != null);
+            try testing.expect(std.mem.indexOf(u8, message, "included from stdin:1") != null);
+        }
+    }
+    try testing.expectEqualStrings("", invocation.out.written());
 }

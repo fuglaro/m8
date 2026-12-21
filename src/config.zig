@@ -539,12 +539,23 @@ pub const ReadError = @typeInfo(@typeInfo(@TypeOf(read)).@"fn".return_type.?).er
 
 /// Provider files select by basename before inheritance is resolved. Parent
 /// objects contribute defaults; child values win recursively.
+pub const ProviderDiagnostic = struct {
+    message: []const u8 = "",
+};
+
+const SelectedProvider = struct {
+    path: []const u8,
+    value: std.json.Value,
+};
+
 pub fn providers(
     arena: Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
+    diagnostic: *ProviderDiagnostic,
 ) !std.json.ObjectMap {
-    var selected: std.json.ObjectMap = .empty;
+    diagnostic.message = "";
+    var selected: std.StringArrayHashMapUnmanaged(SelectedProvider) = .empty;
     for (try coreDirs(arena, io, env)) |root| {
         const dir_path = try std.fs.path.join(arena, &.{ root, "providers" });
         var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
@@ -559,29 +570,47 @@ pub fn providers(
             if (selected.contains(name)) continue;
             const path = try std.fs.path.join(arena, &.{ dir_path, entry.name });
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
-            try selected.put(arena, try arena.dupe(u8, name), parsed);
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| {
+                diagnostic.message = try std.fmt.allocPrint(arena, "provider config {s}: malformed JSON ({s})", .{ path, @errorName(err) });
+                return err;
+            };
+            const owned_name = try arena.dupe(u8, name);
+            try selected.put(arena, owned_name, .{ .path = path, .value = parsed });
         }
     }
     var resolved: std.json.ObjectMap = .empty;
     var active: std.ArrayList([]const u8) = .empty;
     var names = selected.iterator();
     while (names.next()) |entry| {
-        try resolved.put(arena, entry.key_ptr.*, try resolveProvider(arena, &selected, &resolved, &active, entry.key_ptr.*));
+        try resolved.put(arena, entry.key_ptr.*, try resolveProvider(arena, &selected, &resolved, &active, diagnostic, entry.key_ptr.*));
     }
     return resolved;
 }
 
 fn resolveProvider(
     arena: Allocator,
-    selected: *const std.json.ObjectMap,
+    selected: *const std.StringArrayHashMapUnmanaged(SelectedProvider),
     resolved: *std.json.ObjectMap,
     active: *std.ArrayList([]const u8),
+    diagnostic: *ProviderDiagnostic,
     name: []const u8,
 ) !std.json.Value {
     if (resolved.get(name)) |value| return value;
-    for (active.items) |ancestor| if (std.mem.eql(u8, ancestor, name)) return Error.ProviderParentCycle;
-    const value = selected.get(name) orelse return Error.MissingProviderParent;
+    for (active.items, 0..) |ancestor, index| if (std.mem.eql(u8, ancestor, name)) {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try text.writer.writeAll("provider inheritance cycle: ");
+        for (active.items[index..], 0..) |edge, edge_index| {
+            if (edge_index > 0) try text.writer.writeAll(" -> ");
+            const source = selected.get(edge).?.path;
+            try text.writer.print("{s} ({s})", .{ edge, source });
+        }
+        try text.writer.writeAll(" -> ");
+        try text.writer.print("{s} ({s})", .{ name, selected.get(name).?.path });
+        diagnostic.message = text.written();
+        return Error.ProviderParentCycle;
+    };
+    const selected_entry = selected.get(name) orelse return Error.MissingProviderParent;
+    const value = selected_entry.value;
     if (value != .object) {
         try resolved.put(arena, name, value);
         return value;
@@ -590,9 +619,19 @@ fn resolveProvider(
     defer _ = active.pop();
     var result: std.json.ObjectMap = .empty;
     if (value.object.get("parent")) |parent_value| {
-        if (parent_value != .string or parent_value.string.len == 0) return Error.BadProviderParent;
-        const base = try resolveProvider(arena, selected, resolved, active, parent_value.string);
-        if (base != .object) return Error.BadProviderParent;
+        if (parent_value != .string or parent_value.string.len == 0) {
+            diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): invalid parent", .{ name, selected_entry.path });
+            return Error.BadProviderParent;
+        }
+        if (!selected.contains(parent_value.string)) {
+            diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): missing parent {s}", .{ name, selected_entry.path, parent_value.string });
+            return Error.MissingProviderParent;
+        }
+        const base = try resolveProvider(arena, selected, resolved, active, diagnostic, parent_value.string);
+        if (base != .object) {
+            diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): parent {s} is not an object", .{ name, selected_entry.path, parent_value.string });
+            return Error.BadProviderParent;
+        }
         result = try copyProviderObject(arena, base.object);
     }
     var fields = value.object.iterator();
@@ -1193,7 +1232,8 @@ test "provider parents recursively merge selected provider objects" {
     var env: std.process.Environ.Map = .init(arena);
     try env.put("M8_CALL_ID", "fixture");
     try env.put(dirs_var, try std.mem.join(arena, ":", &.{ root, far }));
-    const entries = try providers(arena, t.io, &env);
+    var diagnostic: ProviderDiagnostic = .{};
+    const entries = try providers(arena, t.io, &env, &diagnostic);
     const child = entries.get("child").?.object;
     const nested = child.get("nested").?.object;
     try testing.expectEqual(@as(i64, 1), nested.get("keep").?.integer);
@@ -1237,14 +1277,21 @@ test "provider parents report missing, invalid and cyclic references" {
     try env.put("M8_CALL_ID", "fixture");
     try env.put(dirs_var, root);
     try t.write(arena, "project/core/providers/child.json", "{\"parent\":\"absent\"}");
-    try testing.expectError(Error.MissingProviderParent, providers(arena, t.io, &env));
+    var diagnostic: ProviderDiagnostic = .{};
+    try testing.expectError(Error.MissingProviderParent, providers(arena, t.io, &env, &diagnostic));
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "child") != null);
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "absent") != null);
     try t.write(arena, "project/core/providers/child.json", "{\"parent\":null}");
-    try testing.expectError(Error.BadProviderParent, providers(arena, t.io, &env));
+    try testing.expectError(Error.BadProviderParent, providers(arena, t.io, &env, &diagnostic));
     try t.write(arena, "project/core/providers/child.json", "{\"parent\":\"other\"}");
     try t.write(arena, "project/core/providers/other.json", "false");
-    try testing.expectError(Error.BadProviderParent, providers(arena, t.io, &env));
+    try testing.expectError(Error.BadProviderParent, providers(arena, t.io, &env, &diagnostic));
     try t.write(arena, "project/core/providers/other.json", "{\"parent\":\"child\"}");
-    try testing.expectError(Error.ProviderParentCycle, providers(arena, t.io, &env));
+    try testing.expectError(Error.ProviderParentCycle, providers(arena, t.io, &env, &diagnostic));
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "cycle") != null);
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "child (") != null);
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "other (") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, diagnostic.message, " -> "));
 }
 
 test "provider filename selects a whole entry, without merging fields" {
@@ -1266,14 +1313,16 @@ test "provider filename selects a whole entry, without merging fields" {
     try env.put("XDG_CONFIG_HOME", t.root);
     try env.put("M8_CALL_ID", "fixture");
     try env.put(dirs_var, try std.mem.join(arena, ":", &.{ near, user }));
-    const entries = try providers(arena, t.io, &env);
+    var diagnostic: ProviderDiagnostic = .{};
+    const entries = try providers(arena, t.io, &env, &diagnostic);
     try testing.expectEqual(@as(usize, 2), entries.count());
     const local = entries.get("local").?.object;
     try testing.expectEqualStrings("near", local.get("cmd").?.array.items[0].string);
     try testing.expect(local.get("url") == null);
     // A malformed nearer file is an error, never a reason to use the far one.
     try t.write(arena, "project/core/providers/local.json", "{");
-    try testing.expectError(error.UnexpectedEndOfInput, providers(arena, t.io, &env));
+    try testing.expectError(error.UnexpectedEndOfInput, providers(arena, t.io, &env, &diagnostic));
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "project/core/providers/local.json") != null);
 }
 
 test "storage names reject top-level agents and traversal, and allow nested authored agents" {
@@ -1503,7 +1552,8 @@ test "configuration lookup does not turn wrong path types into fallback" {
     try env.put("M8_CALL_ID", "test");
     try env.put(dirs_var, try std.mem.join(arena, ":", &.{ try t.join(arena, "near"), system_dir }));
     try testing.expectError(error.NotDir, core(arena, t.io, &env, "config.json"));
-    try testing.expectError(error.NotDir, providers(arena, t.io, &env));
+    var diagnostic: ProviderDiagnostic = .{};
+    try testing.expectError(error.NotDir, providers(arena, t.io, &env, &diagnostic));
     try t.write(arena, "near/mobs", "not a directory");
     const dirs: Dirs = .{ .roots = &.{ try t.join(arena, "near"), try t.join(arena, "far") } };
     try testing.expectError(error.NotDir, definition(arena, t.io, dirs, "team/agent", null));

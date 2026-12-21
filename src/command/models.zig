@@ -49,7 +49,14 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
 }
 
 fn run(ctx: Ctx) !u8 {
-    const entries = try config.providers(ctx.arena, ctx.io, ctx.env);
+    var diagnostic: config.ProviderDiagnostic = .{};
+    const entries = config.providers(ctx.arena, ctx.io, ctx.env, &diagnostic) catch |err| {
+        if (diagnostic.message.len > 0) {
+            try ctx.err.print("m8 models: {s}\n", .{diagnostic.message});
+            return error.Said;
+        }
+        return err;
+    };
     const core_dirs = try config.coreDirs(ctx.arena, ctx.io, ctx.env);
 
     var status: u8 = 0;

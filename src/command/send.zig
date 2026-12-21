@@ -59,7 +59,11 @@ fn run(ctx: Ctx) !u8 {
     if (ctx.in.len > 0 and doc.detect(ctx.in) != null) {
         const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
         var diag: doc.Diagnostic = .{};
-        const records = try doc.parse(ctx.arena, ctx.in, &diag);
+        const records = doc.parse(ctx.arena, ctx.in, &diag) catch |err| {
+            if (diag.detail.len == 0) return err;
+            try ctx.err.print("m8 send: stdin:{d}: {s}\n", .{ diag.line, diag.detail });
+            return error.Said;
+        };
         if (records.len > 0 and records[0].sigil == .agent) {
             var address_diag: address.Diagnostic = .{};
             if (address.resolve(ctx.arena, ctx.io, dirs, records[0].value, &address_diag)) |a| {

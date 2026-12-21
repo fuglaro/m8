@@ -608,8 +608,9 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     const out = ctx.out;
     const mode = ctx.mode;
 
-    var diag: doc.Diagnostic = .{};
-    const given = try doc.parse(arena, ctx.in, &diag);
+    var diagnostic: ledger.Diagnostic = .{};
+    const given = ledger.parseInput(arena, ctx.in, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8", err);
 
     const full_dirs = try config.discover(arena, io, ctx.env);
     const dirs = if (config.mobName(opts.owner) != null)
@@ -622,13 +623,8 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     inherited.* = try ctx.env.clone(arena);
     try config.inherit(arena, full_dirs, inherited);
     ctx.env = inherited;
-    const expanded = try ledger.expandRecords(
-        arena,
-        io,
-        dirs,
-        given,
-        doc.detect(ctx.in) orelse .md,
-    );
+    const expanded = ledger.expandInput(arena, io, dirs, given, .{}, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8", err);
 
     // A mob's own scratch, made before any tool runs. Worked out once: it
     // belongs to the mob rather than to a call, which is what lets a tool
@@ -639,13 +635,20 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     const scratch = (try config.mobTmp(arena, io, dirs, owner)) orelse "";
 
     var records: std.ArrayList(doc.Record) = .empty;
-    try records.appendSlice(arena, try ledger.withInheritedInit(arena, io, full_dirs, expanded.records));
+    const input = ledger.withInheritedInitDiagnosed(arena, io, full_dirs, expanded, &diagnostic) catch |err|
+        return diagnostic.report(ctx.err, "m8", err);
+    try records.appendSlice(arena, input.records);
 
-    const def = try agent.project(arena, records.items);
+    const def = try agent.projectLocated(arena, input, ctx.err, "m8");
     if (def.model.len == 0) return agent.Error.NoModel;
     if (def.provider.len == 0) return agent.Error.NoProvider;
 
-    const providers = try config.providers(arena, io, ctx.env);
+    var provider_diagnostic: config.ProviderDiagnostic = .{};
+    const providers = config.providers(arena, io, ctx.env, &provider_diagnostic) catch |err| {
+        if (provider_diagnostic.message.len == 0) return err;
+        try ctx.err.print("m8: {s}\n", .{provider_diagnostic.message});
+        return error.Said;
+    };
     const p = try provider.read(arena, providers, def.provider);
 
     // The commands are found once, before anything is said, so a provider
@@ -671,7 +674,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     };
 
     // Lineage names what it continues, never a pointer to it: pointers move.
-    const settled = try session.settleAll(arena, io, dirs, given);
+    const settled = try session.settleAll(arena, io, dirs, given.records);
     if (opts.answer_start) |boundary| boundary.* = settled.len;
 
     // Everything this run adds, in the order it happened.
