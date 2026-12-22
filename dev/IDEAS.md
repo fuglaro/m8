@@ -9,37 +9,22 @@
   Rerun the cold-process cancellation regressions and live MCP tests in Debug
   and ReleaseSafe before considering the workaround retired.
 
-* Review everything again on the mission statement in the README.md.
-  - and on our implied style guide. One agent reflected after direction:
-    That principle helps beyond this instance too: in this codebase, a one-use helper
-    is suspect unless it removes a real conceptual boundary—not merely several nearby lines.
-    Tests should not push complexity into the code - but they may hold the complexity.
-
-* Benchmarks.
-
-
 ## Framework
 
 ### Tools
 
 * MCP - Test with Blender. Test with web service.
 
-## Commands and UX
-
-* List chats / Threads - like `git log --graph --decorate --oneline --all`.
-  * dangling turns, forks, dates
-  * structure first, summaries later
-
-### Media Extras
-
-* Media workflows -> gen image -> see image -> show image (colored ascii rendering).
-  Maybe with a text-image format we find/make??? Custom markdown? ```palettemap...
-  Leveraging unicode colors as a LUT??? Needs to be reasonably
-  cross-common-font compatible so constraining to some common standardised ones
-  is crucial - if even possible. 2 char wide grid? unsloth/inkling2mini supports 40x40 images - allow ascii-to-px-to-ascii?
-* Mini renderer for depth and id pass drawn in ascii. Also edge line pass?
-
 ## Distribution
+
+
+* Benchmarks.
+
+* Review everything again on the mission statement in the README.md.
+  - and on our implied style guide. One agent reflected after direction:
+    That principle helps beyond this instance too: in this codebase, a one-use helper
+    is suspect unless it removes a real conceptual boundary—not merely several nearby lines.
+    Tests should not push complexity into the code - but they may hold the complexity.
 
 ### Docs
 

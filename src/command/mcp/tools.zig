@@ -65,7 +65,7 @@ fn safeFlatSchema(a: std.mem.Allocator, schema: std.json.Value) !?[]toolbox.Prop
     var root_it = schema.object.iterator();
     while (root_it.next()) |entry| {
         const k = entry.key_ptr.*;
-        if (!std.mem.eql(u8, k, "type") and !std.mem.eql(u8, k, "properties") and !std.mem.eql(u8, k, "required")) return null;
+        if (!std.mem.eql(u8, k, "type") and !std.mem.eql(u8, k, "properties") and !std.mem.eql(u8, k, "required") and !std.mem.eql(u8, k, "title")) return null;
     }
     const typ = field(schema, "type") orelse return null;
     if (typ != .string or !std.mem.eql(u8, typ.string, "object")) return null;
@@ -88,9 +88,30 @@ fn safeFlatSchema(a: std.mem.Allocator, schema: std.json.Value) !?[]toolbox.Prop
         for (name) |byte| if (std.ascii.isWhitespace(byte)) return null;
         const spec = entry.value_ptr.*;
         if (spec != .object) return null;
-        const sv = field(spec, "type") orelse return null;
-        if (sv != .string) return null;
-        var base = sv.string;
+        var base: []const u8 = undefined;
+        var nullable_union = false;
+        if (field(spec, "type")) |sv| {
+            if (sv != .string) return null;
+            base = sv.string;
+        } else if (field(spec, "anyOf")) |any_of| {
+            if (any_of != .array or any_of.array.items.len != 2 or required_names.contains(name)) return null;
+            var scalar: ?[]const u8 = null;
+            var has_null = false;
+            for (any_of.array.items) |variant| {
+                const variant_type = field(variant, "type") orelse return null;
+                if (variant_type != .string) return null;
+                if (std.mem.eql(u8, variant_type.string, "null")) {
+                    if (has_null) return null;
+                    has_null = true;
+                } else {
+                    if (scalar != null or !scalarType(variant_type.string)) return null;
+                    scalar = variant_type.string;
+                }
+            }
+            if (!has_null) return null;
+            base = scalar orelse return null;
+            nullable_union = true;
+        } else return null;
         var extras: std.ArrayList(toolbox.Extra) = .empty;
         var array = false;
         if (std.mem.eql(u8, base, "array")) {
@@ -98,26 +119,53 @@ fn safeFlatSchema(a: std.mem.Allocator, schema: std.json.Value) !?[]toolbox.Prop
             const items = field(spec, "items") orelse return null;
             if (items != .object) return null;
             var item_it = items.object.iterator();
-            while (item_it.next()) |item_entry| if (!std.mem.eql(u8, item_entry.key_ptr.*, "type")) return null;
+            while (item_it.next()) |item_entry| {
+                if (!std.mem.eql(u8, item_entry.key_ptr.*, "type") and !supportedParameterKeyword(item_entry.key_ptr.*)) return null;
+            }
             const item_type = field(items, "type") orelse return null;
             if (item_type != .string or !scalarType(item_type.string)) return null;
             base = item_type.string;
             try extras.append(a, .{ .key = "items", .value = items });
         } else if (!scalarType(base)) return null;
-        var desc: []const u8 = "";
+        var desc: std.ArrayList(u8) = .empty;
+        if (field(spec, "title")) |title| {
+            if (title != .string) return null;
+            if (!titleMatchesName(name, title.string)) try desc.appendSlice(a, title.string);
+        }
         var sit = spec.object.iterator();
         while (sit.next()) |se| {
             const key = se.key_ptr.*;
-            if (std.mem.eql(u8, key, "type")) continue;
+            if (std.mem.eql(u8, key, "type") or (nullable_union and std.mem.eql(u8, key, "anyOf")) or std.mem.eql(u8, key, "title")) continue;
             if (std.mem.eql(u8, key, "description")) {
                 if (se.value_ptr.* != .string) return null;
-                desc = se.value_ptr.string;
-            } else if (!(array and std.mem.eql(u8, key, "items"))) {
+                if (se.value_ptr.string.len > 0) {
+                    if (desc.items.len > 0) try desc.appendSlice(a, " — ");
+                    try desc.appendSlice(a, se.value_ptr.string);
+                }
+            } else if (std.mem.eql(u8, key, "format")) {
+                if (se.value_ptr.* != .string) return null;
+                try appendDescriptionNote(a, &desc, try std.fmt.allocPrint(a, "Format: {s}.", .{se.value_ptr.string}));
+            } else if (std.mem.eql(u8, key, "examples")) {
+                if (se.value_ptr.* != .array) return null;
+                const examples = try std.json.Stringify.valueAlloc(a, se.value_ptr.*, .{});
+                try appendDescriptionNote(a, &desc, try std.fmt.allocPrint(a, "Examples: {s}.", .{examples}));
+            } else if (std.mem.eql(u8, key, "deprecated")) {
+                if (se.value_ptr.* != .bool) return null;
+                if (se.value_ptr.bool) try appendDescriptionNote(a, &desc, "Deprecated; avoid using this parameter.");
+            } else if (std.mem.eql(u8, key, "readOnly")) {
+                if (se.value_ptr.* != .bool) return null;
+                if (se.value_ptr.bool) try appendDescriptionNote(a, &desc, "Read-only; do not provide this parameter.");
+            } else if (std.mem.eql(u8, key, "writeOnly")) {
+                if (se.value_ptr.* != .bool) return null;
+                if (se.value_ptr.bool) try appendDescriptionNote(a, &desc, "Write-only parameter.");
+            } else if (array and std.mem.eql(u8, key, "items")) {
+                continue;
+            } else if (supportedParameterKeyword(key)) {
                 try extras.append(a, .{ .key = key, .value = se.value_ptr.* });
-            }
+            } else return null;
         }
         const type_name = if (array) try std.fmt.allocPrint(a, "{s}[]", .{base}) else base;
-        try props.append(a, .{ .name = name, .type = type_name, .description = desc, .required = required_names.contains(name), .extras = try extras.toOwnedSlice(a) });
+        try props.append(a, .{ .name = name, .type = type_name, .description = desc.items, .required = required_names.contains(name), .extras = try extras.toOwnedSlice(a) });
     }
     return try props.toOwnedSlice(a);
 }
@@ -126,18 +174,44 @@ fn scalarType(s: []const u8) bool {
     return false;
 }
 
+fn titleMatchesName(name: []const u8, title: []const u8) bool {
+    var ni: usize = 0;
+    var ti: usize = 0;
+    while (true) {
+        while (ni < name.len and !std.ascii.isAlphanumeric(name[ni]) and name[ni] < 0x80) : (ni += 1) {}
+        while (ti < title.len and !std.ascii.isAlphanumeric(title[ti]) and title[ti] < 0x80) : (ti += 1) {}
+        if (ni == name.len or ti == title.len) return ni == name.len and ti == title.len;
+        if (std.ascii.toLower(name[ni]) != std.ascii.toLower(title[ti])) return false;
+        ni += 1;
+        ti += 1;
+    }
+}
+
+fn appendDescriptionNote(a: std.mem.Allocator, desc: *std.ArrayList(u8), note: []const u8) !void {
+    if (desc.items.len > 0) try desc.append(a, ' ');
+    try desc.appendSlice(a, note);
+}
+
+fn supportedParameterKeyword(s: []const u8) bool {
+    inline for (.{
+        "default", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+        "minLength", "maxLength", "pattern", "minItems", "maxItems", "uniqueItems",
+    }) |key| if (std.mem.eql(u8, s, key)) return true;
+    return false;
+}
+
 /// Generate actual m8 toolbox records, expanding schemas when the pretty form
 /// can represent every advertised constraint without loss.
 pub fn m8Definitions(a: std.mem.Allocator, advertised: std.json.Array, command: []const []const u8, mode: doc.Mode) ![]const u8 {
     if (command.len == 0) return error.MissingCommand;
     var result: std.Io.Writer.Allocating = .init(a);
+    var labels: std.ArrayList([]const u8) = .empty;
     for (advertised.items) |tool| {
         const name = field(tool, "name") orelse return error.InvalidTool;
         if (name != .string or name.string.len == 0) return error.InvalidTool;
         const description: std.json.Value = field(tool, "description") orelse .{ .string = "" };
         const schema: std.json.Value = field(tool, "inputSchema") orelse .{ .object = .empty };
         const name_json = try std.json.Stringify.valueAlloc(a, name, .{});
-        const description_json = try std.json.Stringify.valueAlloc(a, description, .{});
         const schema_json = try std.json.Stringify.valueAlloc(a, schema, .{});
         const name_is_literal = std.mem.indexOfAny(u8, name.string, "`\r\n{}") == null and std.mem.indexOf(u8, name.string, "{{") == null;
         const expanded = if (name_is_literal) try safeFlatSchema(a, schema) else null;
@@ -149,15 +223,15 @@ pub fn m8Definitions(a: std.mem.Allocator, advertised: std.json.Array, command: 
             const required = field(schema, "required") orelse break :blk false;
             break :blk required == .array and required.array.items.len > 0;
         };
-        const label = try safeLabel(a, name.string);
+        const label = try uniqueLabel(a, &labels, name.string);
         const literal_name = std.mem.indexOfAny(u8, name.string, "`\r\n{}") == null and std.mem.indexOf(u8, name.string, "{{") == null;
         var body: std.ArrayList(u8) = .empty;
-        try body.appendSlice(a, "> MCP tool name (JSON string): ");
-        try body.appendSlice(a, name_json);
-        try body.append(a, '\n');
-        try body.appendSlice(a, "> Description (JSON string): ");
-        try body.appendSlice(a, description_json);
-        try body.append(a, '\n');
+        var description_lines = std.mem.splitScalar(u8, if (description == .string) description.string else "", '\n');
+        while (description_lines.next()) |line| {
+            try body.appendSlice(a, "> ");
+            try body.appendSlice(a, line);
+            try body.append(a, '\n');
+        }
         try appendCommandWord(a, &body, "m8");
         try body.append(a, ' ');
         try appendCommandWord(a, &body, "call");
@@ -194,26 +268,72 @@ pub fn m8Definitions(a: std.mem.Allocator, advertised: std.json.Array, command: 
             try body.appendSlice(a, rendered);
         } else {
             try body.appendSlice(a, if (required_args) "* `arguments` **object**\n" else "* `arguments?` **object**\n");
-            try body.appendSlice(a, "  JSON object passed to the MCP tool. Properties stay in this object to preserve the advertised schema exactly (including nested constraints); the MCP server validates it. Full server input schema: ");
+            try body.appendSlice(a, "  Pass the complete arguments object matching this JSON Schema; the MCP server validates it: ");
             try body.appendSlice(a, schema_json);
             try body.append(a, '\n');
         }
         const definition = try toolbox.parse(a, .md, label, body.items);
         const content = try toolbox.render(a, mode, definition);
         try doc.write(&result.writer, mode, .{ .sigil = .tool, .value = label, .content = content });
+        if (labels.items.len < advertised.items.len) try result.writer.writeByte('\n');
     }
     return result.written();
 }
 
-fn safeLabel(a: std.mem.Allocator, name: []const u8) ![]const u8 {
-    const hex = "0123456789abcdef";
-    var label: std.ArrayList(u8) = .empty;
-    try label.appendSlice(a, "mcp-");
+fn uniqueLabel(a: std.mem.Allocator, labels: *std.ArrayList([]const u8), name: []const u8) ![]const u8 {
+    var base: std.ArrayList(u8) = .empty;
     for (name) |byte| {
-        try label.append(a, hex[byte >> 4]);
-        try label.append(a, hex[byte & 15]);
+        if (byte != '\r' and byte != '\n') try base.append(a, byte);
     }
-    return label.items;
+    if (base.items.len == 0) try base.appendSlice(a, "tool");
+
+    var candidate = try a.dupe(u8, base.items);
+    var suffix: usize = 2;
+    while (containsLabel(labels.items, candidate)) : (suffix += 1) {
+        candidate = try std.fmt.allocPrint(a, "{s}_{d}", .{ base.items, suffix });
+    }
+    try labels.append(a, candidate);
+    return candidate;
+}
+
+fn containsLabel(labels: []const []const u8, candidate: []const u8) bool {
+    for (labels) |label| if (std.mem.eql(u8, label, candidate)) return true;
+    return false;
+}
+
+test "nullable optional search index and schema titles become flat parameters" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const advertised = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        "[{\"name\":\"search_manual_docs\",\"description\":\"Search docs\",\"inputSchema\":{\"properties\":{\"query\":{\"title\":\"Search terms\",\"type\":\"string\"},\"max_results\":{\"default\":20,\"title\":\"Max Results\",\"type\":\"integer\"},\"context\":{\"default\":0,\"title\":\"Context\",\"type\":\"integer\"},\"index\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"null\"}],\"default\":null,\"title\":\"Index\"}},\"required\":[\"query\"],\"title\":\"search_manual_docsArguments\",\"type\":\"object\"}}]", .{});
+    const generated = try m8Definitions(a, advertised.array, &.{"server"}, .md);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "title:") == null);
+    var diagnostic: doc.Diagnostic = .{};
+    const records = try doc.parse(a, generated, &diagnostic);
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    const parsed = try toolbox.parse(a, .md, records[0].value, records[0].content.?);
+    try std.testing.expectEqual(@as(usize, 4), parsed.properties.len);
+    try std.testing.expectEqualStrings("query", parsed.properties[0].name);
+    try std.testing.expectEqualStrings("Search terms", parsed.properties[0].description);
+    try std.testing.expect(parsed.properties[0].required);
+    try std.testing.expectEqualStrings("integer", parsed.properties[3].type);
+    try std.testing.expect(!parsed.properties[3].required);
+}
+
+test "m8 labels keep names, strip line breaks, and deduplicate" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const advertised = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        "[{\"name\":\"read\\nfile\"},{\"name\":\"readfile\"},{\"name\":\"readfile\"}]", .{});
+    const generated = try m8Definitions(a, advertised.array, &.{"server"}, .md);
+    var diagnostic: doc.Diagnostic = .{};
+    const records = try doc.parse(a, generated, &diagnostic);
+    try std.testing.expectEqual(@as(usize, 3), records.len);
+    try std.testing.expectEqualStrings("readfile", records[0].value);
+    try std.testing.expectEqualStrings("readfile_2", records[1].value);
+    try std.testing.expectEqualStrings("readfile_3", records[2].value);
 }
 
 test "flat schemas expand faithfully and invoke with whole-call JSON" {
@@ -229,6 +349,8 @@ test "flat schemas expand faithfully and invoke with whole-call JSON" {
     const records = try doc.parse(a, generated, &diagnostic);
     try std.testing.expectEqual(@as(usize, 1), records.len);
     const parsed = try toolbox.parse(a, .md, records[0].value, records[0].content.?);
+    try std.testing.expectEqualStrings("Do it", parsed.description);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "Description (JSON string)") == null);
     try std.testing.expectEqual(@as(usize, 4), parsed.properties.len);
     var encoded: std.Io.Writer.Allocating = .init(a);
     var stringify: std.json.Stringify = .{ .writer = &encoded.writer };
@@ -271,7 +393,7 @@ test "unsafe tool names use a dynamic fallback with an explicit default" {
     const generated = try m8Definitions(a, array, &.{"server"}, .md);
     try std.testing.expect(std.mem.indexOf(u8, generated, "{{tool|}}") != null);
     try std.testing.expect(std.mem.indexOf(u8, generated, "default to \"odd`name\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "Full server input schema") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "matching this JSON Schema") != null);
 }
 
 test "pagination, selected tool and faithful definition schema" {
