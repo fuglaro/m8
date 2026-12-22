@@ -182,7 +182,8 @@ state from a higher layer.
         mathy/+/tduyxbutjb.md       an immutable turn
         mathy/_/aside/+.md         a subchat pointer
         mathy/_/aside/+/qgivwhgxnh.md  an immutable subchat turn
-        .uploads/                  files prepared for provider upload
+      .uploads/                    files prepared for provider upload
+      .services/                   live service endpoints
       .mob-space/                  persistent workspace shared by mob tools
 ```
 
@@ -252,10 +253,16 @@ system mobs keep it under `$XDG_DATA_HOME/m8st8/`, defaulting to
 
 ```
 <project>/.m8st8/mobs/demo/.chats/
+<project>/.m8st8/mobs/demo/.uploads/
+<project>/.m8st8/mobs/demo/.services/
 <project>/.m8st8/mobs/demo/.mob-space/
 <data>/m8st8/user/mobs/demo/.chats/
+<data>/m8st8/user/mobs/demo/.uploads/
+<data>/m8st8/user/mobs/demo/.services/
 <data>/m8st8/user/mobs/demo/.mob-space/
 <data>/m8st8/system/mobs/demo/.chats/
+<data>/m8st8/system/mobs/demo/.uploads/
+<data>/m8st8/system/mobs/demo/.services/
 <data>/m8st8/system/mobs/demo/.mob-space/
 ```
 
@@ -267,12 +274,13 @@ ahead of a system mob has separate state.
 Tools and provider stages receive:
 
 * `M8_MOB_ST8_DIR`: absolute config root containing the nearest mob directory.
-* `M8_MOB_DIR`: absolute `.chats` state directory. Uploads go in
-  `$M8_MOB_DIR/.uploads/`.
+* `M8_MOB_DIR`: absolute mob directory, containing `.chats`, `.uploads`, and
+  `.services`.
 * `TMPDIR`: the pre-created, persistent sibling `.mob-space/` workspace.
 
-Nothing automatically deletes the workspace. Ignore generated project state
-with `mobs/*/.chats/` and `mobs/*/.mob-space/` in `.m8st8/.gitignore`.
+Nothing automatically deletes the workspace. Ignore generated mob state such
+as `mobs/*/.chats/`, `mobs/*/.uploads/`, `mobs/*/.services/`, and
+`mobs/*/.mob-space/` in `.m8st8/.gitignore`.
 
 ## Turns and chats
 

@@ -655,7 +655,7 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
         const parsed = config.mobName(name) orelse return error.InvalidMob;
         if (!std.mem.eql(u8, parsed, which)) return error.InvalidMob;
         const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
-        break :blk (try config.mobDir(ctx.arena, ctx.io, dirs, name)) orelse return error.UnknownMob;
+        break :blk (try config.mobHome(ctx.arena, ctx.io, dirs, name)) orelse return error.UnknownMob;
     } else try mobDir(ctx);
     const services = try std.fs.path.join(ctx.arena, &.{ root, ".services" });
     var dir = servicesDir(ctx, root, false) catch |e| switch (e) {

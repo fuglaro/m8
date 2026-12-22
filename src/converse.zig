@@ -630,7 +630,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     // belongs to the mob rather than to a call, which is what lets a tool
     // write a file and answer with a path the next call can open.
     const owner = if (config.mobName(opts.owner) != null) opts.owner else expanded.origin;
-    const mob_dir = (try config.mobDir(arena, io, dirs, owner)) orelse "";
+    const mob_dir = (try config.mobHome(arena, io, dirs, owner)) orelse "";
     const mob_st8_dir = (try config.mobSt8Dir(arena, io, dirs, owner)) orelse "";
     const scratch = (try config.mobTmp(arena, io, dirs, owner)) orelse "";
 

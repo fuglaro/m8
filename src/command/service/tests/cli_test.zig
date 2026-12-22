@@ -630,9 +630,11 @@ test "service CLI resolves mob-selected stop without stopping current-mob servic
     defer allocator.free(user_root);
     const data_root = try std.fs.path.join(allocator, &.{ root, "data" });
     defer allocator.free(data_root);
-    const target_state = try std.fs.path.join(allocator, &.{ root, "mobs", "d", ".chats" });
-    defer allocator.free(target_state);
-    try std.Io.Dir.cwd().createDirPath(io, target_state);
+    const target_mob = try std.fs.path.join(allocator, &.{ root, "mobs", "d" });
+    defer allocator.free(target_mob);
+    const target_chats = try std.fs.path.join(allocator, &.{ target_mob, ".chats" });
+    defer allocator.free(target_chats);
+    try std.Io.Dir.cwd().createDirPath(io, target_chats);
     const target_marker = try std.fs.path.join(allocator, &.{ root, "target-launch" });
     defer allocator.free(target_marker);
     const current_marker = try std.fs.path.join(allocator, &.{ root, "current-launch" });
@@ -653,9 +655,9 @@ test "service CLI resolves mob-selected stop without stopping current-mob servic
     try env.put(config.dirs_var, root);
     try env.put(config.user_root_var, user_root);
     try env.put(config.data_root_var, data_root);
-    try env.put("M8_MOB_DIR", target_state);
+    try env.put("M8_MOB_DIR", target_mob);
     try Cli.expect(&env, &.{ "connect", "f", "0" }, 0, "", "");
-    const target_endpoint = try std.fs.path.join(allocator, &.{ target_state, ".services", "f", "0" });
+    const target_endpoint = try std.fs.path.join(allocator, &.{ target_mob, ".services", "f", "0" });
     defer allocator.free(target_endpoint);
 
     try env.put("M8_MOB_DIR", root);

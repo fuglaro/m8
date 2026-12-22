@@ -160,7 +160,7 @@
   > :shield:workbench
   > :shield:secure contain-reads airgap
   > ```bash records
-  > # Convert/copy file into m8-st8/mobs/MOB/.+/.uploads/see-FILE-CALLID.EXT* for uploading, or fail.
+  > # Convert/copy file into m8-st8/mobs/MOB/.uploads/see-FILE-CALLID.EXT* for uploading, or fail.
   > f=$__file__
   > [ -f "$f" ] || { echo "Not a file: $f" >&2; exit 1; }
   > name=$(basename -- "$f")
