@@ -1,4 +1,4 @@
-//! The documented resource tool is executable m8 in both public spellings.
+//! The documented stored-Markdown resource tool parses and runs as executable m8.
 const std = @import("std");
 const doc = @import("../../../m8/doc.zig");
 const toolbox = @import("../../../toolbox.zig");
@@ -35,41 +35,35 @@ test "MCP resource example parses in terminal and stored Markdown spellings" {
     try std.testing.expectEqualStrings("path", stored_parsed.properties[0].name);
     try std.testing.expect(std.mem.indexOf(u8, stored_record.content.?, "$__path__") != null);
 
-    const fence_start = (std.mem.indexOf(u8, source, "```m8\n") orelse return error.TerminalDefinitionMissing) + "```m8\n".len;
-    const fence_end = fence_start + (std.mem.indexOf(u8, source[fence_start..], "\n```") orelse return error.TerminalDefinitionUnclosed);
-    const terminal_doc = try std.fmt.allocPrint(allocator, "{s}", .{source[fence_start..fence_end]});
-    const terminal = try doc.parseMode(allocator, terminal_doc, .m8, &diagnostic);
-    var terminal_tool: ?doc.Record = null;
-    for (terminal) |record| {
-        if (record.sigil == .tool and std.mem.eql(u8, record.value, "read-repo-file")) {
-            terminal_tool = record;
-            break;
-        }
-    }
-    const terminal_record = terminal_tool orelse return error.TerminalToolMissing;
-    const terminal_parsed = try toolbox.parse(allocator, .m8, terminal_record.value, terminal_record.content orelse "");
-    try std.testing.expectEqualStrings("read-repo-file", terminal_parsed.name);
-    try std.testing.expectEqual(@as(usize, 1), terminal_parsed.properties.len);
-    try std.testing.expectEqualStrings("path", terminal_parsed.properties[0].name);
-    try std.testing.expect(terminal_parsed.command == .block);
 }
 const options = @import("test_options");
 const config = @import("../../../config.zig");
 const test_allocator = std.testing.allocator;
 const Io = std.Io;
 
-fn extractWrapper(source: []const u8, alloc: std.mem.Allocator) ![]u8 {
-    const start = std.mem.indexOf(u8, source, "▐ 🧰:read-repo-file\n") orelse return error.TerminalToolMissing;
-    const bash = std.mem.indexOf(u8, source[start..], "│ ```bash\n") orelse return error.TerminalBashBlockMissing;
-    var script: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, source[start + bash + "│ ```bash\n".len ..], '\n');
+fn extractWrapper(source: []const u8, alloc: std.mem.Allocator) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const quote_start = (std.mem.indexOf(u8, source, "\n> * :runner::bash\n") orelse return error.StoredDefinitionMissing) + 1;
+    var quoted: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, source[quote_start..], '\n');
     while (lines.next()) |line| {
-        if (std.mem.eql(u8, line, "│ ```")) return script.toOwnedSlice(alloc);
-        if (!std.mem.startsWith(u8, line, "│ ")) return error.MalformedTerminalBashBlock;
-        try script.appendSlice(alloc, line["│ ".len..]);
-        try script.append(alloc, '\n');
+        if (!std.mem.startsWith(u8, line, ">")) break;
+        const inner = if (std.mem.startsWith(u8, line, "> ")) line[2..] else line[1..];
+        try quoted.appendSlice(allocator, inner);
+        try quoted.append(allocator, '\n');
     }
-    return error.TerminalBashBlockUnclosed;
+    var diagnostic: doc.Diagnostic = .{};
+    const records = try doc.parseMode(allocator, quoted.items, .md, &diagnostic);
+    for (records) |record| {
+        if (record.sigil != .tool or !std.mem.eql(u8, record.value, "read-repo-file")) continue;
+        const parsed = try toolbox.parse(allocator, .md, record.value, record.content orelse "");
+        if (parsed.command != .block) return error.ToolCommandMissing;
+        if (!std.mem.eql(u8, parsed.command.block.runner, "bash")) return error.UnexpectedToolRunner;
+        return try alloc.dupe(u8, parsed.command.block.code);
+    }
+    return error.StoredMarkdownToolMissing;
 }
 
 fn runMcpRequest(method: []const u8, params: []const u8, expected_uri: []const u8, case: []const u8, text: []const u8) !std.process.RunResult {

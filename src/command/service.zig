@@ -220,7 +220,7 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
     try w.writeAll(
         \\  m8 service connect NAME INSTANCE [-- CMD ...]
         \\  m8 service send [REQUEST] -- CMD ...
-        \\  m8 service list [--active]
+        \\  m8 service list [--active] [--mob MOB]
         \\  m8 service stop [--mob MOB] [NAME [INSTANCE]]
         \\
         \\Services are protocol-blind restricted Unix stream sockets. A connector
@@ -243,7 +243,9 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\`send` drains stdout/stderr independently and forwards interruptions
         \\to its child process group. Nonzero/signal exit statuses are preserved.
         \\
-        \\`list` shows configured names; `list --active` shows live endpoints.
+        \\`list` shows configured names; `list --active` shows live endpoints as MOB NAME INSTANCE.
+        \\Active listing and stop use M8_MOB_DIR when set, otherwise all discovered mobs;
+        \\pass `--mob MOB` to select one mob.
         \\`stop` identifies the socket peer and sends SIGINT on Linux/macOS.
         \\
     );
@@ -289,11 +291,6 @@ fn mobDir(ctx: Ctx) ![]const u8 {
     const dir = ctx.env.get("M8_MOB_DIR") orelse return error.MissingMobDirectory;
     if (!std.fs.path.isAbsolute(dir) or std.mem.indexOfAny(u8, dir, "\x00\r\n") != null) return error.InvalidMobDirectory;
     return dir;
-}
-
-fn serviceRoot(ctx: Ctx) ![]const u8 {
-    const mob = try mobDir(ctx);
-    return try std.fs.path.join(ctx.arena, &.{ mob, ".services" });
 }
 
 /// Open below an already trusted mob directory without following a service
@@ -597,9 +594,77 @@ fn configuredService(ctx: Ctx, name: []const u8) !?ConfiguredService {
     return .{ .argv = argv, .environment = environment };
 }
 
+const MobRoot = struct { name: []const u8, path: []const u8 };
+
+fn mobRoots(ctx: Ctx, requested: ?[]const u8) ![]const MobRoot {
+    var roots: std.ArrayList(MobRoot) = .empty;
+    if (requested) |name| {
+        const lookup = try std.fmt.allocPrint(ctx.arena, "{s}/lookup", .{name});
+        const parsed = config.mobName(lookup) orelse return error.InvalidMob;
+        if (!std.mem.eql(u8, parsed, name)) return error.InvalidMob;
+        const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
+        const path = (try config.mobHome(ctx.arena, ctx.io, dirs, lookup)) orelse return error.UnknownMob;
+        try roots.append(ctx.arena, .{ .name = name, .path = path });
+        return roots.toOwnedSlice(ctx.arena);
+    }
+    if (ctx.env.get("M8_MOB_DIR")) |_| {
+        const valid = try mobDir(ctx);
+        const parent = std.fs.path.dirname(valid) orelse valid;
+        try roots.append(ctx.arena, .{ .name = std.fs.path.basename(parent), .path = valid });
+        return roots.toOwnedSlice(ctx.arena);
+    }
+    const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
+    if (dirs.data_root) |data_root| {
+        const mobs = try std.fs.path.join(ctx.arena, &.{ data_root, "mobs" });
+        var maybe_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(ctx.io, mobs, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (maybe_dir) |*dir| {
+            defer dir.close(ctx.io);
+            var it = dir.iterate();
+            while (try it.next(ctx.io)) |entry| if (entry.kind == .directory and validComponent(entry.name)) try roots.append(ctx.arena, .{ .name = try ctx.arena.dupe(u8, entry.name), .path = try std.fs.path.join(ctx.arena, &.{ mobs, entry.name }) });
+        }
+    }
+    for (dirs.roots) |config_root| {
+        const authored = try std.fs.path.join(ctx.arena, &.{ config_root, "mobs" });
+        var dir = std.Io.Dir.cwd().openDir(ctx.io, authored, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer dir.close(ctx.io);
+        var it = dir.iterate();
+        while (try it.next(ctx.io)) |entry| {
+            if (entry.kind != .directory or !validComponent(entry.name)) continue;
+            const lookup = try std.fmt.allocPrint(ctx.arena, "{s}/lookup", .{entry.name});
+            const path = (try config.mobHome(ctx.arena, ctx.io, dirs, lookup)) orelse continue;
+            var duplicate = false;
+            for (roots.items) |existing| if (std.mem.eql(u8, existing.path, path)) {
+                duplicate = true;
+                break;
+            };
+            if (!duplicate) try roots.append(ctx.arena, .{ .name = try ctx.arena.dupe(u8, entry.name), .path = path });
+        }
+    }
+    return roots.toOwnedSlice(ctx.arena);
+}
+
 fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
-    if (args.len > 1 or (args.len == 1 and !std.mem.eql(u8, args[0], "--active"))) return usage(ctx, "service list [--active]");
-    if (args.len == 0) {
+    var active_only = false;
+    var mob: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--active")) {
+            if (active_only) return usage(ctx, "service list [--active] [--mob MOB]");
+            active_only = true;
+        } else if (std.mem.eql(u8, args[i], "--mob")) {
+            i += 1;
+            if (i == args.len or mob != null) return usage(ctx, "service list [--active] [--mob MOB]");
+            mob = args[i];
+        } else return usage(ctx, "service list [--active] [--mob MOB]");
+    }
+    if (!active_only) {
+        if (mob != null) return usage(ctx, "service list [--active] [--mob MOB]");
         const configured = (try servicesConfig(ctx)) orelse return 0;
         var configured_names: std.ArrayList([]const u8) = .empty;
         var ci = configured.iterator();
@@ -609,26 +674,28 @@ fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
         try ctx.out.flush();
         return 0;
     }
-    const root = try serviceRoot(ctx);
-    var dir = servicesDir(ctx, try mobDir(ctx), false) catch |e| switch (e) {
-        error.FileNotFound => return 0,
-        else => return e,
-    };
-    defer dir.close(ctx.io);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(ctx.io)) |entry| if (entry.kind == .directory and validComponent(entry.name)) try names.append(ctx.arena, try ctx.arena.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    const roots = try mobRoots(ctx, mob);
     var active: std.ArrayList([]const u8) = .empty;
-    for (names.items) |name| {
-        const service_dir = try std.fs.path.join(ctx.arena, &.{ root, name });
-        var sub = try privateChild(ctx, dir, name, false, true);
-        defer sub.close(ctx.io);
-        var si = sub.iterate();
-        while (try si.next(ctx.io)) |entry| {
-            if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
-            const endpoint = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
-            if ((try peerPid(ctx.io, endpoint)) != null) try active.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ name, entry.name }));
+    for (roots) |target| {
+        const service_root = try std.fs.path.join(ctx.arena, &.{ target.path, ".services" });
+        var dir = servicesDir(ctx, target.path, false) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return e,
+        };
+        defer dir.close(ctx.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (try it.next(ctx.io)) |entry| if (entry.kind == .directory and validComponent(entry.name)) try names.append(ctx.arena, try ctx.arena.dupe(u8, entry.name));
+        for (names.items) |name| {
+            const service_dir = try std.fs.path.join(ctx.arena, &.{ service_root, name });
+            var sub = try privateChild(ctx, dir, name, false, true);
+            defer sub.close(ctx.io);
+            var si = sub.iterate();
+            while (try si.next(ctx.io)) |entry| {
+                if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
+                const endpoint = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
+                if ((try peerPid(ctx.io, endpoint)) != null) try active.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{s} {s} {s}", .{ target.name, name, entry.name }));
+            }
         }
     }
     std.mem.sort([]const u8, active.items, {}, lessThan);
@@ -650,35 +717,31 @@ fn stopCommand(ctx: Ctx, args: []const []const u8) !u8 {
     }
     if (positional.items.len > 2) return usage(ctx, "service stop [--mob MOB] [NAME [INSTANCE]]");
     for (positional.items) |component| if (!validComponent(component)) return error.InvalidComponent;
-    const root = if (mob) |which| blk: {
-        const name = try std.fmt.allocPrint(ctx.arena, "{s}/lookup", .{which});
-        const parsed = config.mobName(name) orelse return error.InvalidMob;
-        if (!std.mem.eql(u8, parsed, which)) return error.InvalidMob;
-        const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
-        break :blk (try config.mobHome(ctx.arena, ctx.io, dirs, name)) orelse return error.UnknownMob;
-    } else try mobDir(ctx);
-    const services = try std.fs.path.join(ctx.arena, &.{ root, ".services" });
-    var dir = servicesDir(ctx, root, false) catch |e| switch (e) {
-        error.FileNotFound => return 0,
-        else => return e,
-    };
-    defer dir.close(ctx.io);
+    const roots = try mobRoots(ctx, mob);
     var stopped: usize = 0;
-    var names = dir.iterate();
-    while (try names.next(ctx.io)) |name_entry| {
-        if (name_entry.kind != .directory or !validComponent(name_entry.name)) continue;
-        if (positional.items.len > 0 and !std.mem.eql(u8, name_entry.name, positional.items[0])) continue;
-        const service_dir = try std.fs.path.join(ctx.arena, &.{ services, name_entry.name });
-        var instances = try privateChild(ctx, dir, name_entry.name, false, true);
-        defer instances.close(ctx.io);
-        var it = instances.iterate();
-        while (try it.next(ctx.io)) |entry| {
-            if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
-            if (positional.items.len > 1 and !std.mem.eql(u8, entry.name, positional.items[1])) continue;
-            const path = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
-            if (try peerPid(ctx.io, path)) |pid| {
-                std.posix.kill(pid, .INT) catch return error.ServiceSignalFailed;
-                stopped += 1;
+    for (roots) |target| {
+        const services = try std.fs.path.join(ctx.arena, &.{ target.path, ".services" });
+        var dir = servicesDir(ctx, target.path, false) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return e,
+        };
+        defer dir.close(ctx.io);
+        var names = dir.iterate();
+        while (try names.next(ctx.io)) |name_entry| {
+            if (name_entry.kind != .directory or !validComponent(name_entry.name)) continue;
+            if (positional.items.len > 0 and !std.mem.eql(u8, name_entry.name, positional.items[0])) continue;
+            const service_dir = try std.fs.path.join(ctx.arena, &.{ services, name_entry.name });
+            var instances = try privateChild(ctx, dir, name_entry.name, false, true);
+            defer instances.close(ctx.io);
+            var it = instances.iterate();
+            while (try it.next(ctx.io)) |entry| {
+                if (entry.kind != .unix_domain_socket or !validComponent(entry.name)) continue;
+                if (positional.items.len > 1 and !std.mem.eql(u8, entry.name, positional.items[1])) continue;
+                const path = try std.fs.path.join(ctx.arena, &.{ service_dir, entry.name });
+                if (try peerPid(ctx.io, path)) |pid| {
+                    std.posix.kill(pid, .INT) catch return error.ServiceSignalFailed;
+                    stopped += 1;
+                }
             }
         }
     }

@@ -1063,7 +1063,7 @@ fn serviceLifecycle(io: std.Io) !void {
     defer allocator.free(launched);
     const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, launched, "\n"), 10);
     try std.testing.expect(pid > 0);
-    try Cli.expect(&env, &.{ "list", "--active" }, 0, "echo 0\n", "");
+    try Cli.expect(&env, &.{ "list", "--active" }, 0, "tmp echo 0\n", "");
     // No launch command: this must reuse the service after all six connectors exit.
     try Cli.expect(&env, &.{ "connect", "echo", "0" }, 0, "", "");
     const unchanged = try tmp.dir.readFileAlloc(io, "launch", allocator, .limited(32));
@@ -1148,7 +1148,7 @@ fn serviceLifecycle(io: std.Io) !void {
     try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try tmp.dir.statFile(io, ".services/echo/0", .{ .follow_symlinks = false })).kind);
     try tmp.dir.deleteFile(io, "launch");
     try Cli.expect(&env, argv[2..], 0, "", "");
-    try Cli.expect(&env, &.{ "list", "--active" }, 0, "echo 0\n", "");
+    try Cli.expect(&env, &.{ "list", "--active" }, 0, "tmp echo 0\n", "");
     try Cli.expect(&env, &.{ "stop", "echo", "0" }, 0, "", "");
     try Cli.waitStopped(io, address);
     try Cli.expect(&env, &.{ "list", "--active" }, 0, "", "");
