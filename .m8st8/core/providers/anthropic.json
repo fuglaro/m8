@@ -1,4 +1,5 @@
 {
+  "parent": "common",
   "cmd": [
     "m8",
     "url-provider"

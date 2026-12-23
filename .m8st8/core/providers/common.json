@@ -1,0 +1,7 @@
+{
+  "models": [
+    "bash",
+    "-c",
+    "[ -n \"$M8_PROVIDER_models_url\" ] || exit 0\n\"$M8\" url-provider --get \"$M8_PROVIDER_models_url\" | tr ',' '\\n' | sed -En 's/.*\"(id|slug)\" *: *\"([^\"]*)\".*/\\2/p'"
+  ]
+}

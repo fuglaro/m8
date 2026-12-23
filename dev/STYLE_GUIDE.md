@@ -20,9 +20,9 @@ asks of the harness: small, plain, and opinionated only about form.
   * A command reports what happened and leaves what ought to happen to the
     agent definition.
   * What a command may not do is a shield around it, not a condition inside it.
-* Concurrency is processes.
-  * Every artifact is single-threaded, and none of Zig's in-process
-    concurrency is used.
+* Concurrency is processes, by default.
+  * Independent tool calls may opt into bounded in-process threading with
+    `m8(parallelthreads)`; the coordinator records and orders the ledger.
 * Nothing is a dependency that is not the toolchain.
   * `build.zig.zon` declares none, and nothing is vendored or fetched.
 
