@@ -1,7 +1,5 @@
-
 * :toolbox::webfetch
-* :toolbox::webfetch
-  > > Download a web page for viewing.
+  > > Download a web page for viewing
   >
   > :shield:workbench
   > :shield:secure private no-edit-m8-st8
@@ -14,5 +12,5 @@
   > echo "Downloaded for viewing at: ${out#"$PWD"/}"
   > ```
   > * `url` **string**
-  >   The url of the page to download.
+  >   The url of the page to download
 

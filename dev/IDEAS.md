@@ -9,6 +9,11 @@
   Rerun the cold-process cancellation regressions and live MCP tests in Debug
   and ReleaseSafe before considering the workaround retired.
 
+
+* Agent help - instructions / skills inbuilt to help an agent set up new agents ensure:
+ * clearly describe needing to activate toolboxes - this was missed by an agent setting up tess from the MCP.
+ * ensure setting up mcps is covered with using tool-details.
+
 ## Framework
 
 ### Tools

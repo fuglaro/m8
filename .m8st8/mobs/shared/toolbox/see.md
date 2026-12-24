@@ -1,9 +1,7 @@
-
-* :toolbox::see
 * :toolbox::see
   > > Look at an image or PDF file yourself.
-  > > Supported: jpg, jpeg, png, gif, webp, bmp, tif, tiff, pdf.
-  > > Images are shown as a JPEG with the long side at most 2048px.
+  > > Supported: jpg jpeg png gif webp bmp tif tiff pdf.
+  > > Images are shown as a JPEG with the long side at most 2048px
   >
   > :shield:workbench
   > :shield:secure contain-reads airgap
@@ -29,5 +27,5 @@
   > printf '* :link::%s\n  > <%s (%s)\n' "$M8_CALL_ID" "$part" "$hash"
   > ```
   > * `file` **string**
-  >   Path of the image or PDF (relative or absolute).
+  >   Path of the image or PDF (relative or absolute)
 

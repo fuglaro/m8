@@ -1,9 +1,7 @@
-
-* :toolbox::bash
 * :toolbox::bash
   > > Run a bash command.
-  > > Use $TMPDIR instead of /tmp.
-  > :shield:secure contain-writes-soft no-edit-git airgap
+  > > Use $TMPDIR instead of /tmp
+  > :shield:secure contain-writes-soft no-edit-git
   > :shield:contain-env
   > :shield:contain-home
   >
@@ -30,7 +28,7 @@
   > exit "$s"
   > ```
   > * `command` **string**
-  >   The bash command to run.
+  >   The bash command to run
   > * `timeout?` **number**
-  >   Seconds before SIGTERM (default 30), then SIGKILL after 30 more seconds. A timeout returns status 124.
+  >   Seconds before SIGTERM (default 30), then SIGKILL after 30 more seconds. A timeout returns status 124
 

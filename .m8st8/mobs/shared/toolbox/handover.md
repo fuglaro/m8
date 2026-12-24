@@ -1,8 +1,6 @@
 * :toolbox::handover
-* :toolbox::handover
-  > > Refreshes your context for when starting clean from
-  > > a self-prepared handoff file and a history archive file
-  > > would be more effective than continuing to carry the full history. 
+  > > Refreshes your context with a handoff file,
+  > > keeping the previous chat available for reference
   >
   > ```bash records
   > set -euo pipefail
@@ -17,4 +15,4 @@
   > ```
   > * `handoff` **string**
   >   Path to the handoff file you have already written,
-  >   describing everything needed to continue unprompted.
+  >   describing everything needed to continue unprompted

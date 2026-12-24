@@ -1,6 +1,5 @@
-
 * :toolbox::delegate
-  > > Delegate a bounded task with clear objectives, scope, and constraints.
+  > > Delegate a bounded task with clear objectives, scope, and constraints
   >
   > ```bash md
   > if [ -n "${__chatID__:-}" ]; then
@@ -21,12 +20,11 @@
   > fi
   > ```
   > * `mob` **string**
-  >   The mob containing the target agent.
+  >   The mob containing the target agent
   > * `agent` **string**
-  >   The agent name relative to the mob.
+  >   The agent name relative to the mob
   > * `task` **string**
-  >   The task to complete and any relevant scope or constraints.
+  >   The task to complete and any relevant scope or constraints
   > * `chatID?` **string**
-  >   The chat ID to resume, if not starting fresh.
-* :toolbox::delegate
+  >   The chat ID to resume, or to ask for a handoff file, if not starting fresh
 
