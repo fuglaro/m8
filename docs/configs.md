@@ -36,25 +36,23 @@ exclude the system layer.
 
 ## Service configuration
 
-`core/services.json` maps service names to launch commands. Each entry has a
-`command` array (also spelled `argv`) and an optional `environment` object
-mapping variable names to strings. The executable cannot be empty; empty
-arguments after it are preserved.
+`core/services/NAME.json` holds one launch command per file, named by its
+filename. Each file has a `command` array (also spelled `argv`) and an optional
+`environment` object mapping variable names to strings. The executable cannot
+be empty; empty arguments after it are preserved.
 
 ```json
 {
-  "index": {
-    "command": ["my-index-service", "--root", "."],
-    "environment": {
-      "LOG_LEVEL": "info"
-    }
+  "command": ["my-index-service", "--root", "."],
+  "environment": {
+    "LOG_LEVEL": "info"
   }
 }
 ```
 
-The nearest entry for each name wins as a whole; other names remain available
-from farther layers. An explicit launch command overrides only argv, not the
-configured environment.
+The nearest file of each name wins; the same name is never merged, and other
+names remain available from farther layers. An explicit launch command overrides
+only argv, not the configured environment.
 
 See [local services](services.md) for the launch contract and commands, or
 [MCP](mcp.md) for adapter examples.

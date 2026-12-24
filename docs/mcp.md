@@ -7,19 +7,24 @@ command.
 
 ## Connect to a server
 
-Add a named adapter to [`core/services.json`](configs.md#service-configuration):
+Add a named adapter as [`core/services/NAME.json`](configs.md#service-configuration).
+For example, `core/services/repo.json` runs a stdio server:
 
 ```json
 {
-  "repo": {
-    "command": ["m8", "mcp", "stdio", "--", "my-mcp-server", "--root", "."]
-  },
-  "remote": {
-    "command": ["m8", "mcp", "stream"],
-    "environment": {
-      "M8_MCP_url": "[\"printenv\",\"MCP_ENDPOINT\"]",
-      "M8_MCP_token": "[\"my-secret-command\",\"token\"]"
-    }
+  "command": ["m8", "mcp", "stdio", "--", "my-mcp-server", "--root", "."]
+}
+```
+
+For an HTTP adapter, use `core/services/remote.json` and set the connection and
+optional auth via environment:
+
+```json
+{
+  "command": ["m8", "mcp", "stream"],
+  "environment": {
+    "M8_MCP_url": "[\"printenv\",\"MCP_ENDPOINT\"]",
+    "M8_MCP_token": "[\"my-secret-command\",\"token\"]"
   }
 }
 ```

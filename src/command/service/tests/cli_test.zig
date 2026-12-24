@@ -405,18 +405,25 @@ test "service CLI config precedence preserves configured environment and empty a
     defer allocator.free(endpoint);
 
     const project_config = try std.fmt.allocPrint(allocator,
-        "{{\"fixture\":{{\"command\":[\"/bin/sh\",\"-c\",\"printf '%s\\\\n' \\\"$LAYER_VALUE\\\" \\\"$M8_SERVICE_SOCKET\\\" \\\"$#\\\" \\\"$1\\\" > \\\"$M8_MARKER\\\"; printf child-stdout; printf child-stderr >&2; exit 9\",\"fixture\",\"\"],\"environment\":{{\"LAYER_VALUE\":\"project\",\"M8_MARKER\":\"{s}\"}}}}}}",
+        "{{\"command\":[\"/bin/sh\",\"-c\",\"printf '%s\\\\n' \\\"$LAYER_VALUE\\\" \\\"$M8_SERVICE_SOCKET\\\" \\\"$#\\\" \\\"$1\\\" > \\\"$M8_MARKER\\\"; printf child-stdout; printf child-stderr >&2; exit 9\",\"fixture\",\"\"],\"environment\":{{\"LAYER_VALUE\":\"project\",\"M8_MARKER\":\"{s}\"}}}}",
         .{marker},
     );
     defer allocator.free(project_config);
-    const project_services = try std.fs.path.join(allocator, &.{ project_core, "services.json" });
-    defer allocator.free(project_services);
-    try writeTestFile(io, project_services, project_config);
-    const user_services = try std.fs.path.join(allocator, &.{ user_root, "core", "services.json" });
-    defer allocator.free(user_services);
-    try writeTestFile(io, user_services,
-        "{\"farther\":{\"command\":[\"/bin/false\"]},\"fixture\":{\"command\":[\"/bin/false\"]}}",
-    );
+    const project_services_dir = try std.fs.path.join(allocator, &.{ project_core, "services" });
+    defer allocator.free(project_services_dir);
+    try std.Io.Dir.cwd().createDirPath(io, project_services_dir);
+    const project_fixture = try std.fs.path.join(allocator, &.{ project_services_dir, "fixture.json" });
+    defer allocator.free(project_fixture);
+    try writeTestFile(io, project_fixture, project_config);
+    const user_services_dir = try std.fs.path.join(allocator, &.{ user_root, "core", "services" });
+    defer allocator.free(user_services_dir);
+    try std.Io.Dir.cwd().createDirPath(io, user_services_dir);
+    const user_farther = try std.fs.path.join(allocator, &.{ user_services_dir, "farther.json" });
+    defer allocator.free(user_farther);
+    try writeTestFile(io, user_farther, "{\"command\":[\"/bin/false\"]}");
+    const user_fixture = try std.fs.path.join(allocator, &.{ user_services_dir, "fixture.json" });
+    defer allocator.free(user_fixture);
+    try writeTestFile(io, user_fixture, "{\"command\":[\"/bin/false\"]}");
 
     var env = try initServiceEnv(allocator, root);
     defer env.deinit();
@@ -641,11 +648,14 @@ test "service CLI resolves mob-selected stop without stopping current-mob servic
     defer allocator.free(current_marker);
 
     const config_json = try std.fmt.allocPrint(allocator,
-        "{{\"f\":{{\"command\":[\"{s}\",\"service-peer\"],\"environment\":{{\"M8_TEST_LAUNCH_MARKER\":\"{s}\"}}}}}}",
+        "{{\"command\":[\"{s}\",\"service-peer\"],\"environment\":{{\"M8_TEST_LAUNCH_MARKER\":\"{s}\"}}}}",
         .{ options.fixture, target_marker },
     );
     defer allocator.free(config_json);
-    const config_path = try std.fs.path.join(allocator, &.{ root, "core", "services.json" });
+    const config_dir = try std.fs.path.join(allocator, &.{ root, "core", "services" });
+    defer allocator.free(config_dir);
+    try std.Io.Dir.cwd().createDirPath(io, config_dir);
+    const config_path = try std.fs.path.join(allocator, &.{ config_dir, "f.json" });
     defer allocator.free(config_path);
     try writeTestFile(io, config_path, config_json);
 

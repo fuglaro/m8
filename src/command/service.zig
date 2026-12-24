@@ -227,8 +227,8 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\passes the endpoint path on the service process's stdin. Stdin/stdout
         \\bytes are relayed unchanged; EOF half-closes only the socket write side.
         \\
-        \\`connect` starts a service on demand using CMD or core/services.json.
-        \\Configured entries have a `command` argv array and optional string
+        \\`connect` starts a service on demand using CMD or core/services/NAME.json.
+        \\Each config file has a `command` argv array and optional string
         \\`environment` object. Explicit CMD replaces configured argv while keeping
         \\the configured environment. Existing live services are always reused.
         \\
@@ -545,38 +545,57 @@ const ConfiguredService = struct {
     environment: ?std.json.ObjectMap,
 };
 
-/// `core/services.json` uses named objects with `command` (or `argv`) and an
-/// optional string-valued `environment` object. Nearer named entries replace
-/// farther entries, matching core config discovery precedence.
-fn servicesConfig(ctx: Ctx) !?std.json.ObjectMap {
+/// `core/services/NAME.json` uses one named object per file with `command`
+/// (or `argv`) and an optional string-valued `environment` object. A nearer
+/// file of the same name replaces a farther one, matching core config
+/// discovery precedence; names from different layers are never merged.
+fn servicesNames(ctx: Ctx) ![][]const u8 {
     const cores = try config.coreDirs(ctx.arena, ctx.io, ctx.env);
-    var merged: std.json.ObjectMap = .empty;
-    var found = false;
+    var names: std.ArrayList([]const u8) = .empty;
     var i = cores.len;
     while (i > 0) {
         i -= 1;
-        const file = try std.fs.path.join(ctx.arena, &.{ cores[i], "services.json" });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, file, ctx.arena, .unlimited) catch |err| switch (err) {
-            error.FileNotFound => continue,
+        const dir = try std.fs.path.join(ctx.arena, &.{ cores[i], "services" });
+        var handle = std.Io.Dir.cwd().openDir(ctx.io, dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
             else => return err,
         };
-        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, bytes, .{});
-        if (parsed != .object) return error.InvalidServicesConfig;
-        found = true;
-        var it = parsed.object.iterator();
-        while (it.next()) |entry| {
-            if (!validComponent(entry.key_ptr.*)) return error.InvalidServicesConfig;
-            try merged.put(ctx.arena, entry.key_ptr.*, entry.value_ptr.*);
+        defer handle.close(ctx.io);
+        var it = handle.iterate();
+        while (try it.next(ctx.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const name = try ctx.arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]);
+            if (!validComponent(name)) return error.InvalidServicesConfig;
+            var duplicate = false;
+            for (names.items) |existing| if (std.mem.eql(u8, existing, name)) {
+                duplicate = true;
+                break;
+            };
+            if (!duplicate) try names.append(ctx.arena, name);
         }
     }
-    return if (found) merged else null;
+    return names.toOwnedSlice(ctx.arena);
 }
 
 fn configuredService(ctx: Ctx, name: []const u8) !?ConfiguredService {
-    const services = (try servicesConfig(ctx)) orelse return null;
-    const entry = services.get(name) orelse return null;
-    if (entry != .object) return error.InvalidServicesConfig;
-    const command_value = entry.object.get("command") orelse entry.object.get("argv") orelse return error.InvalidServicesConfig;
+    if (!validComponent(name)) return error.InvalidServicesConfig;
+    const cores = try config.coreDirs(ctx.arena, ctx.io, ctx.env);
+    var entry: ?std.json.Value = null;
+    var i = cores.len;
+    while (i > 0) {
+        i -= 1;
+        const dir = try std.fs.path.join(ctx.arena, &.{ cores[i], "services" });
+        const file = try std.fmt.allocPrint(ctx.arena, "{s}/{s}.json", .{ dir, name });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, file, ctx.arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound, error.IsDir => continue,
+            else => return err,
+        };
+        entry = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, bytes, .{});
+    }
+    const value = entry orelse return null;
+    if (value != .object) return error.InvalidServicesConfig;
+    const object = value.object;
+    const command_value = object.get("command") orelse object.get("argv") orelse return error.InvalidServicesConfig;
     if (command_value != .array or command_value.array.items.len == 0) return error.InvalidServicesConfig;
     const argv = try ctx.arena.alloc([]const u8, command_value.array.items.len);
     for (command_value.array.items, argv) |item, *word| {
@@ -585,7 +604,7 @@ fn configuredService(ctx: Ctx, name: []const u8) !?ConfiguredService {
     }
     if (argv[0].len == 0) return error.InvalidServicesConfig;
     var environment: ?std.json.ObjectMap = null;
-    if (entry.object.get("environment") orelse entry.object.get("env")) |env_value| {
+    if (object.get("environment") orelse object.get("env")) |env_value| {
         if (env_value != .object) return error.InvalidServicesConfig;
         environment = env_value.object;
         var it = env_value.object.iterator();
@@ -665,12 +684,10 @@ fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
     }
     if (!active_only) {
         if (mob != null) return usage(ctx, "service list [--active] [--mob MOB]");
-        const configured = (try servicesConfig(ctx)) orelse return 0;
-        var configured_names: std.ArrayList([]const u8) = .empty;
-        var ci = configured.iterator();
-        while (ci.next()) |entry| try configured_names.append(ctx.arena, entry.key_ptr.*);
-        std.mem.sort([]const u8, configured_names.items, {}, lessThan);
-        for (configured_names.items) |name| try ctx.out.print("{s}\n", .{name});
+        const configured_names = try servicesNames(ctx);
+        if (configured_names.len == 0) return 0;
+        std.mem.sort([]const u8, configured_names, {}, lessThan);
+        for (configured_names) |name| try ctx.out.print("{s}\n", .{name});
         try ctx.out.flush();
         return 0;
     }
