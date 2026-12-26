@@ -49,14 +49,31 @@ pub fn handOver(
         if (r.sigil != .link) continue;
         var text: std.ArrayList(u8) = .empty;
         var lines = std.mem.splitScalar(u8, r.content orelse "", '\n');
+        var unreadable: ?[]const u8 = null;
         while (lines.next()) |line| {
             if (std.mem.cutPrefix(u8, line, file_lead)) |named| {
-                try text.print(arena, "{s}{s}\n", .{ hand_lead, try upload(arena, io, dirs, env, cmd, named) });
+                const handed = upload(arena, io, dirs, env, cmd, named) catch |err| switch (err) {
+                    error.UploadFailed => {
+                        unreadable = named;
+                        break;
+                    },
+                    else => return err,
+                };
+                try text.print(arena, "{s}{s}\n", .{ hand_lead, handed });
             } else {
                 try text.print(arena, "{s}\n", .{line});
             }
         }
-        r.content = text.items[0 .. text.items.len - 1];
+        if (unreadable) |named| {
+            r.* = .{
+                .sigil = .user,
+                .content = try std.fmt.allocPrint(arena,
+                    "Could not read attached file at `{s}`",
+                    .{named}),
+            };
+        } else {
+            r.content = text.items[0 .. text.items.len - 1];
+        }
     }
     return out;
 }
@@ -135,13 +152,29 @@ test "a 🔗's files are handed over as the entry's upload says" {
     // Without an upload nothing is handed over, for a codec to refuse.
     try testing.expectEqualStrings("<a.jpeg", try testHand(arena, io, null, "<a.jpeg"));
 
-    try testing.expectError(error.UploadFailed, testHand(arena, io, "exit 1", "<a.jpeg"));
-    // A valid-looking hand-over is discarded when the upload command fails.
-    try testing.expectError(
-        error.UploadFailed,
-        testHand(arena, io, "printf 'image/jpeg ref:partial'; exit 1", "<a.jpeg"),
+    try testing.expectEqualStrings(
+        "Could not read attached file at `a.jpeg`",
+        try testHand(arena, io, "exit 1", "<a.jpeg"),
     );
-    try testing.expectError(error.UploadFailed, testHand(arena, io, "echo file-1", "<a.jpeg"));
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put(upload_var, "test -r \"$1\"");
+    const missing = [_]doc.Record{.{ .sigil = .link, .value = "c1", .content = "<missing-image.jpeg" }};
+    const replaced = try handOver(arena, io, config.Dirs{ .roots = &.{"/kept"} }, &env, &missing);
+    try testing.expectEqual(doc.Sigil.user, replaced[0].sigil);
+    try testing.expectEqualStrings(
+        "Could not read attached file at `missing-image.jpeg`",
+        replaced[0].content.?,
+    );
+    // A valid-looking hand-over is discarded when the upload command fails.
+    try testing.expectEqualStrings(
+        "Could not read attached file at `a.jpeg`",
+        try testHand(arena, io, "printf 'image/jpeg ref:partial'; exit 1", "<a.jpeg"),
+    );
+    try testing.expectEqualStrings(
+        "Could not read attached file at `a.jpeg`",
+        try testHand(arena, io, "echo file-1", "<a.jpeg"),
+    );
 }
 
 test "image tool records use list headers and indented content" {
