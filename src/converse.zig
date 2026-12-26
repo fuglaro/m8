@@ -1171,12 +1171,8 @@ fn answerWithCapture(
     if (args.object.count() != argument_count)
         raw_args = try std.json.Stringify.valueAlloc(arena, args, .{});
 
-    for (tool.properties) |prop| {
-        if (toolbox.locked(tool, prop.name)) continue;
-        if (!prop.required) continue;
-        if (args.object.get(prop.name) == null)
-            return failure(arena, c.id, "'{s}' is required", .{prop.name});
-    }
+    if (toolbox.argumentProblem(tool, args.object)) |problem|
+        return failure(arena, c.id, "'{s}' {s}", .{ problem.name, problem.reason });
 
     // Two ways to say how a tool runs, and neither carries what the call
     // said: an argv is the words it was written as, a block is the script it
@@ -2921,6 +2917,59 @@ test "required top-level enums constrain converted call values before running" {
         try testing.expectEqual(sigil.Sigil.failed, records[0].sigil);
         try testing.expectEqualStrings(case.expected, records[0].content.?);
     }
+}
+
+test "a valid array of tool operations reaches the approval shield and runs unchanged after yes" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const env: std.process.Environ.Map = .init(arena);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const ctx: Ctx = .{
+        .arena = arena,
+        .io = std.testing.io,
+        .mode = .md,
+        .env = &env,
+        .self = @import("test_options").launcher,
+        .args = &.{},
+        .in = "",
+        .out = &out.writer,
+        .err = &out.writer,
+        .tty = null,
+    };
+    const shields: shield.Set = .{ .defs = &.{.{
+        .name = "ask",
+        .steps = &.{.{ .command = &.{ "m8", "ask-shield" } }},
+    }} };
+    const tools = [_]toolbox.Tool{try toolbox.parse(arena, .md, "hf_fs",
+        \\:shield:ask
+        \\`m8` `call` `/bin/sh` `-c` `printf '%s' "$____"`
+        \\* `operations` **object[],minItems:1**
+        \\* `operations.cmd` **ls|cat**
+        \\* `operations.args` **string[]**
+    )};
+    const json = "{\"operations\":[{\"cmd\":\"ls\",\"args\":[\"hf://models/openai-community/gpt2\",\"--limit\",\"3\"]}]}";
+    var call: codec.Call = .{ .id = "c1", .name = "hf_fs", .arguments = json };
+    var how: Went = .settled;
+    const asked = try answer(ctx, "", "", "", shields, &tools, &tools, call, &.{}, &how, null);
+    try std.testing.expectEqual(Went.asked, how);
+    try std.testing.expectEqual(@as(usize, 1), asked.len);
+    try std.testing.expectEqual(doc.Sigil.question, asked[0].sigil);
+    try std.testing.expectEqualStrings("shield_ask,c1", asked[0].value);
+
+    how = .settled;
+    const ran = try answer(ctx, "", "", "", shields, &tools, &tools, call, &.{.{ .who = "shield_ask", .text = "yes" }}, &how, null);
+    try std.testing.expectEqual(Went.settled, how);
+    try std.testing.expectEqual(@as(usize, 2), ran.len);
+    try std.testing.expectEqual(doc.Sigil.result, ran[0].sigil);
+    try std.testing.expectEqualStrings(json, ran[0].content.?);
+    try std.testing.expectEqual(doc.Sigil.ok, ran[1].sigil);
+
+    call.arguments = "{\"operations\":[{\"cmd\":\"ls\",\"args\":[]},{\"args\":[]}]}";
+    const rejected = try answer(ctx, "", "", "", shields, &tools, &tools, call, &.{}, &how, null);
+    try std.testing.expectEqual(@as(usize, 1), rejected.len);
+    try std.testing.expectEqual(doc.Sigil.failed, rejected[0].sigil);
+    try std.testing.expectEqualStrings("'operations.cmd' is required", rejected[0].content.?);
 }
 
 test "called renders JSON arguments without a tool schema" {

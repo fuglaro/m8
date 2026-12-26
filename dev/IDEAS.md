@@ -18,10 +18,9 @@
 
 ### Tools
 
-* MCP - Test with Blender. Test with web service.
-
 ## Distribution
 
+* Self included setup.
 
 * Benchmarks.
 

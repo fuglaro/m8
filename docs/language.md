@@ -108,7 +108,7 @@ once and receives the names as one space-separated argument. See [Shields](shiel
 * Required top-level tool enums are checked before the command runs,
   using the converted argument strings (so `true` and `"true"` match the
   same enum item).
-* Optional enums, nested fields, and enum arrays are not checked.
+* Optional enums, nested enums, and enum arrays are not checked.
 
 Query:
 

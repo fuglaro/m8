@@ -298,7 +298,7 @@ fn projectResult(ctx: api.Ctx, result: std.json.Value) !u8 {
                 }
                 if (metadata.count() > 0) {
                     const metadata_value: std.json.Value = .{ .object = metadata };
-                    try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .content = try std.json.Stringify.valueAlloc(ctx.arena, metadata_value, .{}) });
+                    try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .value = ctx.call_id, .content = try std.json.Stringify.valueAlloc(ctx.arena, metadata_value, .{}) });
                 }
             }
         } else if (std.mem.eql(u8, kind.string, "image") or std.mem.eql(u8, kind.string, "audio")) {
@@ -311,22 +311,22 @@ fn projectResult(ctx: api.Ctx, result: std.json.Value) !u8 {
             var metadata = block.object;
             _ = metadata.swapRemove("data");
             try metadata.put(ctx.arena, "savedPath", .{ .string = path });
-            try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .content = try jsonFence(ctx.arena, .{ .object = metadata }) });
+            try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .value = ctx.call_id, .content = try jsonFence(ctx.arena, .{ .object = metadata }) });
         } else {
             // Emit a usable reference when present, and retain the complete block
             // (including extensions/annotations) as JSON without fetching it.
             const reference = get(block, "uri") orelse if (get(block, "resource")) |r| get(r, "uri") else null;
             if (reference) |uri| if (uri == .string) {
-                try doc.write(ctx.out, ctx.mode, .{ .sigil = .link, .content = try std.fmt.allocPrint(ctx.arena, "<{s}", .{uri.string}) });
+                try doc.write(ctx.out, ctx.mode, .{ .sigil = .link, .value = ctx.call_id, .content = try std.fmt.allocPrint(ctx.arena, "<{s}", .{uri.string}) });
             };
-            try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .content = try std.json.Stringify.valueAlloc(ctx.arena, block, .{}) });
+            try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .value = ctx.call_id, .content = try std.json.Stringify.valueAlloc(ctx.arena, block, .{}) });
         }
     }
     if (get(result, "structuredContent")) |structured| {
-        try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .content = try jsonFence(ctx.arena, structured) });
+        try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .value = ctx.call_id, .content = try jsonFence(ctx.arena, structured) });
     }
     if (get(result, "_meta")) |metadata| {
-        try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .content = try std.json.Stringify.valueAlloc(ctx.arena, metadata, .{}) });
+        try doc.write(ctx.out, ctx.mode, .{ .sigil = .scroll, .value = ctx.call_id, .content = try std.json.Stringify.valueAlloc(ctx.arena, metadata, .{}) });
     }
     if (is_error) {
         try doc.write(ctx.out, ctx.mode, .{ .sigil = .failed, .value = ctx.call_id, .content = "MCP tool reported isError: true" });
@@ -371,7 +371,9 @@ fn runInner(ctx: api.Ctx, args: []const []const u8) !u8 {
         try call_params.put(ctx.arena, "name", .{ .string = name });
         if (p == .object) try call_params.put(ctx.arena, "arguments", p);
         const result = try invoke(ctx, args[sep + 1 ..], "tools/call", .{ .object = call_params });
-        return projectResult(ctx, result);
+        var answering = ctx;
+        if (answering.call_id.len == 0) answering.call_id = ctx.env.get("M8_CALL_ID") orelse "";
+        return projectResult(answering, result);
     }
     return Error.InvalidArguments;
 }

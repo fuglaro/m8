@@ -1,0 +1,6 @@
+{
+  "command": ["m8", "mcp", "stream"],
+  "environment": {
+    "M8_MCP_url": "[\"printf\",\"%s\",\"https://huggingface.co/mcp\"]"
+  }
+}

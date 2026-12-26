@@ -114,7 +114,7 @@ pub const Answer = enum {
     /// does.
     scrolled,
     /// Records the program wrote itself, such as a 🔗, with the verdict under
-    /// them. What `m8 call --no-wrap` does.
+    /// them if missing. What `m8 call --no-wrap` does.
     unwrapped,
     /// Passed through exactly as it stands. The caller reads the records; it
     /// neither needs nor receives framing from here.
@@ -168,6 +168,10 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
         .frame = how == .framed or how == .scrolled,
         .sigil = if (how == .scrolled) .scroll else .result,
     };
+    var verdict_diag: doc.Diagnostic = .{};
+    var parser: doc.Parser = .{ .arena = ctx.arena, .diag = &verdict_diag };
+    var verdict: Verdict = .{ .id = ctx.call_id };
+    var read_verdict = how == .unwrapped;
     var complaint: Tail = .{};
 
     // Read as much at a time as anything else here does. Everything is tossed
@@ -181,6 +185,9 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
     while (pipes.fill(window, .none)) |_| {
         const out = wholeChars(pipes.reader(0).buffered());
         if (out.len > 0) {
+            if (read_verdict) parser.feed(out, &verdict) catch {
+                read_verdict = false;
+            };
             try said.write(out);
             try ctx.out.flush();
             pipes.reader(0).toss(out.len);
@@ -202,7 +209,14 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
     }
     try pipes.checkAnyError();
     // The stream stopped, so what is left is a character that never finished.
-    try said.write(pipes.reader(0).buffered());
+    const rest = pipes.reader(0).buffered();
+    try said.write(rest);
+    if (read_verdict) {
+        const completed = if (parser.feed(rest, &verdict)) |_| parser.finish(&verdict) else |err| err;
+        completed catch {
+            read_verdict = false;
+        };
+    }
 
     const code = status(try child.wait(ctx.io));
     const wrote = try said.finish();
@@ -227,6 +241,7 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
     // The verdict, which is only knowable now. Everything the tool said is
     // already written and already gone.
     if (wrote and !said.ended) try ctx.out.writeByte('\n');
+    if (read_verdict and verdict.found) return code;
     if (code == 0) {
         try doc.write(ctx.out, ctx.mode, .{ .sigil = .ok, .value = ctx.call_id });
         return 0;
@@ -242,6 +257,21 @@ fn spawn(ctx: Ctx, argv: []const []const u8, how: Answer, cwd: ?[]const u8, diag
     });
     return code;
 }
+
+/// Recognize an explicit verdict in passthrough output without holding its
+/// body or delaying display. With no matching verdict, the exit code still
+/// supplies one, including when the child failed without writing records.
+const Verdict = struct {
+    id: []const u8,
+    found: bool = false,
+
+    pub fn begin(v: *Verdict, sigil: doc.Sigil, value: []const u8) error{}!void {
+        if ((sigil == .ok or sigil == .failed) and std.mem.eql(u8, value, v.id)) v.found = true;
+    }
+    pub fn line(_: *Verdict) error{}!void {}
+    pub fn text(_: *Verdict, _: []const u8) error{}!void {}
+    pub fn end(_: *Verdict) error{}!void {}
+};
 
 /// `bytes` up to its last whole character. A character is at most four
 /// bytes, so only the last three can belong to one that is unfinished.
@@ -436,7 +466,7 @@ fn page(ctx: Ctx, w: *std.Io.Writer) !void {
         \\               the working directory.
         \\  --md         Write the answer as a 📜 markdown document.
         \\  --no-wrap    Pass through stdout records (for example, 🔗 files)
-        \\               and add the verdict.
+        \\               and add the verdict if the child did not write one.
         \\
         \\PROGRAM ENVIRONMENT:
         \\

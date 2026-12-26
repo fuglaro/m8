@@ -328,6 +328,40 @@ pub fn stripLocked(arena: Allocator, tool: Tool, args: std.json.Value) Allocator
     return .{ .object = object };
 }
 
+pub const ArgumentProblem = struct {
+    name: []const u8,
+    reason: []const u8,
+};
+
+/// Check required keys in the same object scopes as the advertised schema.
+/// Only object containers are checked for shape here; scalar checks and
+/// additional schema constraints are not part of this presence check.
+pub fn argumentProblem(tool: Tool, args: std.json.ObjectMap) ?ArgumentProblem {
+    return objectProblem(tool, args, "");
+}
+
+fn objectProblem(tool: Tool, object: std.json.ObjectMap, prefix: []const u8) ?ArgumentProblem {
+    for (tool.properties) |prop| {
+        const key = segment(prop.name, prefix) orelse continue;
+        if (locked(tool, prop.name)) continue;
+        const value = object.get(key) orelse {
+            if (prop.required) return .{ .name = prop.name, .reason = "is required" };
+            continue;
+        };
+        if (std.mem.eql(u8, prop.type, "object")) {
+            if (value != .object) return .{ .name = prop.name, .reason = "must be an object" };
+            if (objectProblem(tool, value.object, prop.name)) |problem| return problem;
+        } else if (std.mem.eql(u8, prop.type, "object[]")) {
+            if (value != .array) return .{ .name = prop.name, .reason = "must be an array of objects" };
+            for (value.array.items) |item| {
+                if (item != .object) return .{ .name = prop.name, .reason = "must contain only objects" };
+                if (objectProblem(tool, item.object, prop.name)) |problem| return problem;
+            }
+        }
+    }
+    return null;
+}
+
 /// env spelling, the whole call as JSON, and which call it is.
 ///
 /// A scalar is a string, a number or a boolean — what a shell can read as a
@@ -885,6 +919,37 @@ test "enums, arrays and nesting reach the wire" {
     try testing.expect(std.mem.indexOf(u8, got, "\"depth\":{\"type\":\"integer\"}") != null);
     // The nested required list holds the child, and the outer one does not.
     try testing.expect(std.mem.indexOf(u8, got, "\"required\":[\"depth\"]") != null);
+}
+
+test "required children are checked within present objects and array items" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const tool = try parse(arena, .md, "t",
+        \\* `opts?` **object**
+        \\* `opts.depth` **integer**
+        \\* `opts.filters?` **object[]**
+        \\* `opts.filters.name` **string**
+    );
+    const cases = [_]struct { json: []const u8, name: ?[]const u8 = null, reason: []const u8 = "is required" }{
+        .{ .json = "{}" },
+        .{ .json = "{\"opts\":{\"depth\":1,\"filters\":[]}}" },
+        .{ .json = "{\"opts\":{\"depth\":1,\"filters\":[{\"name\":\"on\"}]}}" },
+        .{ .json = "{\"opts\":{},\"opts.depth\":1}", .name = "opts.depth" },
+        .{ .json = "{\"opts\":{\"depth\":1,\"filters\":[{}]}}", .name = "opts.filters.name" },
+        .{ .json = "{\"opts\":null}", .name = "opts", .reason = "must be an object" },
+        .{ .json = "{\"opts\":{\"depth\":1,\"filters\":{}}}", .name = "opts.filters", .reason = "must be an array of objects" },
+        .{ .json = "{\"opts\":{\"depth\":1,\"filters\":[null]}}", .name = "opts.filters", .reason = "must contain only objects" },
+    };
+    for (cases) |case| {
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.json, .{});
+        const problem = argumentProblem(tool, args.object);
+        if (case.name) |name| {
+            try testing.expect(problem != null);
+            try testing.expectEqualStrings(name, problem.?.name);
+            try testing.expectEqualStrings(case.reason, problem.?.reason);
+        } else try testing.expect(problem == null);
+    }
 }
 
 test "extras after the type reach the wire as written, before m8's own keys" {

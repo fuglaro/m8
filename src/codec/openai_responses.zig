@@ -210,6 +210,7 @@ fn writeInput(arena: Allocator, s: *std.json.Stringify, records: []const doc.Rec
                     }
                     if (claimed[at]) continue;
                     const id = std.mem.trim(u8, item.value, " \t");
+                    if (id.len == 0) continue; // No call to attach a legacy untagged receipt to.
                     const answer = try answerTo(arena, records, claimed, at, id);
                     try writeFunctionOutput(s, try call_identity.providerId(arena, id), answer);
                 }
@@ -218,6 +219,7 @@ fn writeInput(arena: Allocator, s: *std.json.Stringify, records: []const doc.Rec
             .result, .scroll, .link, .ok, .failed => {
                 if (claimed[i]) continue;
                 const id = std.mem.trim(u8, r.value, " \t");
+                if (id.len == 0) continue;
                 const answer = try answerTo(arena, records, claimed, i, id);
                 try writeFunctionOutput(s, id, answer);
             },
@@ -1181,6 +1183,25 @@ test "a call answered twice is one output, and a failure keeps only what it said
     try testing.expectEqualStrings("function_call_output", field(input[1], "type").string);
     try testing.expectEqualStrings("part one\nnope", field(input[1], "output").string);
     try testing.expect(input[1].object.get("is_error") == null);
+}
+
+test "untagged legacy MCP records do not become Responses outputs after approval" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const records: []const doc.Record = &.{
+        .{ .sigil = .call, .value = "hf_fs,batch1234567:call_1", .content = "* arguments `{}`" },
+        .{ .sigil = .question, .value = "shield_ask,batch1234567:call_1", .content = "run this?" },
+        .{ .sigil = .exclaim, .value = "shield_ask,batch1234567:call_1", .content = "yes" },
+        .{ .sigil = .result, .content = "missing operations" },
+        .{ .sigil = .failed, .content = "MCP tool reported isError: true" },
+        .{ .sigil = .failed, .value = "batch1234567:call_1", .content = "Failed with exit code 1" },
+    };
+    const v = try requestOf(a.allocator(), records, .{ .model = "gpt-5.5" });
+    const input = field(v, "input").array.items;
+    try testing.expectEqual(@as(usize, 2), input.len);
+    try testing.expectEqualStrings("function_call_output", field(input[1], "type").string);
+    try testing.expectEqualStrings("call_1", field(input[1], "call_id").string);
+    try testing.expectEqualStrings("Failed with exit code 1", field(input[1], "output").string);
 }
 
 test "a thought goes out only when it is signed, with the id this api needs" {

@@ -231,6 +231,53 @@ test "MCP tool-call projects mixed error content and retains saved binary data" 
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3 }, &image);
 }
 
+test "approved MCP call carries JSON and emits one tagged verdict through call no-wrap" {
+    const root = try @import("../../../testing/test_tmp.zig").make(allocator, std.testing.io, "mcp-protocol-approved");
+    defer {
+        Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+        allocator.free(root);
+    }
+    var env = try environment(root);
+    defer env.deinit();
+    const id = "batch1234567:call_1";
+    try env.put("M8_CALL_ID", id);
+    const argv: []const []const u8 = &.{
+        "ask-shield",       "ask", options.launcher, "call",         "--no-wrap", "m8", "mcp", "tool-call", "echo",
+        "{{|--arguments}}", "--",  options.fixture,  "mcp-protocol",
+    };
+    try env.put("____", "{\"message\":\"hello\",\"operations\":[{\"cmd\":\"ls\",\"args\":[\"hf://models/gpt2\"]}]}");
+    const asked = try cli(argv, "", &env);
+    defer asked.deinit();
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 75 }, asked.term);
+    try std.testing.expectEqualStrings("", asked.stdout);
+    try std.testing.expect(std.mem.startsWith(u8, asked.stderr, "QUESTION:shield_ask:"));
+
+    try env.put("M8_EXCLAMATION_1_ask", "no");
+    const denied = try cli(argv, "", &env);
+    defer denied.deinit();
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 75 }, denied.term);
+    try std.testing.expectEqualStrings("", denied.stdout);
+
+    try env.put("M8_EXCLAMATION_1_ask", "yes");
+    const failed = try cli(argv, "", &env);
+    defer failed.deinit();
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, failed.term);
+    try std.testing.expect(std.mem.indexOf(u8, failed.stdout, "hf://models/gpt2") != null);
+    const doc = @import("../../../m8/doc.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var diagnostic: doc.Diagnostic = .{};
+    const records = try doc.parse(arena_state.allocator(), failed.stdout, &diagnostic);
+    var verdicts: usize = 0;
+    for (records) |record| {
+        try std.testing.expectEqualStrings(id, record.value);
+        if (record.sigil == .failed or record.sigil == .ok) verdicts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), verdicts);
+    try std.testing.expectEqual(doc.Sigil.failed, records[records.len - 1].sigil);
+    try std.testing.expectEqualStrings("MCP tool reported isError: true", records[records.len - 1].content.?);
+}
+
 fn commandWords(arena: std.mem.Allocator, output: []const u8) ![][]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
