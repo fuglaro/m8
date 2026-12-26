@@ -1,5 +1,6 @@
 {
   "parent": "openai-responses",
+  "encode": ["python3", "-c", "import datetime, hashlib, json, os, subprocess, sys\np = subprocess.run([os.environ['M8'], 'encode', 'openai-responses'], stdout=subprocess.PIPE)\nif p.returncode:\n    sys.exit(p.returncode if p.returncode > 0 else 128 - p.returncode)\nif os.environ.get('M8_MOB_DIR') and (scratch := os.environ.get('TMPDIR')):\n    row = dict(time=datetime.datetime.now(datetime.timezone.utc).isoformat(), chat=os.environ.get('M8_CHAT'), bytes=len(p.stdout), sha256=hashlib.sha256(p.stdout).hexdigest())\n    try:\n        fd = os.open(os.path.join(scratch, 'codex-request-hashes.jsonl'), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)\n        try:\n            os.write(fd, (json.dumps(row) + '\\n').encode())\n        finally:\n            os.close(fd)\n    except OSError as e:\n        print(f'm8: could not record Codex request hash: {e}', file=sys.stderr)\nsys.stdout.buffer.write(p.stdout)"],
   "param_include": ["reasoning.encrypted_content"],
   "url": ["echo", "https://chatgpt.com/backend-api/codex/responses"],
   "models_url": "https://chatgpt.com/backend-api/codex/models?client_version=999.0.0",

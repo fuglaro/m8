@@ -1,0 +1,11 @@
+{
+  "command": [
+    "m8",
+    "mcp",
+    "stdio",
+    "--",
+    "sh",
+    "-c",
+    "set -eu\n\n: \"${TMPDIR:?m8 must set TMPDIR for the crew workspace}\"\nexport UV_CACHE_DIR=\"${TMPDIR%/}/uv-cache\"\nrepo=\"${TMPDIR%/}/blender_mcp\"\nif [ ! -d \"$repo/.git\" ]; then\n  if [ -e \"$repo\" ]; then\n    echo \"Blender MCP destination exists but is not a git checkout: $repo\" >&2\n    exit 1\n  fi\n  git clone https://projects.blender.org/lab/blender_mcp.git \"$repo\"\nfi\n\nexec uv run --directory \"$repo/mcp\" --python 3.12 blender-mcp\n"
+  ]
+}
