@@ -48,7 +48,6 @@ fn run(ctx: Ctx) !u8 {
     }
     const c = codec.find(name) orelse {
         try ctx.err.print("m8 encode: no format named '{s}'\n", .{name});
-        try help(ctx, ctx.err);
         try ctx.err.flush();
         return 1;
     };
@@ -296,6 +295,18 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\
     );
     try codec.list(w);
+}
+
+test "encode reports an unavailable format in one line" {
+    const Invocation = @import("../command_input_test.zig").Invocation;
+    var invocation = try Invocation.init();
+    defer invocation.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try command.run(invocation.ctx(&.{"not-a-format"}, null)));
+    try std.testing.expectEqualStrings("", invocation.out.written());
+    try std.testing.expectEqualStrings(
+        "m8 encode: no format named 'not-a-format'\n",
+        invocation.err.written(),
+    );
 }
 
 test "encode locates nested include errors and both tool owners" {

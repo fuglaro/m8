@@ -80,7 +80,6 @@ fn run(ctx: Ctx) !u8 {
     }
     const c = codec.find(ctx.args[0]) orelse {
         try ctx.err.print("m8 parse: no format named '{s}'\n", .{ctx.args[0]});
-        try help(ctx, ctx.err);
         try ctx.err.flush();
         return 1;
     };
@@ -510,7 +509,10 @@ test "parse rejects missing and unknown formats without consuming input" {
         try std.testing.expectEqual(@as(u8, 1), try command.run(invocation.ctx(case.args, &input)));
         try std.testing.expectEqualStrings("unconsumed", input.buffered());
         try std.testing.expectEqualStrings("", invocation.out.written());
-        try std.testing.expect(std.mem.startsWith(u8, invocation.err.written(), case.diagnostic));
+        if (case.args.len == 0)
+            try std.testing.expect(std.mem.startsWith(u8, invocation.err.written(), case.diagnostic))
+        else
+            try std.testing.expectEqualStrings(case.diagnostic, invocation.err.written());
     }
 }
 
