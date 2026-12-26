@@ -158,7 +158,7 @@ pub const Sigil = enum {
     /// every reader is handed the literal text. An empty line carries none.
     pub fn indent(s: Sigil) []const u8 {
         return switch (s) {
-            .result, .failed => "    ",
+            .result, .failed, .exclaim => "    ",
             else => "",
         };
     }

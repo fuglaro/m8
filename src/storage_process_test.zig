@@ -409,3 +409,43 @@ test "interrupted rendered say saves a submission before any provider reply" {
         try t.expect(std.mem.indexOf(u8, saved.out, "(no response)") == null);
     }
 }
+
+test "say highlights a live approval answer like a receipt" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+    try put(try path(a, &.{ s.root, "project/core/highlights.txt" }), "indent:fg123\n");
+    try put(try path(a, &.{ s.root, "project/mobs/demo/approval.md" }),
+        \\* :brain::/toy/runner
+        \\
+        \\* :shield::ask
+        \\  > `m8` `ask-shield`
+        \\
+        \\* :shield::ask
+        \\
+        \\* :toolbox::approve
+        \\  > `m8` `call` `/bin/echo` `approved`
+        \\
+        \\* :toolbox::approve
+        \\
+    );
+    try s.expect(&.{ "say", "-r", ":demo/approval", "RUN;;;approve" }, "▐ ❓:shield_ask,");
+    const raw = try s.run(&.{ "say", "--no-send", ":demo/approval", "yes" });
+    try t.expect(raw.ok);
+    try t.expect(std.mem.indexOf(u8, raw.out, "  >     yes\n") != null);
+    try t.expect(std.mem.indexOfScalar(u8, raw.out, 0x1b) == null);
+
+    const answered = try s.run(&.{ "say", "-r", ":demo/approval", "yes" });
+    try t.expect(answered.ok);
+    const exclaim = std.mem.indexOf(u8, answered.out, "▐ ❗:shield_ask,") orelse return error.MissingApprovalAnswer;
+    const receipt = std.mem.indexOf(u8, answered.out, "▐ 🧾:") orelse return error.MissingToolReceipt;
+    try t.expect(exclaim < receipt);
+    try t.expect(std.mem.indexOf(u8, answered.out[receipt..], "│     \x1b[0;38;5;123mapproved\x1b[0m") != null);
+    try t.expect(std.mem.indexOf(u8, answered.out[exclaim..receipt], "│     \x1b[0;38;5;123myes\x1b[0m") != null);
+}

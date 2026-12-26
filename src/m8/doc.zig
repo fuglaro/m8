@@ -21,8 +21,8 @@
 //!
 //! A sigil may also ask for its lines to be indented inside the quote, as 🧾
 //! does so that a renderer shows what a tool said as code. That indent is
-//! framing too: written and stripped here, and an error when missing, except
-//! on an empty line, which carries nothing to indent.
+//! framing too: written and stripped here. A bare quote needs no indent,
+//! and an unindented ❗ is accepted for older ledgers.
 //!
 //! What a content block *means* is decided by the sigil above it, and none of
 //! that is known here. A prose block is handed back as bytes; a structured one
@@ -421,11 +421,15 @@ pub const Parser = struct {
             try h.line();
             if (line.len > bareLead(mode).len) {
                 const text = line[lead(mode).len..];
-                if (!std.mem.startsWith(u8, text, s.indent())) {
+                if (std.mem.startsWith(u8, text, s.indent())) {
+                    try h.text(text[s.indent().len..]);
+                } else if (s == .exclaim) {
+                    // Older ledgers carry answers without a literal indent.
+                    try h.text(text);
+                } else {
                     p.diag.* = .{ .line = line_no, .detail = "this sigil's content is indented four spaces" };
                     return error.MissingIndent;
                 }
-                try h.text(text[s.indent().len..]);
             }
             return;
         }
@@ -577,8 +581,8 @@ fn looked(mode: Mode, look: ?Look, s: Sigil) ?Look {
     const l = look orelse return null;
     if (mode != .m8 or !(l.color or l.reflow)) return null;
     return switch (s) {
-        .scroll, .bot, .thought, .call => l,
-        .result, .failed => blk: {
+        .scroll, .bot, .thought, .call, .question => l,
+        .result, .failed, .exclaim => blk: {
             var literal = l;
             literal.literal = true;
             literal.reflow = false;
@@ -812,17 +816,19 @@ test "a document fed a byte at a time reads as it does whole" {
     try testing.expectEqualStrings("last", whole[3].content.?);
 }
 
-test "a receipt and failure are indented four spaces, and an empty line carries none" {
+test "literal blocks are indented four spaces, and an empty line carries none" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
     const src = "* :receipt::c1\n  >     one\n  >\n  >       two\n\n" ++
         "* :no_entry_sign::c1\n  >     failed\n  >\n  >       detail\n\n" ++
-        "* :scroll::c1\n  > # three\n";
+        "* :scroll::c1\n  > # three\n\n" ++
+        "* :exclamation::tool,c1\n  >     **yes**\n  >\n  >       detail\n";
     const recs = try parse(a.allocator(), src, &diag);
     try testing.expectEqualStrings("one\n\n  two", recs[0].content.?);
     try testing.expectEqualStrings("failed\n\n  detail", recs[1].content.?);
     try testing.expectEqualStrings("# three", recs[2].content.?);
+    try testing.expectEqualStrings("**yes**\n\n  detail", recs[3].content.?);
 
     var out: std.Io.Writer.Allocating = .init(a.allocator());
     try writeAll(&out.writer, .md, recs);
@@ -984,8 +990,8 @@ test "a streamed body round trips back through the parser" {
     try testing.expectEqualStrings(content, recs[0].content.?);
 }
 
-test "literal receipts and failures use the indent style without markdown or reflow" {
-    for ([_]Sigil{ .result, .failed }) |s| {
+test "literal receipts, failures and answers use the indent style without markdown or reflow" {
+    for ([_]Sigil{ .result, .failed, .exclaim }) |s| {
         var a: std.heap.ArenaAllocator = .init(testing.allocator);
         defer a.deinit();
         var look: Look = .{ .width = 8 };
@@ -1011,4 +1017,27 @@ test "literal receipts and failures use the indent style without markdown or ref
         try cw.finish();
         try testing.expectEqualStrings(whole.written(), streamed.written());
     }
+}
+
+test "older answers without literal indentation still parse" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const recs = try parse(a.allocator(), "* :exclamation::shield_ask,c1\n  > yes\n", &diag);
+    try testing.expectEqualStrings("yes", recs[0].content.?);
+}
+
+test "questions highlight strong text and code spans" {
+    var buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var look: Look = .{};
+    look.palette.strong = .{ .fg = 123 };
+    look.palette.code = .{ .fg = 124 };
+    try writeLooking(&out, .m8, look, .{
+        .sigil = .question,
+        .value = "shield_ask,c1",
+        .content = "**run this?** [yes/no]\n`m8 call`",
+    });
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[0;38;5;123m**run this?**\x1b[0m [yes/no]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[0;38;5;124m`m8 call`\x1b[0m") != null);
 }

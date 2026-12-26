@@ -325,9 +325,10 @@ Exactly one space follows the quote and is stripped,
 so content is verbatim and a line that looks like a
 record is only a line. Missing that space is an
 error. A bare quote with no space is an empty
-content line. A 🧾's lines are indented four spaces
-more, which is stripped the same way; missing them is
-an error too, except on an empty line. A fully blank line closes the block.
+content line. 🧾, 🚫 and ❗ are indented four spaces
+more, which is stripped the same way. Empty lines need no indent,
+and older ledgers may carry unindented ❗ answers.
+A fully blank line closes the block.
 Headers may follow one another without a blank line;
 writers may use blank lines between records for
 readability.

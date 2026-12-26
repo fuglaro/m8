@@ -211,11 +211,13 @@ fn run(given: Ctx) !u8 {
     // Rendered submissions belong in scrollback even when stdin is a pipe
     // (as it is under riff). Only the padding is for terminal input echo.
     if (ctx.mode == .m8 and !o.answer and !o.unwrap) {
+        const submission = said.?;
+        const look: ?doc.Look = if (submission.sigil == .exclaim) try config.highlights(arena, io, ctx.env) else null;
         if (terminal) try ctx.out.writeAll("  \n");
         // The agent reference and submission are separate records; user
         // submissions open a paragraph of their own.
         try ctx.out.writeByte('\n');
-        try doc.write(ctx.out, .m8, said.?);
+        try doc.writeLooking(ctx.out, .m8, look, submission);
         try ctx.out.flush();
     }
     var document: std.Io.Writer.Allocating = .init(arena);

@@ -250,7 +250,11 @@ test "approved MCP call carries JSON and emits one tagged verdict through call n
     defer asked.deinit();
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 75 }, asked.term);
     try std.testing.expectEqualStrings("", asked.stdout);
-    try std.testing.expect(std.mem.startsWith(u8, asked.stderr, "QUESTION:shield_ask:"));
+    const command = try std.mem.join(allocator, " ", argv[2..]);
+    defer allocator.free(command);
+    const question = try std.fmt.allocPrint(allocator, "QUESTION:shield_ask: **run this?** [yes/no]\n`{s}`\n", .{command});
+    defer allocator.free(question);
+    try std.testing.expectEqualStrings(question, asked.stderr);
 
     try env.put("M8_EXCLAMATION_1_ask", "no");
     const denied = try cli(argv, "", &env);

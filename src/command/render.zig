@@ -45,8 +45,8 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\
         \\RENDERED OUTPUT:
         \\
-        \\📜, 🤖, 💭 and 📲 blocks are highlighted as Markdown and long lines
-        \\are wrapped with their quote and indent. 🧾 and 🚫 blocks use literal
+        \\📜, 🤖, 💭, 📲 and ❓ blocks are highlighted as Markdown and long lines
+        \\are wrapped with their quote and indent. 🧾, 🚫 and ❗ blocks use literal
         \\indent, without Markdown or wrapping.
         \\
         \\OPTIONS:

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const api = @import("../api.zig");
+const markdown = @import("../m8/markdown.zig");
 const wrapping = @import("shield/wrapping.zig");
 const Ctx = api.Ctx;
 
@@ -27,9 +28,9 @@ fn run(ctx: Ctx) !u8 {
     const said = ctx.env.get(try std.fmt.allocPrint(ctx.arena, "{s}1_{s}", .{ api.exclamation, name }));
 
     const answer = std.mem.trim(u8, said orelse {
-        try ctx.err.print("{s}{s}{s}: run this? [yes/no]\n{s}\n", .{
-            api.ask_lead, api.asks_shield, name, try std.mem.join(ctx.arena, " ", w.argv),
-        });
+        try ctx.err.print("{s}{s}{s}: **run this?** [yes/no]\n", .{ api.ask_lead, api.asks_shield, name });
+        try markdown.writeSpan(ctx.err, try std.mem.join(ctx.arena, " ", w.argv));
+        try ctx.err.writeByte('\n');
         return api.ask_exit;
     }, " \t\r\n");
 

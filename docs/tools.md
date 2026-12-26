@@ -246,7 +246,7 @@ conversation.
 │ deploy to prod?
 
 ▐ ❗:tool,c1
-│ yes
+│     yes
 
 ▐ 🧾:c1
 │     deployed
@@ -260,7 +260,7 @@ conversation.
 >   > deploy to prod?
 >
 > * :exclamation::tool,c1
->   > yes
+>   >     yes
 >
 > * :receipt::c1
 >   >     deployed
@@ -276,12 +276,16 @@ conversation.
   * Every shield receives one names argument before the command it wraps.
     It defaults to the shield's identity (`ask` here); activation names
     replace that default. `ask-shield` makes it safe for question/answer IDs.
+  * `ask-shield` puts **run this?** [yes/no] above the command,
+    which it shows as an inline code span.
 * The ❓ says who asked and of which call: `❓tool,c1`.
+  * Its content is rendered as Markdown.
 * The run stops on the ❓.
   * Calls the model made alongside it are written down
     first, unanswered.
   * No model is told anything: the call is still owed.
 * Whatever is said next is the ❗, to whoever asked.
+  * Its content is indented and rendered literally, like a 🧾.
   * It takes the place of a 🙋 whenever a ledger ends in a ❓.
   * Whoever says it is who answered. A person, a script
     and another agent are all the same to m8.
