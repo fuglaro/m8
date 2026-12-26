@@ -6,7 +6,7 @@
   > :shield:secure airgap
 
 * :compass::
-  > - the Blender MCP service starts on demand and bootstraps its checkout and Python environment automatically; use the Blender tools directly, and report a connection error if Blender's MCP add-on is not running
+  > Use the Blender tools directly.
 
 * :toolbox::blender-scene
 * :toolbox::blender-scene
