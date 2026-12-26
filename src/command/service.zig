@@ -218,7 +218,7 @@ pub fn relayFd(io: std.Io, fd: c_int, input_fd: c_int, output_fd: c_int) !void {
 fn help(ctx: Ctx, w: *std.Io.Writer) !void {
     _ = ctx;
     try w.writeAll(
-        \\  m8 service connect NAME INSTANCE [-- CMD ...]
+        \\  m8 service connect [--mob MOB] NAME INSTANCE [-- CMD ...]
         \\  m8 service send [REQUEST] -- CMD ...
         \\  m8 service list [--active] [--mob MOB]
         \\  m8 service stop [--mob MOB] [NAME [INSTANCE]]
@@ -230,7 +230,9 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\`connect` starts a service on demand using CMD or core/services/NAME.json.
         \\Each config file has a `command` argv array and optional string
         \\`environment` object. Explicit CMD replaces configured argv while keeping
-        \\the configured environment. Existing live services are always reused.
+        \\the configured environment. New services get TMPDIR from the selected mob's
+        \\.mob-space directory; --mob also sets M8_MOB_ST8_DIR to the mob's config root.
+        \\Existing live services are always reused.
         \\
         \\Endpoints live below M8_MOB_DIR/.services/NAME/INSTANCE. Names and
         \\instances use ASCII letters/digits, '-', '_', '.' and cannot start with
@@ -246,6 +248,8 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\`list` shows configured names; `list --active` shows live endpoints as MOB NAME INSTANCE.
         \\Active listing and stop use M8_MOB_DIR when set, otherwise all discovered mobs;
         \\pass `--mob MOB` to select one mob.
+        \\`connect` uses `--mob MOB` when given, otherwise M8_MOB_DIR. Without either,
+        \\it can only connect to a unique live endpoint, as shown by `list --active`.
         \\`stop` identifies the socket peer and sends SIGINT on Linux/macOS.
         \\
     );
@@ -321,27 +325,73 @@ fn servicesDir(ctx: Ctx, mob: []const u8, create: bool) !std.Io.Dir {
     return privateChild(ctx, dir, ".services", create, true);
 }
 
-fn connectCommand(ctx: Ctx, args: []const []const u8) !u8 {
-    if (args.len < 2) return usage(ctx, "service connect NAME INSTANCE [-- SERVICE_CMD ...]");
-    const name = args[0];
-    const instance = args[1];
-    var override: ?[]const []const u8 = null;
-    if (args.len > 2) {
-        if (!std.mem.eql(u8, args[2], "--") or args.len < 4) return usage(ctx, "service connect NAME INSTANCE [-- SERVICE_CMD ...]");
-        override = args[3..];
-    }
-    const path = socketPath(ctx.arena, try mobDir(ctx), name, instance) catch |err| {
-        if (err == error.SocketPathTooLong) {
-            try ctx.err.print("m8 service: Unix socket path is too long (maximum {d} bytes): {s}/.services/{s}/{s}\n", .{ path_capacity - 1, try mobDir(ctx), name, instance });
-            return 1;
+/// Keep the connection used to identify the live endpoint. Inferred mobs
+/// never go through startup, even if the listener closes during discovery.
+fn connectExisting(ctx: Ctx, name: []const u8, instance: []const u8) !c_int {
+    if (!validComponent(name) or !validComponent(instance)) return error.InvalidComponent;
+    var chosen: ?c_int = null;
+    errdefer if (chosen) |fd| std.Io.Threaded.closeFd(fd);
+    for (try mobRoots(ctx, null)) |target| {
+        var root = servicesDir(ctx, target.path, false) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer root.close(ctx.io);
+        var dir = privateChild(ctx, root, name, false, true) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        defer dir.close(ctx.io);
+        const path = try std.fs.path.join(ctx.arena, &.{ target.path, ".services", name, instance });
+        const fd = (endpointSocket(ctx, dir, instance, path) catch |err| switch (err) {
+            error.EndpointIsNotSocket => continue,
+            else => return err,
+        }) orelse continue;
+        if (chosen != null) {
+            std.Io.Threaded.closeFd(fd);
+            return error.AmbiguousMobDirectory;
         }
-        return err;
+        chosen = fd;
+    }
+    return chosen orelse error.MissingMobDirectory;
+}
+
+fn connectCommand(ctx: Ctx, args: []const []const u8) !u8 {
+    var rest = args;
+    var mob: ?[]const u8 = null;
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "--mob")) {
+        if (rest.len < 2) return usage(ctx, "service connect [--mob MOB] NAME INSTANCE [-- SERVICE_CMD ...]");
+        mob = rest[1];
+        rest = rest[2..];
+    }
+    if (rest.len < 2) return usage(ctx, "service connect [--mob MOB] NAME INSTANCE [-- SERVICE_CMD ...]");
+    const name = rest[0];
+    const instance = rest[1];
+    var override: ?[]const []const u8 = null;
+    if (rest.len > 2) {
+        if (!std.mem.eql(u8, rest[2], "--") or rest.len < 4) return usage(ctx, "service connect [--mob MOB] NAME INSTANCE [-- SERVICE_CMD ...]");
+        override = rest[3..];
+    }
+    const fd = selected: {
+        const target = if (mob) |selected|
+            try namedMob(ctx, selected)
+        else if (ctx.env.get("M8_MOB_DIR") != null)
+            try ambientMob(ctx)
+        else
+            break :selected try connectExisting(ctx, name, instance);
+        const path = socketPath(ctx.arena, target.path, name, instance) catch |err| {
+            if (err == error.SocketPathTooLong) {
+                try ctx.err.print("m8 service: Unix socket path is too long (maximum {d} bytes): {s}/.services/{s}/{s}\n", .{ path_capacity - 1, target.path, name, instance });
+                return 1;
+            }
+            return err;
+        };
+        var root = try servicesDir(ctx, target.path, true);
+        defer root.close(ctx.io);
+        var dir = try privateChild(ctx, root, name, true, false);
+        defer dir.close(ctx.io);
+        break :selected try connectOrStart(ctx, dir, target, path, name, instance, override);
     };
-    var root = try servicesDir(ctx, try mobDir(ctx), true);
-    defer root.close(ctx.io);
-    var dir = try privateChild(ctx, root, name, true, false);
-    defer dir.close(ctx.io);
-    const fd = try connectOrStart(ctx, dir, path, name, instance, override);
     // Startup lock and launcher are gone before relaying the first request.
     try relayFd(ctx.io, fd, 0, 1);
     return 0;
@@ -363,7 +413,7 @@ fn endpointSocket(ctx: Ctx, dir: std.Io.Dir, instance: []const u8, path: []const
     return existingSocket(ctx.io, path);
 }
 
-fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8, instance: []const u8, override: ?[]const []const u8) !c_int {
+fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, target: MobRoot, path: []const u8, name: []const u8, instance: []const u8, override: ?[]const []const u8) !c_int {
     if (try endpointSocket(ctx, dir, instance, path)) |fd| return fd;
     // Locks have a reserved directory, not a suffix that can collide with a
     // legitimate instance name (for example an instance named "0.starting").
@@ -440,6 +490,8 @@ fn connectOrStart(ctx: Ctx, dir: std.Io.Dir, path: []const u8, name: []const u8,
         var it = environment.iterator();
         while (it.next()) |pair| try overlays.append(ctx.arena, .{ .key = pair.key_ptr.*, .value = pair.value_ptr.string });
     };
+    try overlays.append(ctx.arena, .{ .key = "TMPDIR", .value = try config.mobHomeTmp(ctx.arena, ctx.io, target.path) });
+    if (target.config_root) |root| try overlays.append(ctx.arena, .{ .key = "M8_MOB_ST8_DIR", .value = root });
     try overlays.append(ctx.arena, .{ .key = "M8_SERVICE_SOCKET", .value = path });
     const env = try api.childEnvironment(ctx.arena, ctx, overlays.items);
     var startup = try process.launch(ctx, argv, env, path);
@@ -613,25 +665,26 @@ fn configuredService(ctx: Ctx, name: []const u8) !?ConfiguredService {
     return .{ .argv = argv, .environment = environment };
 }
 
-const MobRoot = struct { name: []const u8, path: []const u8 };
+const MobRoot = struct { name: []const u8, path: []const u8, config_root: ?[]const u8 = null };
+
+fn namedMob(ctx: Ctx, name: []const u8) !MobRoot {
+    const lookup = try std.fmt.allocPrint(ctx.arena, "{s}/lookup", .{name});
+    const parsed = config.mobName(lookup) orelse return error.InvalidMob;
+    if (!std.mem.eql(u8, parsed, name)) return error.InvalidMob;
+    const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
+    const paths = (try config.mobPaths(ctx.arena, ctx.io, dirs, lookup)) orelse return error.UnknownMob;
+    return .{ .name = name, .path = paths.home, .config_root = paths.config_root };
+}
+
+fn ambientMob(ctx: Ctx) !MobRoot {
+    const path = try mobDir(ctx);
+    return .{ .name = std.fs.path.basename(std.fs.path.dirname(path) orelse path), .path = path };
+}
 
 fn mobRoots(ctx: Ctx, requested: ?[]const u8) ![]const MobRoot {
+    if (requested) |name| return ctx.arena.dupe(MobRoot, &.{try namedMob(ctx, name)});
+    if (ctx.env.get("M8_MOB_DIR") != null) return ctx.arena.dupe(MobRoot, &.{try ambientMob(ctx)});
     var roots: std.ArrayList(MobRoot) = .empty;
-    if (requested) |name| {
-        const lookup = try std.fmt.allocPrint(ctx.arena, "{s}/lookup", .{name});
-        const parsed = config.mobName(lookup) orelse return error.InvalidMob;
-        if (!std.mem.eql(u8, parsed, name)) return error.InvalidMob;
-        const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
-        const path = (try config.mobHome(ctx.arena, ctx.io, dirs, lookup)) orelse return error.UnknownMob;
-        try roots.append(ctx.arena, .{ .name = name, .path = path });
-        return roots.toOwnedSlice(ctx.arena);
-    }
-    if (ctx.env.get("M8_MOB_DIR")) |_| {
-        const valid = try mobDir(ctx);
-        const parent = std.fs.path.dirname(valid) orelse valid;
-        try roots.append(ctx.arena, .{ .name = std.fs.path.basename(parent), .path = valid });
-        return roots.toOwnedSlice(ctx.arena);
-    }
     const dirs = try config.discover(ctx.arena, ctx.io, ctx.env);
     if (dirs.data_root) |data_root| {
         const mobs = try std.fs.path.join(ctx.arena, &.{ data_root, "mobs" });
@@ -838,7 +891,7 @@ test "startup lock reuses its inode without truncation and closes on failure" {
     for (0..2) |_| {
         // No endpoint and no configured command: acquire/release the lock,
         // but never reach process launch or require local socket permission.
-        try std.testing.expectError(error.MissingServiceCommand, connectOrStart(ctx, tmp.dir, "/unused", "demo", "0", null));
+        try std.testing.expectError(error.MissingServiceCommand, connectOrStart(ctx, tmp.dir, .{ .name = "test", .path = "/unused-home" }, "/unused", "demo", "0", null));
         const after = try locks.statFile(ctx.io, "0", .{ .follow_symlinks = false });
         try std.testing.expectEqual(before.inode, after.inode);
         try std.testing.expectEqual(before.size, after.size);
@@ -862,7 +915,7 @@ test "startup lock rejects symlinks and multiply linked files without modifying 
     try locks.symLink(ctx.io, "target", "symlink", .{});
     try locks.hardLink("target", locks, "hardlink", ctx.io, .{});
     for ([_][]const u8{ "symlink", "hardlink" }) |name| {
-        try std.testing.expectError(error.ServiceLockFailed, connectOrStart(ctx, tmp.dir, "/unused", "demo", name, null));
+        try std.testing.expectError(error.ServiceLockFailed, connectOrStart(ctx, tmp.dir, .{ .name = "test", .path = "/unused-home" }, "/unused", "demo", name, null));
     }
     const after = try file.stat(ctx.io);
     try std.testing.expectEqual(before.inode, after.inode);

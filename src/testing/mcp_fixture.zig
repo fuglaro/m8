@@ -199,6 +199,8 @@ fn mcpProtocol(io: Io, mode: []const u8) !u8 {
 
     if (std.mem.eql(u8, method.string, "fixture/mismatch")) {
         try writeRpc(io, .{ .integer = id.integer + 1 }, .{});
+    } else if (std.mem.eql(u8, method.string, "fixture/no-reply")) {
+        return 0;
     } else if (std.mem.eql(u8, method.string, "fixture/missing")) {
         try Io.File.stdout().writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"result\":{}}\n");
     } else if (std.mem.eql(u8, method.string, "fixture/malformed")) {

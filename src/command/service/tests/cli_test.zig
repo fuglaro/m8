@@ -80,11 +80,18 @@ const Cli = struct {
     }
 
     fn run(env: *const std.process.Environ.Map, args: []const []const u8, timeout_seconds: i64) !std.process.RunResult {
+        return runIn(env, args, timeout_seconds, .inherit);
+    }
+
+    fn runIn(env: *const std.process.Environ.Map, args: []const []const u8, timeout_seconds: i64, cwd: std.process.Child.Cwd) !std.process.RunResult {
         const allocator = std.testing.allocator;
-        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ options.launcher, "service" }, args });
+        const launcher = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, options.launcher, allocator);
+        defer allocator.free(launcher);
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ launcher, "service" }, args });
         defer allocator.free(argv);
         return try std.process.run(allocator, std.testing.io, .{
             .argv = argv,
+            .cwd = cwd,
             .environ_map = env,
             .stdout_limit = .limited(4096),
             .stderr_limit = .limited(4096),
@@ -459,6 +466,76 @@ test "service CLI config precedence preserves configured environment and empty a
     const override_expected = try std.fmt.allocPrint(allocator, "project\n{s}\n0\n", .{override_endpoint});
     defer allocator.free(override_expected);
     try std.testing.expectEqualStrings(override_expected, override_observed);
+}
+
+test "service connect cold starts a named mob from a shell without M8 variables" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try @import("../../../testing/test_tmp.zig").makeSocketDir(allocator, io, "svc-tmp");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const project = try std.fs.path.join(allocator, &.{ root, config.dir_name });
+    const mob = try std.fs.path.join(allocator, &.{ project, "mobs", "crew" });
+    const launcher = try std.fs.path.join(allocator, &.{ mob, "launch.sh" });
+    const marker = try std.fs.path.join(allocator, &.{ root, "launch-record" });
+    const peer_marker = try std.fs.path.join(allocator, &.{ root, "peer-record" });
+    try writeTestFile(io, launcher,
+        \\set -eu
+        \\test -d "$TMPDIR"
+        \\printf '%s' "$TMPDIR" > "$2"
+        \\M8_TEST_LAUNCH_MARKER="$3" exec "$1" service-peer
+    );
+    const service_config = try std.fs.path.join(allocator, &.{ project, "core", "services", "fixture.json" });
+    const fixture = try std.Io.Dir.cwd().realPathFileAlloc(io, options.fixture, allocator);
+    const command = [_][]const u8{ "/bin/sh", "-c", "exec /bin/sh \"$M8_MOB_ST8_DIR/mobs/crew/launch.sh\" \"$@\"", "fixture", fixture, marker, peer_marker };
+    try writeTestFile(io, service_config, try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .command = command }, .{})}));
+
+    var env: std.process.Environ.Map = .init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("TMPDIR", root);
+    try config.registerPath(allocator, io, &env, project);
+    const cwd: std.process.Child.Cwd = .{ .path = root };
+    const endpoint = try std.fs.path.join(allocator, &.{ mob, ".services", "fixture", "0" });
+    defer {
+        if (Cli.runIn(&env, &.{ "stop", "--mob", "crew", "fixture", "0" }, 3, cwd)) |stopped| {
+            std.testing.allocator.free(stopped.stdout);
+            std.testing.allocator.free(stopped.stderr);
+            if (stopped.term.success()) Cli.waitStopped(io, std.Io.net.UnixAddress.init(endpoint) catch unreachable) catch {};
+        } else |_| {}
+    }
+    for ([_][]const u8{ "fixture", "../fixture" }, [_][]const u8{ "MissingMobDirectory", "InvalidComponent" }) |name, diagnostic| {
+        const rejected = try Cli.runIn(&env, &.{ "connect", name, "0" }, 3, cwd);
+        defer std.testing.allocator.free(rejected.stdout);
+        defer std.testing.allocator.free(rejected.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, rejected.term);
+        try std.testing.expect(std.mem.indexOf(u8, rejected.stderr, diagnostic) != null);
+    }
+    const connected = try Cli.runIn(&env, &.{ "connect", "--mob", "crew", "fixture", "0" }, 5, cwd);
+    defer std.testing.allocator.free(connected.stdout);
+    defer std.testing.allocator.free(connected.stderr);
+    try std.testing.expectEqualStrings("", connected.stderr);
+    try std.testing.expect(connected.term.success());
+
+    const listed = try Cli.runIn(&env, &.{ "list", "--active" }, 3, cwd);
+    defer std.testing.allocator.free(listed.stdout);
+    defer std.testing.allocator.free(listed.stderr);
+    try std.testing.expect(listed.term.success());
+    try std.testing.expectEqualStrings("crew fixture 0\n", listed.stdout);
+
+    const m8 = try std.Io.Dir.cwd().realPathFileAlloc(io, options.launcher, allocator);
+    const reused = try Cli.runIn(&env, &.{ "send", "hello", "--", m8, "service", "connect", "fixture", "0" }, 3, cwd);
+    defer std.testing.allocator.free(reused.stdout);
+    defer std.testing.allocator.free(reused.stderr);
+    try std.testing.expectEqualStrings("", reused.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, reused.term);
+    try std.testing.expectEqualStrings("hello", reused.stdout);
+
+    const scratch = try std.fs.path.join(allocator, &.{ mob, config.tmp_dir_name });
+    const expected = try std.Io.Dir.cwd().realPathFileAlloc(io, scratch, allocator);
+    const observed = try std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(4096));
+    try std.testing.expectEqualStrings(expected, observed);
 }
 
 test "service CLI rejects symlink service roots without touching targets" {

@@ -10,15 +10,16 @@ Use [service configuration](configs.md#service-configuration) to name a launch
 command, then connect to an instance:
 
 ```sh
-m8 service connect NAME INSTANCE
+m8 service connect [--mob MOB] NAME INSTANCE
 ```
 
-`connect` starts the service on demand and reuses an existing live instance,
-even if its launch configuration has changed. Concurrent connectors reuse the
-same listener. `m8 service list` lists configured names without `M8_MOB_DIR`;
-`m8 service list --active` lists live endpoints. Connecting and managing live
-endpoints use an absolute mob directory, normally set by `M8_MOB_DIR`.
-Endpoints live at `M8_MOB_DIR/.services/NAME/INSTANCE`.
+`connect` uses `--mob` first, then `M8_MOB_DIR`. With either selector, it starts
+the service on demand or reuses the live instance, even if its launch
+configuration has changed. Without a selector, it only connects to a unique
+live match; it never starts a service. Concurrent connectors reuse the same
+listener. `m8 service list` lists configured names; `m8 service list --active`
+lists live endpoints. Endpoints live under `.services/NAME/INSTANCE` in the
+selected mob directory.
 
 Names and instances may contain ASCII letters, digits, `-`, `_`, and `.`, but
 cannot start with `.` or `-`. The complete endpoint path is limited to 103 bytes
@@ -40,6 +41,12 @@ At launch, the command receives the absolute socket path in `M8_SERVICE_SOCKET`
 and as one line on stdin, followed by EOF. It must bind and listen at that
 path, restrict the socket to `0600`, and on SIGINT close its listener, remove
 only its own endpoint, and stop and reap its children.
+
+On a cold start, `connect` creates the selected mob's `.mob-space` if needed
+and sets the service's `TMPDIR` to its absolute path, overriding any inherited
+or configured value. With `--mob MOB`, the launch also sets `M8_MOB_ST8_DIR`
+to the selected mob's configuration root. Reconnecting to a live instance does
+not change its environment.
 
 Service stdout and stderr are discarded; run the adapter directly to inspect
 its diagnostics. Connector errors go to stderr, not into the response stream.

@@ -14,28 +14,38 @@ pub fn request(a: std.mem.Allocator, id: u64, method: []const u8, arguments: std
     return std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .jsonrpc = "2.0", .id = id, .method = method, .params = arguments }, .{})});
 }
 
-const Response = union(enum) { result: std.json.Value, rpc_error: std.json.Value };
+const Response = union(enum) {
+    result: std.json.Value,
+    rpc_error: std.json.Value,
+    invalid: []const u8,
+    wrong_id: i64,
+};
 
-pub fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u64) !Response {
+fn validateResponse(a: std.mem.Allocator, bytes: []const u8, expected_id: u64) !Response {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    const v = std.json.parseFromSliceLeaky(std.json.Value, a, trimmed, .{}) catch return Error.InvalidResponse;
-    if (v != .object) return Error.InvalidResponse;
-    const id = v.object.get("id") orelse return Error.InvalidResponse;
-    if (id != .integer or id.integer != expected_id) return Error.ResponseIdMismatch;
-    const version = v.object.get("jsonrpc") orelse return Error.InvalidResponse;
-    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return Error.InvalidResponse;
+    if (trimmed.len == 0) return .{ .invalid = "connection closed without a reply; check MCP startup and initialization (run the upstream server directly to see its stderr)" };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .invalid = "expected one JSON-RPC object on stdout; the output is malformed JSON or contains extra data" },
+    };
+    if (v != .object) return .{ .invalid = "expected a JSON-RPC object, not a JSON array or scalar" };
+    const id = v.object.get("id") orelse return .{ .invalid = "JSON-RPC response is missing 'id'" };
+    if (id != .integer) return .{ .invalid = "JSON-RPC response 'id' must be an integer matching the request" };
+    if (id.integer != expected_id) return .{ .wrong_id = id.integer };
+    const version = v.object.get("jsonrpc") orelse return .{ .invalid = "JSON-RPC response is missing 'jsonrpc'" };
+    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return .{ .invalid = "JSON-RPC response 'jsonrpc' must be \"2.0\"" };
     const has_error = v.object.contains("error");
     const has_result = v.object.contains("result");
-    if (has_error and has_result) return Error.InvalidResponse;
-    if (has_error) {
-        const rpc_error = v.object.get("error").?;
-        if (rpc_error != .object) return Error.InvalidResponse;
-        const code = rpc_error.object.get("code") orelse return Error.InvalidResponse;
-        const message = rpc_error.object.get("message") orelse return Error.InvalidResponse;
-        if (code != .integer or message != .string) return Error.InvalidResponse;
+    if (has_error == has_result) return .{ .invalid = "JSON-RPC response must contain exactly one of 'result' or 'error'" };
+    if (v.object.get("error")) |rpc_error| {
+        const bad_error: Response = .{ .invalid = "JSON-RPC 'error' must be an object with an integer 'code' and a string 'message'" };
+        if (rpc_error != .object) return bad_error;
+        const code = rpc_error.object.get("code") orelse return bad_error;
+        const message = rpc_error.object.get("message") orelse return bad_error;
+        if (code != .integer or message != .string) return bad_error;
         return .{ .rpc_error = rpc_error };
     }
-    return .{ .result = v.object.get("result") orelse return Error.InvalidResponse };
+    return .{ .result = v.object.get("result").? };
 }
 
 const Exchange = struct { response: []const u8, stderr: []const u8, status: u8 };
@@ -114,11 +124,22 @@ fn invoke(ctx: api.Ctx, argv: []const []const u8, method: []const u8, value: std
         try ctx.err.writeAll(result.stderr);
         if (result.stderr[result.stderr.len - 1] != '\n') try ctx.err.writeByte('\n');
     }
-    if (result.status != 0) return Error.CommandFailed;
+    if (result.status != 0) {
+        try ctx.err.print("m8 mcp: {s} (request id {d}): connection command '{s}' failed (status {d})\n", .{ method, id, argv[0], result.status });
+        return Error.CommandFailed;
+    }
     return switch (try validateResponse(ctx.arena, result.response, id)) {
         .result => |reply| reply,
+        .invalid => |reason| {
+            try ctx.err.print("m8 mcp: {s} (request id {d}, {d} stdout bytes): {s}\n", .{ method, id, result.response.len, reason });
+            return Error.InvalidResponse;
+        },
+        .wrong_id => |actual| {
+            try ctx.err.print("m8 mcp: {s}: JSON-RPC response ID mismatch (expected {d}, got {d})\n", .{ method, id, actual });
+            return Error.ResponseIdMismatch;
+        },
         .rpc_error => |rpc_error| {
-            try ctx.err.print("m8 mcp: JSON-RPC error: {f}\n", .{std.json.fmt(rpc_error, .{})});
+            try ctx.err.print("m8 mcp: {s} (request id {d}): JSON-RPC error: {f}\n", .{ method, id, std.json.fmt(rpc_error, .{}) });
             return Error.RpcFailure;
         },
     };
@@ -319,7 +340,10 @@ fn projectResult(ctx: api.Ctx, result: std.json.Value) !u8 {
 pub fn run(ctx: api.Ctx, args: []const []const u8) !u8 {
     return runInner(ctx, args) catch |err| {
         if (err == error.Interrupted) return 130;
-        try ctx.err.print("m8 mcp: {s}\n", .{@errorName(err)});
+        switch (err) {
+            Error.InvalidResponse, Error.ResponseIdMismatch, Error.CommandFailed, Error.RpcFailure => {}, // Already reported by invoke.
+            else => try ctx.err.print("m8 mcp: {s}\n", .{@errorName(err)}),
+        }
         try ctx.err.flush();
         return 1;
     };
@@ -389,12 +413,12 @@ test "request and response envelope validates ID and method encoding" {
     try std.testing.expect(std.mem.indexOf(u8, req, "\"id\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "tools/list") != null);
     try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}", 4)).result == .object);
-    try std.testing.expectError(Error.ResponseIdMismatch, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", 4));
-    try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{},\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4));
-    try std.testing.expectError(Error.InvalidResponse, validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":\"bad\",\"message\":\"bad\"}}", 4));
+    try std.testing.expectEqual(@as(i64, 3), (try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", 4)).wrong_id);
+    try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{},\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4)) == .invalid);
+    try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":\"bad\",\"message\":\"bad\"}}", 4)) == .invalid);
     try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}", 4)).result == .null);
     for ([_][]const u8{ "{not-json", "{}", "{\"jsonrpc\":\"2.0\",\"id\":4}", "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}} trailing" }) |invalid| {
-        try std.testing.expectError(Error.InvalidResponse, validateResponse(a, invalid, 4));
+        try std.testing.expect((try validateResponse(a, invalid, 4)) == .invalid);
     }
     const failure = try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4);
     try std.testing.expectEqual(@as(i64, -1), failure.rpc_error.object.get("code").?.integer);
@@ -460,10 +484,11 @@ test "one-shot RPC errors preserve structured diagnostics without a result" {
     const ctx = invocation.ctx(&.{}, null);
     try std.testing.expectError(Error.RpcFailure, invoke(ctx, &.{ @import("test_options").fixture, "rpc-error" }, "ping", .{ .object = .empty }));
     try std.testing.expectEqual(@as(usize, 0), invocation.out.written().len);
-    const prefix = "m8 mcp: JSON-RPC error: ";
+    const label = "): JSON-RPC error: ";
     const diagnostics = invocation.err.written();
-    try std.testing.expect(std.mem.startsWith(u8, diagnostics, prefix));
-    const reported = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, std.mem.trimEnd(u8, diagnostics[prefix.len..], "\n"), .{});
+    try std.testing.expect(std.mem.startsWith(u8, diagnostics, "m8 mcp: ping (request id "));
+    const label_at = std.mem.indexOf(u8, diagnostics, label) orelse return error.MissingRpcDiagnostic;
+    const reported = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, std.mem.trimEnd(u8, diagnostics[label_at + label.len ..], "\n"), .{});
     try std.testing.expectEqual(@as(i64, -32000), reported.object.get("code").?.integer);
     try std.testing.expectEqualStrings("quoted \"message\"", reported.object.get("message").?.string);
     try std.testing.expect(reported.object.get("data").?.object.get("retained").?.bool);

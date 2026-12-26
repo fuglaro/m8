@@ -111,7 +111,9 @@ fn serviceEnv(root: []const u8, marker: ?[]const u8, allocator_: std.mem.Allocat
     const uri = try std.fmt.allocPrint(allocator_, "file://{s}", .{root});
     defer allocator_.free(uri);
     try env.put("M8_TEST_MCP_EXPECT_MOB_URI", uri);
-    try env.put("M8_TEST_MCP_EXPECT_TEMP_URI", uri);
+    const temp_uri = try std.fmt.allocPrint(allocator_, "{s}/{s}", .{ uri, config.tmp_dir_name });
+    defer allocator_.free(temp_uri);
+    try env.put("M8_TEST_MCP_EXPECT_TEMP_URI", temp_uri);
     if (marker) |path| try env.put("M8_TEST_MCP_INIT_CLIENTS_MARKER", path);
     return env;
 }
@@ -200,7 +202,7 @@ test "service connect owns MCP stdio startup while named clients share the produ
     const expected_uri = try std.fmt.allocPrint(allocator, "file://{s}", .{root});
     defer allocator.free(expected_uri);
     try std.testing.expectEqualStrings(expected_uri, (roots_items.array.items[0].object.get("uri") orelse return error.MissingMobUri).string);
-    try std.testing.expectEqualStrings(expected_uri, (roots_items.array.items[1].object.get("uri") orelse return error.MissingTempUri).string);
+    try std.testing.expectEqualStrings(env.get("M8_TEST_MCP_EXPECT_TEMP_URI").?, (roots_items.array.items[1].object.get("uri") orelse return error.MissingTempUri).string);
 
     var second_call = try waitServiceClient(io, address);
     defer second_call.close(io);

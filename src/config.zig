@@ -435,10 +435,23 @@ pub fn pin(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8) !Dirs {
     return pinned;
 }
 
+fn mobHomePath(arena: Allocator, dirs: Dirs, root: []const u8, mob: []const u8) ![]const u8 {
+    return std.fs.path.resolve(arena, &.{ try stateRoot(arena, dirs, root), "mobs", mob });
+}
+
 /// Writable mob container: .chats and .mob-space are siblings within it.
 pub fn mobHome(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8) !?[]const u8 {
     const selected = (try mobSelection(arena, io, dirs, name)) orelse return null;
-    return try std.fs.path.resolve(arena, &.{ try stateRoot(arena, dirs, selected.root), "mobs", selected.name });
+    return try mobHomePath(arena, dirs, selected.root, selected.name);
+}
+
+/// Resolve writable state and its owning configuration root in one lookup.
+pub fn mobPaths(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8) !?struct { home: []const u8, config_root: []const u8 } {
+    const selected = (try mobSelection(arena, io, dirs, name)) orelse return null;
+    return .{
+        .home = try mobHomePath(arena, dirs, selected.root, selected.name),
+        .config_root = try std.fs.path.resolve(arena, &.{selected.root}),
+    };
 }
 
 pub fn filePath(arena: Allocator, io: std.Io, dirs: Dirs, name: []const u8) ![]const u8 {
@@ -492,9 +505,13 @@ pub fn mobTmp(
     dirs: Dirs,
     agent: []const u8,
 ) !?[]const u8 {
-    const mob = (try mobDir(arena, io, dirs, agent)) orelse return null;
-    const parent = std.fs.path.dirname(mob) orelse return null;
-    const tmp = try std.fs.path.join(arena, &.{ parent, tmp_dir_name });
+    const home = (try mobHome(arena, io, dirs, agent)) orelse return null;
+    return try mobHomeTmp(arena, io, home);
+}
+
+/// Create and resolve scratch space when the writable mob home is already known.
+pub fn mobHomeTmp(arena: Allocator, io: std.Io, home: []const u8) ![]const u8 {
+    const tmp = try std.fs.path.join(arena, &.{ home, tmp_dir_name });
     try std.Io.Dir.cwd().createDirPath(io, tmp);
     // Canonical paths also work when XDG data home is reached through a symlink.
     const real = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp, arena);

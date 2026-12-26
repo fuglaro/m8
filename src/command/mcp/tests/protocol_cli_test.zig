@@ -138,6 +138,7 @@ test "MCP request rejects malformed parameter JSON and reports child failure" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, failed.term);
     try std.testing.expectEqual(@as(usize, 0), failed.stdout.len);
     try std.testing.expect(std.mem.indexOf(u8, failed.stderr, "child-failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failed.stderr, "failed (status 7)") != null);
 }
 
 test "MCP request validates response envelopes and separates RPC errors from isError" {
@@ -149,16 +150,18 @@ test "MCP request validates response envelopes and separates RPC errors from isE
     var env = try environment(root);
     defer env.deinit();
     const invalid_cases = .{
-        .{ "fixture/mismatch", "ResponseIdMismatch" },
-        .{ "fixture/missing", "InvalidResponse" },
-        .{ "fixture/malformed", "InvalidResponse" },
-        .{ "fixture/trailing", "InvalidResponse" },
+        .{ "fixture/mismatch", "ID mismatch (expected 1, got 2)" },
+        .{ "fixture/no-reply", "0 stdout bytes): connection closed without a reply" },
+        .{ "fixture/missing", "response is missing 'id'" },
+        .{ "fixture/malformed", "malformed JSON or contains extra data" },
+        .{ "fixture/trailing", "malformed JSON or contains extra data" },
     };
     inline for (invalid_cases) |case| {
         const result = try cli(&.{ "mcp", "request", case[0], "--", options.fixture, "mcp-protocol" }, "", &env);
         defer result.deinit();
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
         try std.testing.expectEqual(@as(usize, 0), result.stdout.len);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, case[0]) != null);
         try std.testing.expect(std.mem.indexOf(u8, result.stderr, case[1]) != null);
     }
     const rpc_error = try cli(&.{ "mcp", "request", "fixture/rpc-error", "--", options.fixture, "mcp-protocol" }, "", &env);
