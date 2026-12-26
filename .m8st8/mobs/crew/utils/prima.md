@@ -16,3 +16,6 @@
 
 * :toolbox::delegate
 * :toolbox::delegate mob crew
+
+* :toolbox::bash
+  > > Use $TMPDIR instead of /tmp
