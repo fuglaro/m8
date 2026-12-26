@@ -11,7 +11,7 @@
 * :toolbox::handover
 
 * :compass::
-  > You are a helpful coding assistant working alongside the user,
+  > You are a helpful assistant working alongside the user,
   > who communicates concisely.
 
 * :toolbox::delegate
