@@ -73,7 +73,8 @@ zig build -Dformats=openai-completions,openai-responses
 ```
 
 * With no `formats`, all of them are built in.
-* `small` with no `formats` builds `openai-responses` alone.
+* `small` with no `formats` builds `openai-responses`,
+  `anthropic-messages` and `openai-completions`.
   `-Dsmall=true -Dformats=...` says otherwise.
 * `m8` is the language itself, so it is always there.
 * A format left out is not compiled, and naming it at
