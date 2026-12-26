@@ -356,3 +356,56 @@ test "interrupted say prints its saved checkpoint without polluting answer paylo
         }
     }
 }
+
+test "interrupted rendered say saves a submission before any provider reply" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+    try s.expect(&.{ "say", ":demo/echo", "earlier turn" }, "earlier turn");
+    const pointer_path = try path(a, &.{ s.root, "project/mobs/demo/.chats/echo/+.md" });
+    const turns = try path(a, &.{ s.root, "project/mobs/demo/.chats/echo/+" });
+    for ([_]u8{ 1, 0 }) |code| {
+        const stay = code == 0;
+        const script = try std.fmt.allocPrint(a,
+            \\/bin/cat >/dev/null
+            \\kill -INT "$PPID"
+            \\exit {d}
+        , .{code});
+        const provider_json = try std.json.Stringify.valueAlloc(a, .{
+            .cmd = [_][]const u8{ "/bin/sh", "-c", script },
+        }, .{});
+        try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+        const prior = try std.Io.Dir.cwd().readFileAlloc(io, pointer_path, a, .limited(1 << 20));
+        const before = try turnCount(turns);
+        const prompt = if (stay) "unadvanced submission" else "cancelled submission";
+        // The stdin pipe and -r are how riff submits and displays the message.
+        const target = if (stay) ":demo/echo:" else ":demo/echo";
+        const result = try std.process.run(a, io, .{
+            .argv = &.{ "/bin/sh", "-c", "printf '%s\\n' \"$1\" | \"$2\" say -r -i \"$3\"", "submit", prompt, s.executable, target },
+            .cwd = .{ .path = s.root },
+            .environ_map = &s.env,
+        });
+        if (result.term != .exited or result.term.exited != 130)
+            std.debug.print("interrupted say: {any}\n{s}\n{s}\n", .{ result.term, result.stdout, result.stderr });
+        try t.expectEqual(std.process.Child.Term{ .exited = 130 }, result.term);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.stdout, prompt));
+        try t.expectEqual(before + 1, try turnCount(turns));
+        const pointer = try std.Io.Dir.cwd().readFileAlloc(io, pointer_path, a, .limited(1 << 20));
+        try t.expectEqual(stay, std.mem.eql(u8, prior, pointer));
+        const receipt_start = "🧠:demo/echo/+/";
+        const at = std.mem.indexOf(u8, result.stdout, receipt_start) orelse return error.MissingCheckpoint;
+        const receipt = result.stdout[at..][0 .. std.mem.indexOfScalar(u8, result.stdout[at..], '\n') orelse result.stdout.len - at];
+        if (!stay) try t.expect(std.mem.indexOf(u8, pointer, receipt["🧠:".len..]) != null);
+        const saved = try s.run(&.{ "cat", receipt });
+        try t.expect(saved.ok);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, saved.out, prompt));
+        try t.expect(std.mem.startsWith(u8, saved.out, std.mem.trimEnd(u8, prior, "\n")));
+        try t.expect(std.mem.indexOf(u8, saved.out, "(no response)") == null);
+    }
+}

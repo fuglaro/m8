@@ -1,9 +1,5 @@
 # IDEAS
 
-* Cancelling a user sent (from riff) :raising_hand: doesn't write to the ledger but still leaves it in the terminal scrollback. Should auto save like with interrupted tool loop.
-
-* `m8 say :crew/loki -- hi` on an encoder that didn't exist made all involved commands output their own help pages one after the other with no blank lines separating them. What?
-
 ## TODO (Upcoming and WIP)
 
 * On the next Zig toolchain update, remove the temporary debug-allocator guards

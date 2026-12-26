@@ -71,6 +71,8 @@ fn run(ctx: Ctx) !u8 {
             } else |_| {}
         }
     }
+    const interrupts = converse.Interrupts.begin();
+    defer interrupts.end();
     const turn = try converse.run(inner, .{ .echo_given = true, .stream_boundaries = true });
     // `converse` writes the settled input and each new record as it happens.
     // The returned turn is still useful to callers, but serializing it here

@@ -51,6 +51,26 @@ fn onInterrupt(sig: posix.SIG) callconv(.c) void {
     }
 }
 
+/// Catch interrupts for the submission, including its display before the run.
+pub const Interrupts = struct {
+    const signals = [_]posix.SIG{ .INT, .TERM };
+    previous: [signals.len]posix.Sigaction,
+
+    pub fn begin() Interrupts {
+        interrupted.store(false, .monotonic);
+        var scope: Interrupts = undefined;
+        for (signals, &scope.previous) |sig, *previous|
+            posix.sigaction(sig, &.{ .handler = .{ .handler = onInterrupt }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART }, previous);
+        return scope;
+    }
+
+    pub fn end(scope: Interrupts) void {
+        for (signals, &scope.previous) |sig, *previous|
+            posix.sigaction(sig, previous, null);
+        interrupted.store(false, .monotonic);
+    }
+};
+
 const stopped = "Not run: the run was interrupted.";
 const died = "Interrupted: the run stopped while this was running, so it may or may not have finished.";
 
@@ -97,7 +117,7 @@ pub const Keeper = struct {
     home: []const u8,
     /// Keep these records as a turn, and say what it is called.
     keep: *const fn (ctx: *anyopaque, piece: []const doc.Record) anyerror![]const u8,
-    /// Forget the previous checkpoint when a tool successfully forks context.
+    /// Start a new checkpoint lineage when a tool successfully forks context.
     rebase: ?*const fn (ctx: *anyopaque) void = null,
 };
 
@@ -578,11 +598,12 @@ fn restartAtControl(
 
 /// Run whatever `ctx.in` holds, writing the reply as it arrives, and hand
 /// back the final lineage: what arrived, settled, and the final run's additions.
+/// The command owns the interrupt scope so it can also cover submission output.
 pub fn run(handed: Ctx, opts: Options) ![]const doc.Record {
-    interrupted.store(false, .monotonic);
     var ctx = handed;
     var current_opts = opts;
     while (true) {
+        if (wasInterrupted()) return error.Interrupted;
         switch (try runContinued(ctx, current_opts)) {
             .finished => |records| return records,
             .restart => |next| {
@@ -692,9 +713,6 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     } else if (opts.trace != null) {
         for (settled) |r| try shown.traceRecord(arena, r);
     }
-
-    for ([_]posix.SIG{ .INT, .TERM }) |sig|
-        posix.sigaction(sig, &.{ .handler = .{ .handler = onInterrupt }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART }, null);
 
     // A call and its answer are two records, so a ledger can arrive between
     // them. What it already asked for and never got is owed before anything
@@ -836,7 +854,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             };
             try records.appendSlice(arena, reply.said.records.items);
             try turn.appendSlice(arena, reply.kept.items);
-            if (no_response) {
+            if (no_response and !wasInterrupted()) {
                 const record: doc.Record = .{ .sigil = .bot, .value = "(no response)" };
                 try show(arena, out, mode, &shown, record);
                 try records.append(arena, record);

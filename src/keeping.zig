@@ -22,7 +22,9 @@ pub const Keeping = struct {
     /// Where every piece of this run is kept: each continues the one before
     /// it, so the folder the first goes in is the folder they all do.
     home: []const u8,
+    /// The most recent checkpoint, even if a fork has not kept a new piece yet.
     last: ?[]const u8 = null,
+    rebased: bool = false,
 
     pub fn keeper(self: *Keeping) converse.Keeper {
         return .{ .ctx = self, .home = self.home, .keep = keep, .rebase = rebase };
@@ -32,22 +34,23 @@ pub const Keeping = struct {
         const self: *Keeping = @ptrCast(@alignCast(ctx));
         const name = try address.tag(self.arena, self.io, self.dirs, self.a, piece, self.moving);
         self.last = name;
+        self.rebased = false;
         return name;
     }
 
     fn rebase(ctx: *anyopaque) void {
         const self: *Keeping = @ptrCast(@alignCast(ctx));
-        self.last = null;
+        self.rebased = true;
     }
 
-    /// The turn the run ended on. A run that added nothing was handed
-    /// nothing to keep, and what was said to it is still a turn.
+    /// The current lineage needs a turn even if no output was kept.
     pub fn finish(self: *Keeping, turn: []const doc.Record) ![]const u8 {
-        return self.last orelse address.tag(self.arena, self.io, self.dirs, self.a, turn, self.moving);
+        if (!self.rebased) if (self.last) |name| return name;
+        return keep(self, turn);
     }
 };
 
-test "rebasing a no-advance keeper clears its checkpoint but keeps its movement policy" {
+test "rebasing preserves the last saved checkpoint and movement policy" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -63,6 +66,7 @@ test "rebasing a no-advance keeper clears its checkpoint but keeps its movement 
     };
     const keeper = keeping.keeper();
     keeper.rebase.?(keeper.ctx);
-    try std.testing.expect(keeping.last == null);
+    try std.testing.expect(keeping.rebased);
+    try std.testing.expectEqualStrings("old-checkpoint", keeping.last.?);
     try std.testing.expect(keeping.moving.stay);
 }

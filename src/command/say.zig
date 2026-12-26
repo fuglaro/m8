@@ -205,6 +205,9 @@ fn run(given: Ctx) !u8 {
         try ctx.err.writeAll("m8 say: say something after the address, or read prose with -i\n");
         return 1;
     }
+    const interrupts = converse.Interrupts.begin();
+    defer interrupts.end();
+
     // Rendered submissions belong in scrollback even when stdin is a pipe
     // (as it is under riff). Only the padding is for terminal input echo.
     if (ctx.mode == .m8 and !o.answer and !o.unwrap) {
@@ -249,13 +252,13 @@ fn run(given: Ctx) !u8 {
         .trace = if (verbosity >= 2) ctx.err else null,
     });
     if (converse.wasInterrupted()) {
+        // If nothing was kept, the submission itself is the checkpoint.
+        const checkpoint = keeping.last orelse try keeping.finish(records.items);
         // Answer-only and unwrapped output remain payloads. Their checkpoint
         // belongs on stderr, framed as m8 so it can still be used as a reference.
-        if (keeping.last) |checkpoint| {
-            const writer = if (deferred) ctx.err else ctx.out;
-            try doc.write(writer, if (deferred) .md else ctx.mode, .{ .sigil = .agent, .value = checkpoint });
-            try writer.flush();
-        }
+        const writer = if (deferred) ctx.err else ctx.out;
+        try doc.write(writer, if (deferred) .md else ctx.mode, .{ .sigil = .agent, .value = checkpoint });
+        try writer.flush();
         return 130;
     }
     const turn = try result;
