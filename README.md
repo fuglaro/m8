@@ -35,9 +35,9 @@ Here's a session replay with a Qwen 4 agent with its own Zork Z-Machine subagent
 *[Agent](docs/examples/coop/zork-player.md)
 /[Ledger](docs/examples/coop/zork-player+.md)
 /[Replay](docs/examples/coop/zork-player.svg)*
-...(Sub-Agent(Zork):*[Agent](docs/examples/coop/zork.md)
+...[Sub-Agent-Zork:*[Agent](docs/examples/coop/zork.md)
 /[Ledger](docs/examples/coop/zork+.md)
-/[Replay](docs/examples/coop/zork.svg)*)
+/[Replay](docs/examples/coop/zork.svg)*]
 [![Zork Player](docs/examples/coop/zork-player.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/coop/zork-player.svg)
 
 The above was created with `m8 cast`, which renders a session ledger
