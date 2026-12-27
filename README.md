@@ -43,7 +43,7 @@ as an animated SVG in the style of the TUI,
 demoing what can be done with an agentic harness which truly embraces the shell:
 ```bash
 m8 cat :games/zork-player | m8 encode | m8 cast --size 90x40 \
-  > docs/examples/coop/zork-player.svg`
+  > docs/examples/coop/zork-player.svg
 ```
 
 ----
