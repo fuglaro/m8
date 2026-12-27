@@ -1,5 +1,7 @@
 # IDEAS
 
+* Include ELIZA without Z-machine in default small build somwhow? How?
+
 ## TODO (Upcoming and WIP)
 
 * On the next Zig toolchain update, remove the temporary debug-allocator guards
