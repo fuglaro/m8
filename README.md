@@ -23,12 +23,12 @@ all speak the same Markdown. So you can `cat` them, `grep` them,
 
 m8 is the agent harness which is truly at home in the shell.
 
-## As timeless as Z-machine
+## As timeless as Z-Machine
 
 It can run any chat-based process - from frontier LLMs to 1960's ELIZA,
 and even the Zork text adventure game on the Z-machine.
 
-Here's a session replay with a Qwen 4 agent with it's own Zork-I Z-machine subagent:
+Here's a session replay with a Qwen 4 agent with it's own Zork Z-Machine subagent:
 
 *[Agent](docs/examples/coop/zork-player.md)
 /[Ledger](docs/examples/coop/zork-player+.md)
@@ -37,6 +37,11 @@ Here's a session replay with a Qwen 4 agent with it's own Zork-I Z-machine subag
 /[Ledger](docs/examples/coop/zork+.md)
 /[Replay](docs/examples/coop/zork.svg)*
 [![Zork Player](docs/examples/coop/zork-player.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/coop/zork-player.svg)
+
+The above was created with `m8 cast`, which renderers a session ledger
+as an animated SVG in the style of the TUI (
+`m8 cat :games/zork-player | m8 encode | m8 cast --size 90x40 > docs/examples/coop/zork-player.svg`),
+demoing what can be done with an agentic harness which truly embraces the shell.
 
 ----
 
