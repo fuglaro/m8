@@ -114,10 +114,11 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\  per word; 💭0b shows a block at once; 🙋50c1000 types at 50 ms
         \\  per character after a 1000 ms pause.
         \\
-        \\  By default, records arrive at 500 ms per block; 💭 uses 50 ms
-        \\  per word and 🤖 uses 100 ms per word. 🙋 is typed at 50 ms per
-        \\  character with a 600 ms pause. Other sigils pause 200 ms when
-        \\  answering a 🙋 and do not pause otherwise.
+        \\  The default profile is:
+        \\    --speed 500b,📲50b,🧾50b,📜50b,🟢2000b,🚫2000b,💭50w,🤖100w,🙋50c600
+        \\  Copy it and change the parts you want. Supplying --speed replaces
+        \\  the whole profile; any sigil not named uses the listed default pace.
+        \\  A trailing number sets a pace's pause (including 0), e.g. 🙋50c0.
         \\
         \\SPEED SIGILS:
         \\
@@ -144,21 +145,24 @@ const Speeds = struct {
 
     fn defaults() Speeds {
         var s: Speeds = .{};
+        s.each.set(.call, .{ .ms = 50, .unit = .block });
+        s.each.set(.result, .{ .ms = 50, .unit = .block });
+        s.each.set(.scroll, .{ .ms = 50, .unit = .block });
+        s.each.set(.ok, .{ .ms = 2000, .unit = .block });
+        s.each.set(.failed, .{ .ms = 2000, .unit = .block });
         s.each.set(.thought, .{ .ms = 50, .unit = .word });
         s.each.set(.bot, .{ .ms = 100, .unit = .word });
+        s.each.set(.user, .{ .ms = 50, .unit = .char, .pause = 600 });
         return s;
     }
 
-    /// 🙋 is typed unless it is named, whatever the default says.
     fn of(s: *const Speeds, sig: doc.Sigil) Pace {
-        return s.each.get(sig) orelse if (sig == .user) typing else s.default;
+        return s.each.get(sig) orelse s.default;
     }
 };
 
-const typing: Pace = .{ .ms = 50, .unit = .char };
-
 fn parseSpeeds(text: []const u8) !Speeds {
-    var s = Speeds.defaults();
+    var s: Speeds = .{};
     var it = std.mem.splitScalar(u8, text, ',');
     var first = true;
     while (it.next()) |raw| : (first = false) {
@@ -221,9 +225,7 @@ const bg = "#1c1c1c";
 /// Riff's grey, 245 of the 256 colours.
 const grey = "#8a8a8a";
 
-/// The pause before a message is typed unless one is said, and between
-/// typing it and sending.
-const think = 600;
+/// The pause between typing a message and sending it.
 const enter = 300;
 /// How long a command takes to start answering unless said, and how long the
 /// last frame is held before the picture plays again.
@@ -350,8 +352,9 @@ const Track = struct {
 
     fn css(tr: *const Track, w: *std.Io.Writer, name: []const u8, end_at: u64) !void {
         try w.print(".{s}{{animation:{s} {d}ms step-end infinite}}@keyframes {s}{{", .{ name, name, end_at, name });
+        var offsets: KeyframeOffsets = .{};
         for (tr.frames.items) |f| {
-            try w.print("{d:.4}%{{transform:translate({d}px,{d}px)", .{ pct(f.t, end_at), f.x, f.y });
+            try w.print("{d:.4}%{{transform:translate({d}px,{d}px)", .{ offsets.next(f.t, end_at), f.x, f.y });
             if (f.steps > 0) try w.print(";animation-timing-function:steps({d})", .{f.steps});
             try w.writeAll("}");
         }
@@ -359,10 +362,23 @@ const Track = struct {
     }
 };
 
+/// Keep four-decimal keyframe offsets ordered after formatting. If two
+/// events round to the same percentage, move the later one by one tick.
+const KeyframeOffsets = struct {
+    last: f64 = -0.0001,
+
+    fn next(offsets: *KeyframeOffsets, t: u64, end_at: u64) f64 {
+        const rounded = @round(pct(t, end_at) * 10_000.0) / 10_000.0;
+        offsets.last = @max(rounded, offsets.last + 0.0001);
+        return offsets.last;
+    }
+};
+
 /// A moment as a share of the play, as a keyframe gives it.
 fn pct(t: u64, end_at: u64) f64 {
     return @as(f64, @floatFromInt(t)) * 100.0 / @as(f64, @floatFromInt(end_at));
 }
+
 
 fn px(cell: usize, size: usize) i64 {
     return @intCast(pad + cell * size);
@@ -443,6 +459,7 @@ const Cast = struct {
     /// since the last was sent.
     started: bool = false,
     answering: bool = false,
+    last: ?doc.Sigil = null,
     /// The time the next thing arrives at, and the scrollback row it takes.
     t: u64 = 0,
     row: usize = 0,
@@ -591,6 +608,8 @@ const Cast = struct {
         }
 
         const pace: Pace = if (r.sig == .user) .{ .ms = 0, .unit = .block } else c.speeds.of(r.sig);
+        const last = c.last;
+        c.last = r.sig;
         if (c.address) |address| {
             // The answer starts on the row after the command, and every record
             // and the next prompt after a blank one.
@@ -600,7 +619,9 @@ const Cast = struct {
                 c.answering = true;
                 return;
             }
-        } else if (!first) c.row += 1; // the blank line between records
+        } else if (!first and !touches(last, r.sig)) {
+            c.row += 1;
+        }
 
         if (r.sig == .user)
             try c.typeIn(r.said)
@@ -626,7 +647,7 @@ const Cast = struct {
     fn typeIn(c: *Cast, message: []const u8) !void {
         const pace = c.speeds.of(.user);
         try c.say(waiting_empty, c.t);
-        c.t += pace.pause orelse think;
+        c.t += pace.pause orelse 0;
         try c.say(waiting_written, c.t);
 
         // The message in its own place in the strip.
@@ -706,7 +727,7 @@ const Cast = struct {
     fn command(c: *Cast, address: []const u8, message: []const u8, sent: bool) !void {
         const pace = c.speeds.of(.user);
         try c.prompted();
-        c.t += pace.pause orelse think;
+        c.t += pace.pause orelse 0;
 
         const one = try std.fmt.allocPrint(c.arena, "m8 {s} -- '{s}'", .{ address, message });
         const fits = std.mem.indexOfAny(u8, message, "'\n") == null and
@@ -944,8 +965,9 @@ const Cast = struct {
     fn switches(o: *std.Io.Writer, prefix: []const u8, pages: []const Page, end_at: u64) !void {
         for (pages, 0..) |p, k| {
             if (p.from == 0 and p.gone == null) continue;
-            try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}{d:.4}%{{display:inline}}", .{ prefix, k, prefix, k, end_at, prefix, k, pct(p.from, end_at) });
-            if (p.gone) |g| try o.print("{d:.4}%{{display:none}}", .{pct(g, end_at)});
+            var offsets: KeyframeOffsets = .{ .last = 0 };
+            try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}{d:.4}%{{display:inline}}", .{ prefix, k, prefix, k, end_at, prefix, k, offsets.next(p.from, end_at) });
+            if (p.gone) |g| try o.print("{d:.4}%{{display:none}}", .{offsets.next(g, end_at)});
             try o.writeAll("}");
         }
     }
@@ -1005,6 +1027,21 @@ const Cast = struct {
         try o.print("<text x=\"{d}\" y=\"{d}\" fill=\"{s}\">{s}</text>", .{ pad + (m + 1) * cw, y, bg, s[0..@min(s.len, width)] });
     }
 };
+
+/// Match converse's display grouping: reply chunks touch, but other
+/// transitions start a new paragraph.
+fn touches(last: ?doc.Sigil, current: doc.Sigil) bool {
+    const l = last orelse return false;
+    return switch (current) {
+        .user => false,
+        .bot => l == .bot,
+        .thought => l == .thought,
+        .agent => true,
+        .result, .scroll, .link, .ok, .failed =>
+            l == .call or l == .agent or l == .result or l == .scroll or l == .link,
+        else => false,
+    };
+}
 
 fn duration(pace: Pace, shown: Shown) u64 {
     return switch (pace.unit) {
@@ -1281,6 +1318,24 @@ fn xterm(n: u8) [3]u8 {
 
 const testing = std.testing;
 
+test "keyframe offsets keep ordered events distinct at four decimals" {
+    var offsets: KeyframeOffsets = .{};
+    const first = offsets.next(15_300, 1_086_800);
+    const second = offsets.next(15_301, 1_086_800);
+    try testing.expectEqual(first + 0.0001, second);
+}
+
+test "cast record gaps match converse grouping" {
+    try testing.expect(touches(.call, .result));
+    try testing.expect(touches(.result, .scroll));
+    try testing.expect(touches(.link, .ok));
+    try testing.expect(touches(.thought, .thought));
+    try testing.expect(touches(.bot, .bot));
+    try testing.expect(touches(.user, .agent));
+    try testing.expect(!touches(.user, .bot));
+    try testing.expect(!touches(.ok, .call));
+}
+
 test "right gap proportion tapers linearly to zero" {
     try testing.expectEqual(@as(usize, 0), rightGap(6));
     try testing.expectEqual(@as(usize, 0), rightGap(5));
@@ -1288,12 +1343,17 @@ test "right gap proportion tapers linearly to zero" {
     try testing.expectEqual(@as(usize, 53), rightGap(160));
 }
 
-test "cast speeds default to block playback with faster bot and thought records" {
+test "cast speed defaults match the documented profile" {
     const s = Speeds.defaults();
     try testing.expectEqual(Pace{ .ms = 500, .unit = .block }, s.default);
+    try testing.expectEqual(Pace{ .ms = 50, .unit = .block }, s.of(.call));
+    try testing.expectEqual(Pace{ .ms = 50, .unit = .block }, s.of(.result));
+    try testing.expectEqual(Pace{ .ms = 50, .unit = .block }, s.of(.scroll));
+    try testing.expectEqual(Pace{ .ms = 2000, .unit = .block }, s.of(.ok));
+    try testing.expectEqual(Pace{ .ms = 2000, .unit = .block }, s.of(.failed));
     try testing.expectEqual(Pace{ .ms = 50, .unit = .word }, s.of(.thought));
     try testing.expectEqual(Pace{ .ms = 100, .unit = .word }, s.of(.bot));
-    try testing.expectEqual(typing, s.of(.user));
+    try testing.expectEqual(Pace{ .ms = 50, .unit = .char, .pause = 600 }, s.of(.user));
 }
 
 test "a speed is a default and then sigils, by emoji or by name" {
@@ -1301,9 +1361,10 @@ test "a speed is a default and then sigils, by emoji or by name" {
     try testing.expectEqual(Pace{ .ms = 40, .unit = .line }, s.default);
     try testing.expectEqual(Pace{ .ms = 60, .unit = .word }, s.of(.bot));
     try testing.expectEqual(Pace{ .ms = 0, .unit = .block }, s.of(.thought));
-    // 🙋 is typed unless it is named.
-    try testing.expectEqual(typing, s.of(.user));
+    // --speed replaces the default profile; every unspecified sigil uses 40l.
+    try testing.expectEqual(Pace{ .ms = 40, .unit = .line }, s.of(.user));
     try testing.expectEqual(Pace{ .ms = 40, .unit = .line }, s.of(.agent));
+    try testing.expectEqual(Pace{ .ms = 40, .unit = .line }, s.of(.call));
     try testing.expectError(error.BadSpeed, parseSpeeds("40"));
     try testing.expectError(error.BadSpeed, parseSpeeds("40l,60w"));
     try testing.expectError(error.BadSpeed, parseSpeeds("🤖60x"));

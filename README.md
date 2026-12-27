@@ -1,33 +1,47 @@
 
-# m8 (mEight) - The Composable Agentic Shell Harness
+# m8 agent harness — under a meg, built the shell way
 
-A full agentic harness in under a megabyte, needing only what a shell already
-has like bash, sed, and curl.
+m8 embeds agents into the shell, rather than slapping them on top.
 
-*[Agent Definition](docs/examples/haiku/devyn.md)/[Full Ledger](docs/examples/haiku/devyn+.md)*
-[![Haiku Making](docs/examples/haiku/devyn.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/haiku/devyn.svg)
+With commands that do one thing well, pipes that pull them together,
+and stdio streams all using the same grammar.
 
-It's flexible enough to run any chat-shaped model including the
-1979 text adventure Z-machine engine! Here's a transcript where
-the Zork-I game acts as the agent:
+They compose into a minimalistic TUI,
+complete with full ledger markdown rendering,
+streaming the conversation straight into your own terminal scrollback,
+so it's as fast as the terminal itself.
 
-*[Agent Defintion](docs/examples/coop/zork.md)/[Full Ledger](docs/examples/coop/zork+.md)(slowed down for readability - click to open where you can hold down to pause)*
-[![Zork](docs/examples/coop/zork.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/coop/zork.svg)
+Jumping in and out of the TUI is instant and seamless
+so there is no need for a separate command mode to learn,
+the terminal is the terminal,
+and nothing separates you from the power of the shell.
 
-In the transcript demo above, the player wasn't actually a human!
-It was really GPT-6-Luna playing a Zork subagent (through a tool).
-Here is the transcript where the Luna agent is being guided by the user:
+The ledger, agent definitions, wire messages, tool configuration,
+safety shields, terminal highlighting, and session storage,
+all speak the same Markdown. So you can `cat` them, `grep` them,
+`cp` them, `vim` them, or even give them to your agents.
 
-*[Agent Definition](docs/examples/coop/zork-player.md)/[Full Ledger](docs/examples/coop/zork-player+.md)*
+m8 is the agent harness which is truly at home in the shell.
+
+## As timeless as Z-machine
+
+It can run any chat-based process - from frontier LLMs to 1960's ELIZA,
+and even the Zork text adventure game on the Z-machine.
+
+Here's a session replay with a Qwen 4 agent with it's own Zork-I Z-machine subagent:
+
+*[Agent](docs/examples/coop/zork-player.md)
+/[Ledger](docs/examples/coop/zork-player+.md)
+/[Replay](docs/examples/coop/zork-player.svg)*
+ Sub-Agent(Zork):*[Agent](docs/examples/coop/zork.md)
+/[Ledger](docs/examples/coop/zork+.md)
+/[Replay](docs/examples/coop/zork.svg)*
 [![Zork Player](docs/examples/coop/zork-player.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/coop/zork-player.svg)
 
-If you inspect those [Agent Definition](docs/examples/coop/zork-player.md) and [Full Ledger](docs/examples/coop/zork-player+.md) links, you can see that the agent definition, the transcript, and the tool protocols are all one language - **"m8"** - rendered everywhere as markdown. It's all just well structured markdown, and there's little more to the TUI than that.
-
-‼️ Pre-release: open for comment, and still settling / [Style Guide here](dev/STYLE_GUIDE.md) ‼️
+----
 
 ## What it is
 
-m8 brings agents to the shell, rather than a shell to an agent.
 
 * **One format does four jobs.**
   * An agent definition, a transcript, the wire format and the tool protocol
@@ -135,7 +149,7 @@ An address alone at a terminal opens `riff`, an editor pinned under the
 conversation:
 
 ```>>> m8 :crew/devyn```
-*[Agent Definition](docs/examples/haiku/devyn.md)/[Full Ledger](docs/examples/haiku/devyn+.md)*
+*[Agent](docs/examples/haiku/devyn.md)/[Ledger](docs/examples/haiku/devyn+.md)*
 [![Haiku Making](docs/examples/haiku/devyn-riff.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/haiku/devyn-riff.svg)
 
 An agent is a file in the same grammar. This one cannot widen what it may do,
@@ -188,7 +202,10 @@ model. The chat is the save file, and forking it forks the world.
   virtual machine and a provider.
 * [dev/STYLE_GUIDE.md](dev/STYLE_GUIDE.md) — how the code and docs are written.
 
-## License
+## Extra Details
 
-MIT.
+‼️ Pre-release: open for comment, and still settling / [Style Guide here](dev/STYLE_GUIDE.md) ‼️
+
+*[Agent Definition](docs/examples/haiku/devyn.md)/[Full Ledger](docs/examples/haiku/devyn+.md)*
+[![Haiku Making](docs/examples/haiku/devyn.svg)](https://raw.githubusercontent.com/fuglaro/m8/main/docs/examples/haiku/devyn.svg)
 

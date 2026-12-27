@@ -82,7 +82,7 @@ fn listing_limit(cap: usize) usize {
 
 fn run(ctx: Ctx) !u8 {
     const given = (try opts.parse(ctx, "read", &options, 1)) orelse return 1;
-    if (given.words.len == 0) return refuse(ctx, "no path given", .{});
+    if (given.words.len == 0) { try ctx.err.writeAll("no path given\n"); try ctx.err.flush(); return 1; }
     const path = given.words[0];
     const cap = given.number("byte-cap") orelse default_byte_cap;
     const config = pageConfig(given);
@@ -95,13 +95,13 @@ fn run(ctx: Ctx) !u8 {
 
     // A symlink at the path itself is followed: somebody naming it means the
     // thing it points at.
-    const st = Dir.cwd().statFile(ctx.io, path, .{}) catch
-        return refuse(ctx, "cannot read {s}", .{path});
+    const st = Dir.cwd().statFile(ctx.io, path, .{}) catch |err|
+        return readFailure(ctx, path, err);
 
     if (st.kind == .directory) return list(ctx, path, cap, config, asked, offset, line_limit, line_advice);
 
-    const bytes = Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(max_file)) catch
-        return refuse(ctx, "cannot read {s}", .{path});
+    const bytes = Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(max_file)) catch |err|
+        return readFailure(ctx, path, err);
 
     const pages = try paginateConfig(ctx.arena, bytes, config);
 
@@ -506,8 +506,8 @@ fn pageAdvice(ctx: Ctx, from: usize, to: usize, total: usize) !void {
 /// to be spelled, and a file says how many pages it holds so that a model can
 /// choose a range before it has opened anything.
 fn list(ctx: Ctx, path: []const u8, cap: usize, config: PageConfig, asked: ?[]const u8, offset: ?usize, limit: ?usize, line_advice: bool) !u8 {
-    var dir = Dir.cwd().openDir(ctx.io, path, .{ .iterate = true }) catch
-        return refuse(ctx, "cannot read {s}", .{path});
+    var dir = Dir.cwd().openDir(ctx.io, path, .{ .iterate = true }) catch |err|
+        return readFailure(ctx, path, err);
     defer dir.close(ctx.io);
     var names: std.ArrayList(Dir.Entry) = .empty;
     var it = dir.iterate();
@@ -673,8 +673,19 @@ fn listingEstimate(full: []const u8, kind: @TypeOf(@as(Dir.Entry, undefined).kin
 
 // ------------------------------------------------------------------ plumbing
 
-fn refuse(ctx: Ctx, comptime fmt: []const u8, args: anytype) !u8 {
-    try ctx.err.print("Denied - " ++ fmt ++ "\n", args);
+/// A path that cannot be read failed for one of a few reasons. "Denied" says
+/// only one of them, and the wrong one for the common case: a missing file is
+/// not a permission problem, and a caller that cannot tell the two apart has no
+/// way to know whether to create the file or to ask for access.
+fn readFailure(ctx: Ctx, path: []const u8, err: anyerror) !u8 {
+    const why = switch (err) {
+        error.FileNotFound => "not found",
+        error.AccessDenied, error.PermissionDenied => "access denied",
+        error.IsDir, error.NotDir, error.SymLinkLoop, error.NameTooLong,
+        error.InvalidUtf8, error.StreamTooLong => "cannot read",
+        else => "cannot read",
+    };
+    try ctx.err.print("{s} - {s}\n", .{ why, path });
     try ctx.err.flush();
     return 1;
 }

@@ -144,6 +144,7 @@ fn command(
             .optimize = optimize,
             // m8(parallelthreads) dispatches independent tool calls on threads.
             .strip = if (small) true else null,
+            .unwind_tables = if (small and target.result.os.tag == .linux) .none else null,
         }),
     });
     // Mach-O retains local symbols with .strip alone. Drop them at link time

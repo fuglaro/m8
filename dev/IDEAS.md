@@ -9,14 +9,7 @@
   Rerun the cold-process cancellation regressions and live MCP tests in Debug
   and ReleaseSafe before considering the workaround retired.
 
-
-* Agent help - instructions / skills inbuilt to help an agent set up new agents ensure:
- * clearly describe needing to activate toolboxes - this was missed by an agent setting up tess from the MCP.
- * ensure setting up mcps is covered with using tool-details.
-
 ## Framework
-
-### Tools
 
 ## Distribution
 
@@ -31,6 +24,12 @@
     Tests should not push complexity into the code - but they may hold the complexity.
 
 ### Docs
+
+```
+Read `README.md`. m8 is a shell-first agent harness built around one Markdown grammar for agent definitions, conversation ledgers,
+wire messages, and tool protocols. The ledger is the source of truth; chats point to immutable turn files, and tools compose as Unix
+filters.
+```
 
 ```
 * Readme
