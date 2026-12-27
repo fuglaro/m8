@@ -1,5 +1,7 @@
 
-# m8 agent harness — under a meg, built the shell way
+![m8 agent harness](docs/m8-banner.jpeg)
+
+## Under a meg, built the shell way
 
 m8 embeds agents into the shell, rather than slapping them on top.
 
