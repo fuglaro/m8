@@ -68,10 +68,10 @@ const Setup = struct {
         try mkdir(try path(a, &.{ root, "project/core/providers" }));
         try mkdir(try path(a, &.{ config_root, "mobs/useronly" }));
         try mkdir(try path(a, &.{ config_root, "mobs/demo" }));
-        try put(try path(a, &.{ root, "project/mobs/demo/echo.md" }), "* :brain::/toy/echo\n");
-        try put(try path(a, &.{ config_root, "mobs/useronly/echo.md" }), "* :brain::/toy/echo\n");
-        try put(try path(a, &.{ config_root, "mobs/demo/hidden.md" }), "* :brain::/toy/echo\n");
-        try put(try path(a, &.{ root, "project/core/providers/toy.json" }), "{\"cmd\":[\"m8\",\"toy-provider\"],\"models\":[\"m8\",\"toy-provider\",\"--models\"]}\n");
+        try put(try path(a, &.{ root, "project/mobs/demo/echo.md" }), "* :brain::/demo/echo\n");
+        try put(try path(a, &.{ config_root, "mobs/useronly/echo.md" }), "* :brain::/demo/echo\n");
+        try put(try path(a, &.{ config_root, "mobs/demo/hidden.md" }), "* :brain::/demo/echo\n");
+        try put(try path(a, &.{ root, "project/core/providers/demo.json" }), "{\"cmd\":[\"m8\",\"demo-provider\"],\"models\":[\"m8\",\"demo-provider\",\"--models\"]}\n");
         return .{ .a = a, .root = root, .env = env, .executable = executable, .config_root = config_root, .data_root = data_root };
     }
     fn run(self: *Setup, args: []const []const u8) !Result {
@@ -135,18 +135,44 @@ test "launcher persists storage, resets sessions, and inherits roots in delegate
     const runner = try path(a, &.{ root, "project/mobs/demo/runner.md" });
     try put(
         runner,
-        "* :brain::/toy/runner\n\n" ++
+        "* :brain::/demo/runner\n\n" ++
             "* :toolbox::delegate\n" ++
             "  > `m8` `call` `sh` `-c` `HOME=\"$TMPDIR\" XDG_CONFIG_HOME=/narrow XDG_DATA_HOME=/narrow \"$M8\" say --answer --unwrap :useronly/echo//delegated \"$__message__\"`\n" ++
             "  > * `message` **string**\n\n* :toolbox::delegate\n",
     );
-    try s.expect(&.{ "say", "--answer", "--unwrap", ":demo/runner", "RUN;;;delegate;;;message=delegated" }, "Done");
+    try s.expect(&.{ "say", "--answer", "--unwrap", ":demo/runner", "`delegate --message=delegated\\ message`" }, "Done");
     const delegated_data = if (build_options.xdg)
         try path(a, &.{ root, "data", std.fs.path.basename(build_options.user_data_subpath), "user/mobs/useronly/.chats/echo/_/delegated/+.md" })
     else
         try path(a, &.{ root, "home", build_options.user_data_subpath, "user/mobs/useronly/.chats/echo/_/delegated/+.md" });
     try std.testing.expect(exists(delegated_data));
+    try s.expect(&.{ "cat", ":useronly/echo//delegated" }, "delegated message");
     try std.testing.expect(exists(try path(a, &.{ root, "project/mobs/demo/.chats/runner/+.md" })));
+}
+
+test "demo and story providers discover and serve their own models" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+    try put(try path(a, &.{ s.root, "project/core/providers/game.json" }), "{\"cmd\":[\"m8\",\"z-machine\"],\"models\":[\"m8\",\"z-machine\",\"--models\"]}\n");
+    try mkdir(try path(a, &.{ s.root, "project/core/Z-Machine" }));
+    try put(try path(a, &.{ s.root, "project/core/Z-Machine/m8test.z3" }), @embedFile("zmachine/testdata/m8test.z3"));
+    try put(try path(a, &.{ s.root, "project/mobs/demo/story.md" }), "* :brain::/game/Z-Machine/m8test\n");
+
+    const demos = try s.run(&.{ "demo-provider", "--models" });
+    try std.testing.expect(demos.ok);
+    try std.testing.expectEqualStrings("echo\nrunner\neliza\n", demos.out);
+    const stories = try s.run(&.{ "z-machine", "--models" });
+    try std.testing.expect(stories.ok);
+    try std.testing.expectEqualStrings("Z-Machine/m8test\n", stories.out);
+    try s.expect(&.{ "models", "demo" }, "/demo/eliza");
+    try s.expect(&.{ "models", "game" }, "/game/Z-Machine/m8test");
+    try s.expect(&.{ "say", "--answer", "--unwrap", ":demo/story", "m8" }, "say>");
 }
 
 test "launcher rejects old dispatch names and shows help on EOF" {
@@ -186,8 +212,8 @@ test "launcher discovers only the registered nearest project" {
     const project_name = build_options.project_config_dir_name;
     try mkdir(try path(a, &.{ outer, project_name, "mobs/outer" }));
     try mkdir(try path(a, &.{ inner, project_name, "mobs/inner" }));
-    try put(try path(a, &.{ outer, project_name, "mobs/outer/echo.md" }), "* :brain::/toy/echo\n");
-    try put(try path(a, &.{ inner, project_name, "mobs/inner/echo.md" }), "* :brain::/toy/echo\n");
+    try put(try path(a, &.{ outer, project_name, "mobs/outer/echo.md" }), "* :brain::/demo/echo\n");
+    try put(try path(a, &.{ inner, project_name, "mobs/inner/echo.md" }), "* :brain::/demo/echo\n");
     try s.env.put("XDG_CONFIG_HOME", try path(a, &.{ root, "registry" }));
     const registered = try s.runAt(inner, &.{"register"});
     try std.testing.expect(registered.ok);
@@ -232,8 +258,8 @@ test "incomplete Responses turn persists partial output without dispatching call
         .response = response,
         .seen = seen,
     }, .{});
-    try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
-    const agent = try std.fmt.allocPrint(a, "* :brain::/toy/test\n\n" ++
+    try put(try path(a, &.{ s.root, "project/core/providers/fixture.json" }), provider_json);
+    const agent = try std.fmt.allocPrint(a, "* :brain::/fixture/test\n\n" ++
         "* :toolbox::shell\n" ++
         "  > `touch` `{s}`\n" ++
         "  > * `cmd` **string**\n\n" ++
@@ -290,9 +316,9 @@ test "Anthropic stream dropout saves the transcript without dispatch or retry" {
         .response = response,
         .seen = seen,
     }, .{});
-    try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+    try put(try path(a, &.{ s.root, "project/core/providers/fixture.json" }), provider_json);
     const agent = try std.fmt.allocPrint(a,
-        \\* :brain::/toy/test
+        \\* :brain::/fixture/test
         \\
         \\* :toolbox::shell
         \\  > `/usr/bin/touch` `{s}`
@@ -335,7 +361,7 @@ test "interrupted say prints its saved checkpoint without polluting answer paylo
         const provider_json = try std.json.Stringify.valueAlloc(a, .{
             .cmd = [_][]const u8{ "/bin/sh", "-c", script },
         }, .{});
-        try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+        try put(try path(a, &.{ s.root, "project/core/providers/demo.json" }), provider_json);
         for ([_][]const []const u8{
             &.{ "say", ":demo/echo", "please" },
             &.{ "say", "--answer", ":demo/echo", "please" },
@@ -380,7 +406,7 @@ test "interrupted rendered say saves a submission before any provider reply" {
         const provider_json = try std.json.Stringify.valueAlloc(a, .{
             .cmd = [_][]const u8{ "/bin/sh", "-c", script },
         }, .{});
-        try put(try path(a, &.{ s.root, "project/core/providers/toy.json" }), provider_json);
+        try put(try path(a, &.{ s.root, "project/core/providers/demo.json" }), provider_json);
         const prior = try std.Io.Dir.cwd().readFileAlloc(io, pointer_path, a, .limited(1 << 20));
         const before = try turnCount(turns);
         const prompt = if (stay) "unadvanced submission" else "cancelled submission";
@@ -422,7 +448,7 @@ test "say highlights a live approval answer like a receipt" {
     }
     try put(try path(a, &.{ s.root, "project/core/highlights.txt" }), "indent:fg123\n");
     try put(try path(a, &.{ s.root, "project/mobs/demo/approval.md" }),
-        \\* :brain::/toy/runner
+        \\* :brain::/demo/runner
         \\
         \\* :shield::ask
         \\  > `m8` `ask-shield`
@@ -435,7 +461,7 @@ test "say highlights a live approval answer like a receipt" {
         \\* :toolbox::approve
         \\
     );
-    try s.expect(&.{ "say", "-r", ":demo/approval", "RUN;;;approve" }, "▐ ❓:shield_ask,");
+    try s.expect(&.{ "say", "-r", ":demo/approval", "`approve`" }, "▐ ❓:shield_ask,");
     const raw = try s.run(&.{ "say", "--no-send", ":demo/approval", "yes" });
     try t.expect(raw.ok);
     try t.expect(std.mem.indexOf(u8, raw.out, "  >     yes\n") != null);

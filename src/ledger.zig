@@ -895,7 +895,7 @@ test "historical context controls are ignored when a ledger is read" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const input = [_]doc.Record{
-        .{ .sigil = .agent, .value = "/toy/echo" },
+        .{ .sigil = .agent, .value = "/demo/echo" },
         .{ .sigil = .user, .content = "before" },
         .{ .sigil = .agent, .value = "//new" },
         .{ .sigil = .agent, .value = "//parent" },
@@ -903,7 +903,7 @@ test "historical context controls are ignored when a ledger is read" {
     };
     const expanded = try expandRecords(arena_state.allocator(), threaded.io(), .{}, &input, .md);
     try std.testing.expectEqual(@as(usize, 3), expanded.records.len);
-    try std.testing.expectEqualStrings("/toy/echo", expanded.records[0].value);
+    try std.testing.expectEqualStrings("/demo/echo", expanded.records[0].value);
     try std.testing.expectEqualStrings("before", expanded.records[1].content.?);
     try std.testing.expectEqualStrings("after", expanded.records[2].content.?);
 }

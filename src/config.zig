@@ -1497,7 +1497,7 @@ test "unreadable chat state does not fall back to its agent" {
     const t = try Tree.init(arena, &threaded, "m8-unreadable-state");
     defer t.deinit(arena);
     const dirs: Dirs = .{ .roots = &.{t.root} };
-    try t.write(arena, "mobs/team/agent.md", "* :brain::/toy/echo\n");
+    try t.write(arena, "mobs/team/agent.md", "* :brain::/demo/echo\n");
     const session = @import("session.zig");
     try testing.expectEqualStrings("team/agent", try session.head(arena, t.io, dirs, "team/agent"));
     // A directory is unreadable as a file even when tests run as root.

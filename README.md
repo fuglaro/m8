@@ -94,13 +94,13 @@ zig build -Dsmall=true
 export PATH=$PWD/zig-out/bin:$PATH
 ```
 
-A first agent, with no network or key, on the toy provider:
+A first agent, with no network or key, on the demo provider:
 
 ```bash
 c=${XDG_CONFIG_HOME:-~/.config}/m8st8
 mkdir -p $c/core/providers $c/mobs/demo
-cp .m8st8/core/providers/toy.json $c/core/providers/
-echo '* :brain::/toy/eliza' >$c/mobs/demo/eliza.md
+cp .m8st8/core/providers/demo.json $c/core/providers/
+echo '* :brain::/demo/eliza' >$c/mobs/demo/eliza.md
 
 m8 :demo/eliza -- "I am not sleeping well."
 ```

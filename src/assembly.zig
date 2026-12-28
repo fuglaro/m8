@@ -39,7 +39,7 @@ test "m8-looking stdin is ordinary prose" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const prose = "* :brain::/toy/echo\n\n* :raising_hand::\n  > words\n";
+    const prose = "* :brain::/demo/echo\n\n* :raising_hand::\n  > words\n";
 
     const record = (try said(arena, "", prose, null)).?;
     try testing.expectEqual(doc.Sigil.user, record.sigil);

@@ -54,6 +54,20 @@ pub fn spans(arena: Allocator, line: []const u8) Allocator.Error![]const []const
     return out.items;
 }
 
+/// The span on a line that consists of nothing else but optional whitespace.
+pub fn wholeSpan(line: []const u8) ?[]const u8 {
+    const s = std.mem.trim(u8, line, " \t\r");
+    const open = run(s, 0);
+    if (open == 0) return null;
+    var i = open;
+    while (i < s.len) {
+        const n = run(s, i);
+        if (n == open) return if (i + n == s.len) strip(s[open..i]) else null;
+        i += @max(n, 1);
+    }
+    return null;
+}
+
 /// One space is removed from each end when there is one at both, unless that
 /// is all there is. It is what lets a span hold a backtick at either edge.
 fn strip(s: []const u8) []const u8 {
@@ -112,12 +126,23 @@ pub const Fence = struct {
     code: []const u8,
 };
 
-/// True when `line` opens a fence: three or more backticks, and an info string
-/// with none in it.
+/// True when `line` opens a fence.
 pub fn opensFence(line: []const u8) bool {
+    return fenceOpening(line) != null;
+}
+
+/// A fence opens with three or more backticks and an info string with none.
+pub fn fenceOpening(line: []const u8) ?usize {
     const at = indentOf(line);
-    if (run(line, at) < 3) return false;
-    return std.mem.indexOfScalar(u8, line[at + run(line, at) ..], '`') == null;
+    const ticks = run(line, at);
+    if (ticks < 3 or std.mem.indexOfScalar(u8, line[at + ticks ..], '`') != null) return null;
+    return ticks;
+}
+
+pub fn closesFence(line: []const u8, ticks: usize) bool {
+    const at = indentOf(line);
+    const n = run(line, at);
+    return n >= ticks and std.mem.trim(u8, line[at + n ..], " \t").len == 0;
 }
 
 /// A fenced block, read from an iterator sitting on the opening fence.
@@ -142,9 +167,8 @@ pub fn readFence(
     var code: std.ArrayList(u8) = .empty;
     var first = true;
     while (lines.next()) |body| {
+        if (closesFence(body, ticks)) break;
         const bat = indentOf(body);
-        if (run(body, bat) >= ticks and
-            std.mem.trim(u8, body[bat + run(body, bat) ..], " \t").len == 0) break;
         if (!first) try code.append(arena, '\n');
         first = false;
         try code.appendSlice(arena, body[@min(at, bat)..]);

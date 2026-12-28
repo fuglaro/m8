@@ -503,8 +503,8 @@ const Invocation = struct {
         const providers = try std.fs.path.join(arena, &.{ root, "core/providers" });
         try std.Io.Dir.cwd().createDirPath(io, agent);
         try std.Io.Dir.cwd().createDirPath(io, providers);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent, "echo.md" }), .data = "* :brain::/toy/echo\n" });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers, "toy.json" }), .data = "{\"cmd\":[\"m8\",\"toy-provider\"]}\n" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent, "echo.md" }), .data = "* :brain::/demo/echo\n" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ providers, "demo.json" }), .data = "{\"cmd\":[\"m8\",\"demo-provider\"]}\n" });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ agent, "rejected.md" }), .data = "* :brain::/rejected/mock\n" });
         const rejected = try std.json.Stringify.valueAlloc(arena, .{
             .cmd = &.{ "/bin/sh", "-c", "cat >/dev/null; printf '%s' \"$1\"", "mock", "{\"error\":{\"message\":\"Request blocked.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_value\",\"param\":\"input\"}}" },

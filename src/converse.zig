@@ -2098,11 +2098,11 @@ test "control restart expands its fresh base and carries raising-hand handoff" {
     try std.Io.Dir.cwd().createDirPath(io, providers_dir);
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(arena, &.{ agent_dir, "echo.md" }),
-        .data = "* :brain::/toy/echo\n",
+        .data = "* :brain::/demo/echo\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "toy.json" }),
-        .data = "{\"cmd\":[\"m8\",\"toy-provider\"]}\n",
+        .sub_path = try std.fs.path.join(arena, &.{ providers_dir, "demo.json" }),
+        .data = "{\"cmd\":[\"m8\",\"demo-provider\"]}\n",
     });
     var env: std.process.Environ.Map = .init(arena);
     try env.put("M8_CALL_ID", "control-restart-test");

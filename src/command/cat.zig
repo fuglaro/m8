@@ -225,7 +225,7 @@ test "cat ref resolves selected chat and turn, ignores stdin and retains modes" 
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const mobs = try std.fs.path.join(arena, &.{ root, "mobs/demo" });
     try std.Io.Dir.cwd().createDirPath(io, mobs);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ mobs, "cody.md" }), .data = "* :brain::/toy/echo\n* :robot::agent body\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ mobs, "cody.md" }), .data = "* :brain::/demo/echo\n* :robot::agent body\n" });
 
     var env: std.process.Environ.Map = .init(arena);
     try env.put(config.dirs_var, root);

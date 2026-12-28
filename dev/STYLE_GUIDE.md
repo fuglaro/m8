@@ -12,7 +12,7 @@ asks of the harness: small, plain, and opinionated only about form.
   * A one-use helper is suspect until it removes a real conceptual boundary.
 * Tests may hold complexity; they do not push it into the program.
   * When testing simple code needs awkward setup, the setup lives in the test.
-  * Everything is testable offline: `toy` answers locally.
+  * Everything is testable offline: `demo` answers locally.
 * Stream rather than gather.
   * Hold one record, not the document; what a command is handed may not fit
     in memory.

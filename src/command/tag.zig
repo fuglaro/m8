@@ -158,7 +158,7 @@ test "tag stores streamed context boundary as old turn plus fresh continuation" 
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     const agent_path = try std.fs.path.join(arena, &.{ root, "mobs/demo/agent.md" });
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(agent_path).?);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agent_path, .data = "* :brain::/toy/echo\\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agent_path, .data = "* :brain::/demo/echo\\n" });
     var env: std.process.Environ.Map = .init(arena);
     try env.put(config.dirs_var, root);
     try env.put("M8_CALL_ID", "tag-stream-boundary-test");

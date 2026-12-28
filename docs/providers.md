@@ -6,17 +6,17 @@ filter that stays in a pipeline. Reaching a url is one such
 command rather than the privileged path, so anything you can
 write a program for is a provider.
 
-`core/providers/toy.json`:
+`core/providers/demo.json`:
 
 ```json
 {
   "cmd": [
     "m8",
-    "toy-provider"
+    "demo-provider"
   ],
   "models": [
     "m8",
-    "toy-provider",
+    "demo-provider",
     "--models"
   ]
 }
@@ -92,7 +92,7 @@ one's input:
 * m8 writes the ledger in, as m8.
 * m8 reads the turn out, as m8.
 * With no `encode` or `parse`, `cmd` is handed m8 and
-  answers in it, as `toy` does.
+  answers in it, as `demo` does.
 * The harness normalizes packed records into block spelling before handing
   the ledger to a provider command or its encoder.
   * Third-party providers and encoders support only the block form.
@@ -435,8 +435,10 @@ are in [Setting up](#setting-up).
 ```bash
 m8 url-provider              post the request to $M8_PROVIDER_url
 m8 url-provider --get URL    ask a url, with the same headers
-m8 toy-provider              answer it here
-m8 toy-provider --models     its models, one name a line
+m8 demo-provider              answer with echo, runner, or eliza
+m8 demo-provider --models     list those three models
+m8 z-machine                  play a local story game as a model
+m8 z-machine --models         list the stories it finds
 ```
 
 * Each is a command like any other, with a page of its own
@@ -447,20 +449,23 @@ m8 toy-provider --models     its models, one name a line
     coming.
 * Which models a provider serves is in no config; `m8 models` asks.
 
-`toy` is configured like any other, in `core/providers/toy.json` at the top.
-It speaks m8 and answers without a network, which is
-what makes the loop, tool calling, and picking up a call that
-was never answered testable rather than only demonstrable. Create
-`mobs/demo/echo.md`, `runner.md`, and `eliza.md` with the respective
-model records `/toy/echo`, `/toy/runner`, and `/toy/eliza`;
-`mobs/games/zork.md` contains `/toy/Z-Machine/zork1`:
+### Demo models
+
+`demo` is configured in `core/providers/demo.json` as shown above.
+It speaks m8 and answers without a network, so the loop and tool calling
+can be tested locally. Create `mobs/demo/echo.md`, `runner.md`, and `eliza.md`
+with the respective model records `/demo/echo`, `/demo/runner`, and `/demo/eliza`.
 
 ```bash
 m8 :demo/echo -- hello     # says the last thing said
-m8 :demo/runner -- 'RUN;;;say;;;text=hi'
+m8 :demo/runner -- '`say --text=hello\ world`'
 m8 :demo/eliza -- "I am not sleeping well."
-m8 :games/zork -- "I would like to play"
 ```
+
+`runner` turns each standalone code span in the last user message into a
+call, for example `` `say --text=hello\ world` `` or `` `say` ``. All values
+are strings. Use `\ ` for a literal space and `\\` for a literal backslash;
+there is no shell quoting or expansion. Lines that do not match are echoed.
 
 `eliza` is Weizenbaum's doctor of 1966: a keyword found in
 what you said, whatever followed it with its pronouns
@@ -472,13 +477,17 @@ nothing outside it, and a conversation replays exactly.
 It is a chat that is worth having a few turns of while
 the loop around it is being worked on.
 
-A name ending in `...` is a family rather than one model, and
-what follows the prefix is that model's own business. There is
-one: `Z-Machine`, which takes the name of a story file and is a
-Z-machine — Zork, and forty years of interactive fiction after
-it. It has no weights. It is a virtual machine wearing a model's
-interface, and it is here because a model api is stateless and
-so is it.
+### Story games
+
+`core/providers/game.json` points to `m8 z-machine` for requests and
+`m8 z-machine --models` for discovery. The agent in `mobs/games/zork.md` uses `/game/Z-Machine/zork1`.
+
+```bash
+m8 :games/zork -- "I would like to play"
+```
+
+The Z-machine has no weights. It is a virtual machine wearing a model's
+interface, and it is here because a model api is stateless and so is it.
 
 Which is the whole of the design. A model is sent the messages
 every time, so the machine is rebuilt every time and the ledger
@@ -502,18 +511,11 @@ m8 ships with no story files: it plays whichever are there,
 `.z1` through `.z8`. The name is the file's own and the folder's,
 spelled the way they are, like every other name in m8.
 Zork I to III are MIT-licensed source from Microsoft and their
-repositories carry the compiled files. `m8 toy-provider
---models` lists what it can find.
+repositories carry the compiled files. `m8 z-machine --models` lists what it can find.
 
 [src/zmachine/README.md](../src/zmachine/README.md) is the rest of it: the seam between
 the machine and the provider, the invariant every stored
 ledger rests on, and what a headless Z-machine has to decide.
-
-`runner` calls a tool for every line of the last thing said
-reading `RUN;;;tool;;;property=value;;;...`. Deliberately
-witless — `;;;` separates and nothing escapes it — because it
-exists to drive m8's own tool path from a test rather than to
-be a language.
 
 ## Uploading
 

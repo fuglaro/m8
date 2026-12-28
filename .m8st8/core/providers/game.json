@@ -1,0 +1,11 @@
+{
+  "cmd": [
+    "m8",
+    "z-machine"
+  ],
+  "models": [
+    "m8",
+    "z-machine",
+    "--models"
+  ]
+}

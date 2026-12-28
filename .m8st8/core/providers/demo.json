@@ -1,11 +1,11 @@
 {
   "cmd": [
     "m8",
-    "toy-provider"
+    "demo-provider"
   ],
   "models": [
     "m8",
-    "toy-provider",
+    "demo-provider",
     "--models"
   ]
 }

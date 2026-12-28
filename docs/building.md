@@ -84,9 +84,9 @@ zig build -Dformats=openai-completions,openai-responses
 Choose which commands to build separately:
 
 ```bash
-# `m8-toy-provider` beside `m8`, and out of it.
-zig build -Dsplit=toy-provider
-zig build -Dsplit=toy-provider,riff
+# `m8-z-machine` beside `m8`, and out of it.
+zig build -Dsplit=z-machine
+zig build -Dsplit=z-machine,riff
 zig build -Dsplit=all
 ```
 
@@ -96,8 +96,8 @@ zig build -Dsplit=all
   * Nothing is lost: `m8 NAME` reaches it there.
   * Leaving one out altogether is not installing its
     program.
-* `small` with no `split` builds `cast` and `toy-provider`
-  apart too.
+* `small` with no `split` builds `cast` and `z-machine`
+  apart too. The `demo-provider` stays in `m8`.
   `-Dsmall=true -Dsplit=` says otherwise, and holds every command.
 * The names are the files in `src/command`: one file is one
   command, and what it keeps to itself is in a folder

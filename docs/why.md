@@ -160,7 +160,7 @@ loop.
   certificate handling instead.
 * No daemon, no database, no account, no telemetry, no
   bundled weights, and no network needed to build or
-  test. `toy` answers locally, so the loop, tool
+  test. `demo` answers locally, so the loop, tool
   calling and recovery are all testable offline.
 * Config under XDG. stdin in, stdout out, errors to
   stderr, `--help` answered in one place.

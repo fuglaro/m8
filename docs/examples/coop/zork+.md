@@ -1,4 +1,4 @@
-* :brain::/toy/Z-Machine/zork1
+* :brain::/game/Z-Machine/zork1
 
 * :raising_hand::
   > look

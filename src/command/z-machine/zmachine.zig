@@ -1,9 +1,8 @@
-//! `/toy/Z-Machine/...` — a story file, wearing a model's interface.
+//! `/game/Z-Machine/...` — a story file, wearing a model's interface.
 //!
-//! The other toy models answer from the last thing said. This one answers
-//! from all of it, because a game has a world and the world is what the ledger
-//! holds. Every call rebuilds the machine from the story file, replays every
-//! 🙋 through it in order, and says what the last one produced. Nothing is kept
+//! A game has a world and the world is what the ledger holds. Every call
+//! rebuilds the machine from the story file, replays every 🙋 through it in
+//! order, and says what the last one produced. Nothing is kept
 //! between calls, because a model api has nowhere to keep it — and once that
 //! is true, the ledger is the save file, forking a chat forks the world, and
 //! two runs of the same words cannot differ.
@@ -28,8 +27,7 @@ const zm = @import("../../zmachine/zmachine.zig");
 const api = @import("../../api.zig");
 const Ctx = api.Ctx;
 
-/// What a model name begins with to be one of these. A model whose name ends
-/// in `...` in the toy table serves a family, and this is that family's.
+/// What a model name begins with to select this family of story games.
 pub const prefix = "Z-Machine/";
 
 /// Where story files are looked for, under every config directory in turn.
@@ -57,7 +55,7 @@ pub const Error = error{
 /// the only thing in the chain that did, and would leave a name that works on
 /// one machine failing on another.
 pub fn serves(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, prefix);
+    return name.len > prefix.len and std.mem.startsWith(u8, name, prefix);
 }
 
 pub fn storyName(name: []const u8) []const u8 {
@@ -184,7 +182,7 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 pub fn answer(ctx: Ctx, mode: doc.Mode, records: []const doc.Record, model: []const u8) !u8 {
     const wanted = storyName(model);
     const found = find(ctx, wanted) catch |why| {
-        try ctx.err.print("m8 toy-provider: {s}\n", .{switch (why) {
+        try ctx.err.print("m8 z-machine: {s}\n", .{switch (why) {
             Error.NameEscapes => "a story file is named inside core/Z-Machine, not outside it",
             else => "no story file called that",
         }});
@@ -195,7 +193,7 @@ pub fn answer(ctx: Ctx, mode: doc.Mode, records: []const doc.Record, model: []co
             try ctx.err.writeAll("  there are none: put a .z3 or .z5 file there and name it\n");
         } else {
             try ctx.err.writeAll("  there is:\n");
-            for (have) |one| try ctx.err.print("    /toy/{s}{s}\n", .{ prefix, one });
+            for (have) |one| try ctx.err.print("    /game/{s}{s}\n", .{ prefix, one });
         }
         try ctx.err.flush();
         return 1;
@@ -209,7 +207,7 @@ pub fn answer(ctx: Ctx, mode: doc.Mode, records: []const doc.Record, model: []co
         if (r.sigil == .user) try said.append(ctx.arena, r.content orelse "");
     }
     if (said.items.len == 0) {
-        try ctx.err.writeAll("m8 toy-provider: nothing to derive a seed from\n");
+        try ctx.err.writeAll("m8 z-machine: nothing to derive a seed from\n");
         try ctx.err.flush();
         return 1;
     }
@@ -220,7 +218,7 @@ pub fn answer(ctx: Ctx, mode: doc.Mode, records: []const doc.Record, model: []co
     const inputs = said.items[1..];
 
     const outcome = zm.play(ctx.arena, found.bytes, seed, inputs) catch |why| {
-        try ctx.err.print("m8 toy-provider: {s} would not run: {s}\n", .{
+        try ctx.err.print("m8 z-machine: {s} would not run: {s}\n", .{
             found.path,
             @errorName(why),
         });

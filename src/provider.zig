@@ -1023,7 +1023,7 @@ test "provider input normalizes mixed records and preserves literal arrows" {
 test "null disables optional provider commands" {
     const arena = testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, arena,
-        \\{"local":{"cmd":["m8","toy-provider"],"encode":null,"parse":null,"models":null}}
+        \\{"local":{"cmd":["m8","demo-provider"],"encode":null,"parse":null,"models":null}}
     , .{});
     defer parsed.deinit();
     var a: std.heap.ArenaAllocator = .init(arena);
