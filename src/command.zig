@@ -23,6 +23,7 @@ const every = .{
     @import("command/tag.zig"),
     @import("command/render.zig"),
     @import("command/cast.zig"),
+    @import("command/card.zig"),
     @import("command/encode.zig"),
     @import("command/parse.zig"),
     @import("command/top.zig"),

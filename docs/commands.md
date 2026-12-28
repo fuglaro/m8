@@ -306,8 +306,8 @@ m8 say --no-send :games/zork | m8 encode | m8 cast >zork.svg
 m8 say --no-send :games/zork | m8 encode | m8 cast --size 100x30 --speed 40l,🤖60w >zork.svg
 ```
 
-* A small build has it beside `m8` as `m8-cast`, since no
-  session needs it. See [Building](building.md).
+* A small build keeps it in `m8`; the still plain-terminal
+  `card` command is split out as `m8-card`. See [Building](building.md).
 * Each 🙋 is typed into the editor and sent, and what follows
   arrives above it, as riff shows it.
   * Records before the first 🙋 are left out, as riff shows
@@ -324,20 +324,6 @@ m8 say --no-send :games/zork | m8 encode | m8 cast --size 100x30 --speed 40l,�
     rest arrive at `30l`.
     * An answer to a 🙋 starts 200 ms after it is sent, and
       anything else straight on.
-* `--no-riff ADDRESS` plays it at a plain terminal instead.
-  * Each 🙋 is typed at a `>>> ` prompt as the command that
-    says it: `m8 ADDRESS -- 'MESSAGE'`.
-  * A message with a `'` or a line break in it, or too wide
-    for one line, is a heredoc: `m8 ADDRESS <<'^^'`.
-  * What follows is what that command writes, so not the 🙋.
-* `--skip-snips` leaves out what a turn kept aside: thought records with a discriminator value and block,
-  and the 🧠 naming where one went.
-* `--static` draws it all at once instead, as tall as it is,
-  with nothing moving.
-  * A 🙋 at the end is left typed and unsent, in the editor or
-    at the prompt.
-* `--size` is the terminal, `80x24` unless said.
-  * A line wider than it wraps, as a terminal wraps it.
 * It is CSS and nothing else, so it plays wherever an image
   does.
   * It holds the last frame for 3 seconds and plays again.
@@ -348,6 +334,26 @@ m8 say --no-send :games/zork | m8 encode | m8 cast --size 100x30 --speed 40l,�
   * The text is m8's own rendering, so it keeps m8's look.
   * Every run sits on a cell grid, so a viewer's font cannot
     push it out of line.
+
+`card` renders a ledger as a still image of a plain terminal:
+
+```bash
+m8 say --no-send :games/zork | m8 encode | m8 card :games/zork >zork.svg
+```
+
+* Each 🙋 is shown at a `>>> ` prompt as the command that says it:
+  `m8 ADDRESS -- 'MESSAGE'`.
+* A message with a `'` or a line break in it, or too wide for one line,
+  is a heredoc: `m8 ADDRESS <<'^^'`.
+* What follows is what that command writes, so not the 🙋.
+* A 🙋 at the end is left typed and unsent.
+* A small build has it beside `m8` as `m8-card`.
+* `--skip-snips` leaves out what a turn kept aside: thought records with a discriminator value and block,
+  and the 🧠 naming where one went.
+* `--size` is the terminal, `80x24` unless said.
+  * A line wider than it wraps, as a terminal wraps it.
+* The text is m8's own rendering, so it keeps m8's look.
+* Every run sits on a cell grid, so a viewer's font cannot push it out of line.
 
 ## Encoding
 

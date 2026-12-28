@@ -26,14 +26,6 @@
 //! Riff shows nothing until something is sent, so records before the first 🙋
 //! are left out. A 🙋 is typed into the editor and then sent, and appears in
 //! the scrollback as riff's command writes it back.
-//!
-//! With `--no-riff` it is a plain terminal instead: each 🙋 is typed at a
-//! prompt as the command that says it to the address, and what follows is
-//! what that command writes, which is everything after the 🙋 and not the 🙋
-//! itself.
-//!
-//! With `--static` it is a still: the whole ledger at once, as tall as it
-//! is, and a 🙋 at the end left typed and unsent.
 
 const std = @import("std");
 const doc = @import("../m8/doc.zig");
@@ -56,8 +48,7 @@ pub const command: api.Command = .{
 fn help(ctx: Ctx, w: *std.Io.Writer) !void {
     _ = ctx;
     try w.writeAll(
-        \\  m8 cast [--size COLSxROWS] [--speed SPEEDS]
-        \\          [--no-riff ADDRESS] [--skip-snips] [--static]
+        \\  m8 cast [--size COLSxROWS] [--speed SPEEDS] [--skip-snips]
         \\
         \\Reads a ledger on stdin and writes an animated SVG on stdout.
         \\It uses only CSS, so it can play as an image in a README.
@@ -78,22 +69,8 @@ fn help(ctx: Ctx, w: *std.Io.Writer) !void {
         \\
         \\  --speed SPEEDS    arrival speeds and pauses; see SPEEDS below.
         \\
-        \\  --no-riff ADDRESS
-        \\                    use a plain terminal instead of riff. Each 🙋
-        \\                    is typed at a >>> prompt as a command:
-        \\
-        \\                      >>> m8 :games/zork -- 'open mailbox'
-        \\
-        \\                    Messages with a quote or line break, or too
-        \\                    wide for one line, use m8 ADDRESS <<'^^'.
-        \\                    The response is what that command writes.
-        \\
         \\  --skip-snips      omit kept-aside thought records and the 🧠
         \\                    references naming where they went.
-        \\
-        \\  --static          draw a still image, as tall as the ledger,
-        \\                    with nothing moving. A final 🙋 is left
-        \\                    typed and unsent.
         \\
         \\SPEEDS:
         \\
@@ -242,49 +219,53 @@ const prompt = ">>> ";
 const heredoc = "^^";
 
 fn run(ctx: Ctx) !u8 {
+    return runMode(ctx, false);
+}
+
+pub fn runCard(ctx: Ctx) !u8 {
+    return runMode(ctx, true);
+}
+
+fn runMode(ctx: Ctx, comptime card: bool) !u8 {
     var cols: usize = 80;
     var rows: usize = 24;
     var speeds = Speeds.defaults();
     var address: ?[]const u8 = null;
     var snips = true;
-    var still = false;
     var i: usize = 0;
+    if (card) {
+        if (ctx.args.len == 0 or std.mem.startsWith(u8, ctx.args[0], "--"))
+            return bad(ctx, true, "ADDRESS is required, as in m8 card :games/zork");
+        address = ctx.args[0];
+        i = 1;
+    }
     while (i < ctx.args.len) : (i += 1) {
         const arg = ctx.args[i];
         const value = if (i + 1 < ctx.args.len) ctx.args[i + 1] else "";
         if (std.mem.eql(u8, arg, "--size") and value.len > 0) {
             i += 1;
-            const x = std.mem.indexOfScalar(u8, value, 'x') orelse return bad(ctx, "--size is COLSxROWS, as in 80x24");
-            cols = std.fmt.parseInt(usize, value[0..x], 10) catch return bad(ctx, "--size is COLSxROWS, as in 80x24");
-            rows = std.fmt.parseInt(usize, value[x + 1 ..], 10) catch return bad(ctx, "--size is COLSxROWS, as in 80x24");
-            if (cols < 8 or rows < 4) return bad(ctx, "--size is at least 8x4");
-        } else if (std.mem.eql(u8, arg, "--speed") and value.len > 0) {
+            const x = std.mem.indexOfScalar(u8, value, 'x') orelse return bad(ctx, card, "--size is COLSxROWS, as in 80x24");
+            cols = std.fmt.parseInt(usize, value[0..x], 10) catch return bad(ctx, card, "--size is COLSxROWS, as in 80x24");
+            rows = std.fmt.parseInt(usize, value[x + 1 ..], 10) catch return bad(ctx, card, "--size is COLSxROWS, as in 80x24");
+            if (cols < 8 or rows < 4) return bad(ctx, card, "--size is at least 8x4");
+        } else if (!card and std.mem.eql(u8, arg, "--speed") and value.len > 0) {
             i += 1;
             speeds = parseSpeeds(value) catch
-                return bad(ctx, "--speed is a default and then sigils, each a number of ms, c, w, l or b, and a pause if said, as in 40l,🤖60w,🙋50c1000");
+                return bad(ctx, false, "--speed is a default and then sigils, each a number of ms, c, w, l or b, and a pause if said, as in 40l,🤖60w,🙋50c1000");
         } else if (std.mem.eql(u8, arg, "--skip-snips")) {
             snips = false;
-        } else if (std.mem.eql(u8, arg, "--static")) {
-            still = true;
-        } else if (std.mem.eql(u8, arg, "--no-riff") and value.len > 0) {
-            i += 1;
-            address = value;
         } else {
-            try ctx.err.print("m8 cast: '{s}' is not something it takes; see m8 cast --help\n", .{arg});
+            try ctx.err.print("m8 {s}: '{s}' is not something it takes; see m8 {s} --help\n", .{ if (card) "card" else "cast", arg, if (card) "card" else "cast" });
             return 1;
         }
     }
 
     var look = try config.highlights(ctx.arena, ctx.io, ctx.env);
     look.width = cols;
-    var c: Cast = try .init(ctx.arena, ctx.out, look, speeds, cols, rows);
+    var body: std.Io.Writer.Allocating = .init(ctx.arena);
+    var c: Cast(card) = try .init(ctx.arena, if (card) &body.writer else ctx.out, look, speeds, cols, rows);
     c.address = address;
     c.snips = snips;
-    var body: std.Io.Writer.Allocating = .init(ctx.arena);
-    if (still) {
-        c.still = ctx.out;
-        c.out = &body.writer;
-    }
     try c.open();
 
     var diag: doc.Diagnostic = .{};
@@ -294,23 +275,23 @@ fn run(ctx: Ctx) !u8 {
             error.EndOfStream => break,
             else => return e,
         };
-        p.feed(r.buffered(), &c) catch |e| return failed(ctx, &diag, e);
+        p.feed(r.buffered(), &c) catch |e| return failed(ctx, card, &diag, e);
         r.tossBuffered();
     };
-    p.finish(&c) catch |e| return failed(ctx, &diag, e);
-    try c.close();
+    p.finish(&c) catch |e| return failed(ctx, card, &diag, e);
+    if (card) try c.closeCard(ctx.out) else try c.close();
     try ctx.out.flush();
     return 0;
 }
 
-fn bad(ctx: Ctx, why: []const u8) !u8 {
-    try ctx.err.print("m8 cast: {s}\n", .{why});
+fn bad(ctx: Ctx, card: bool, why: []const u8) !u8 {
+    try ctx.err.print("m8 {s}: {s}\n", .{ if (card) "card" else "cast", why });
     return 1;
 }
 
-fn failed(ctx: Ctx, diag: *const doc.Diagnostic, e: anyerror) anyerror {
+fn failed(ctx: Ctx, card: bool, diag: *const doc.Diagnostic, e: anyerror) anyerror {
     if (diag.detail.len == 0) return e;
-    try ctx.err.print("m8 cast: line {d}: {s}\n", .{ diag.line, diag.detail });
+    try ctx.err.print("m8 {s}: line {d}: {s}\n", .{ if (card) "card" else "cast", diag.line, diag.detail });
     return error.Said;
 }
 
@@ -379,7 +360,6 @@ fn pct(t: u64, end_at: u64) f64 {
     return @as(f64, @floatFromInt(t)) * 100.0 / @as(f64, @floatFromInt(end_at));
 }
 
-
 fn px(cell: usize, size: usize) i64 {
     return @intCast(pad + cell * size);
 }
@@ -430,485 +410,482 @@ const text_css = "text{white-space:pre;font-kerning:none;font-variant-ligatures:
 /// What riff's status line says, top to bottom in its strip.
 const statuses = [_][]const u8{ waiting_empty, waiting_written, working };
 
-const Cast = struct {
-    arena: std.mem.Allocator,
-    out: *std.Io.Writer,
-    look: doc.Look,
-    speeds: Speeds,
-    cols: usize,
-    rows: usize,
-    /// The address said to at a plain terminal, or riff's when there is none.
-    address: ?[]const u8 = null,
-    /// Whether what a turn kept aside is shown.
-    snips: bool = true,
-    /// Where a still goes, once the picture is whole and its height known:
-    /// everything is written to `out` until then. A 🙋 is held until a
-    /// record follows it, as the last is left unsent.
-    still: ?*std.Io.Writer = null,
-    held: ?Said = null,
+fn Cast(comptime card: bool) type {
+    return struct {
+        const Self = @This();
+        arena: std.mem.Allocator,
+        out: *std.Io.Writer,
+        look: doc.Look,
+        speeds: Speeds,
+        cols: usize,
+        rows: usize,
+        /// The address said to at a plain terminal, or riff's when there is none.
+        address: ?[]const u8 = null,
+        /// Whether what a turn kept aside is shown.
+        snips: bool = true,
+        /// A 🙋 is held until a record follows it, as the last is left unsent.
+        held: ?Said = null,
 
-    /// The record being read: rendered, and as it was said.
-    rendered: std.Io.Writer.Allocating,
-    said: std.ArrayList(u8) = .empty,
-    body: ?doc.ContentWriter = null,
-    sig: doc.Sigil = .user,
-    value: []const u8 = "",
-    lines: usize = 0,
+        /// The record being read: rendered, and as it was said.
+        rendered: std.Io.Writer.Allocating,
+        said: std.ArrayList(u8) = .empty,
+        body: ?doc.ContentWriter = null,
+        sig: doc.Sigil = .user,
+        value: []const u8 = "",
+        lines: usize = 0,
 
-    /// Whether the first 🙋 has been reached, and whether nothing has arrived
-    /// since the last was sent.
-    started: bool = false,
-    answering: bool = false,
-    last: ?doc.Sigil = null,
-    /// The time the next thing arrives at, and the scrollback row it takes.
-    t: u64 = 0,
-    row: usize = 0,
-    styles: std.ArrayList(Sgr) = .empty,
-    scrollback: Group,
-    pages: std.ArrayList(Page) = .empty,
+        /// Whether the first 🙋 has been reached, and whether nothing has arrived
+        /// since the last was sent.
+        started: bool = false,
+        answering: bool = false,
+        last: ?doc.Sigil = null,
+        /// The time the next thing arrives at, and the scrollback row it takes.
+        t: u64 = 0,
+        row: usize = 0,
+        styles: std.ArrayList(Sgr) = .empty,
+        scrollback: Group,
+        pages: std.ArrayList(Page) = .empty,
 
-    /// Everything in the scrollback is written as it ends up, and a curtain
-    /// in the background colour hides what has not arrived yet: the rest of
-    /// the row being written and every row below it. Its edge is where a
-    /// terminal's cursor is, so at a plain terminal the cursor rides on it.
-    curtain: Track = .{},
-    scroll: Track = .{},
-    scrolled: usize = 0,
+        /// Everything in the scrollback is written as it ends up, and a curtain
+        /// in the background colour hides what has not arrived yet: the rest of
+        /// the row being written and every row below it. Its edge is where a
+        /// terminal's cursor is, so at a plain terminal the cursor rides on it.
+        curtain: Track = .{},
+        scroll: Track = .{},
+        scrolled: usize = 0,
 
-    /// Riff's live rows are a panel, the status bar over the editor, that
-    /// runs off the bottom of the picture and rises a row as the editor
-    /// grows. Every message rides in it, a screen apart in a strip, so that
-    /// only the one in the editor is ever in sight, with a curtain of its
-    /// own and the cursor at that curtain's edge. The status line is a strip
-    /// too.
-    later: std.Io.Writer.Allocating,
-    messages: usize = 0,
-    drafts: Group,
-    draft_pages: std.ArrayList(Page) = .empty,
-    /// The editor's rows, and the panel's rise to give it them.
-    e: usize = 1,
-    panel: Track = .{},
-    editor: Track = .{},
-    cover: Track = .{},
-    status: Track = .{},
-    saying: usize = 0,
+        /// Riff's live rows are a panel, the status bar over the editor, that
+        /// runs off the bottom of the picture and rises a row as the editor
+        /// grows. Every message rides in it, a screen apart in a strip, so that
+        /// only the one in the editor is ever in sight, with a curtain of its
+        /// own and the cursor at that curtain's edge. The status line is a strip
+        /// too.
+        later: std.Io.Writer.Allocating,
+        messages: usize = 0,
+        drafts: Group,
+        draft_pages: std.ArrayList(Page) = .empty,
+        /// The editor's rows, and the panel's rise to give it them.
+        e: usize = 1,
+        panel: Track = .{},
+        editor: Track = .{},
+        cover: Track = .{},
+        status: Track = .{},
+        saying: usize = 0,
 
-    fn init(arena: std.mem.Allocator, out: *std.Io.Writer, look: doc.Look, speeds: Speeds, cols: usize, rows: usize) !Cast {
-        return .{
-            .arena = arena,
-            .out = out,
-            .look = look,
-            .speeds = speeds,
-            .cols = cols,
-            .rows = rows,
-            .rendered = .init(arena),
-            .later = .init(arena),
-            .scrollback = .init(arena),
-            .drafts = .init(arena),
-        };
-    }
-
-    /// The left margin riff keeps, the editor's edge sitting in its last cell.
-    fn margin(c: *const Cast) usize {
-        return if (c.cols >= 6 * gutter) gutter else c.cols / 6;
-    }
-
-    /// Rows above the status bar and editor, which a plain terminal has none
-    /// of.
-    fn region(c: *const Cast) usize {
-        if (c.still != null) return std.math.maxInt(u32);
-        return if (c.address == null) c.rows - 1 - c.e else c.rows;
-    }
-
-    /// The most rows riff's editor has: the live rows are at most half the
-    /// terminal.
-    fn most(c: *const Cast) usize {
-        return @max(1, c.rows / 2 -| 1);
-    }
-
-    /// How far apart the strips hold what they show, so that nothing but the
-    /// one shown is ever in the picture.
-    fn apart(c: *const Cast) usize {
-        return (c.rows + 2) * lh;
-    }
-
-    /// The editor's first row, while it is one row.
-    fn editorTop(c: *const Cast) usize {
-        return pad + (c.rows - 1) * lh;
-    }
-
-    fn open(c: *Cast) !void {
-        if (c.still == null) try c.header(c.out, c.rows, c.region());
-        try c.edge(0, 0, 0);
-        try c.scroll.at(c.arena, .{ .t = 0 });
-        try c.panel.at(c.arena, .{ .t = 0 });
-        try c.editor.at(c.arena, .{ .t = 0 });
-        try c.cover.at(c.arena, .{ .t = 0, .x = px(c.margin(), cw), .y = @intCast(c.editorTop()) });
-        try c.status.at(c.arena, .{ .t = 0 });
-    }
-
-    /// The picture `rows` high, its scrollback `above` rows of it.
-    fn header(c: *Cast, o: *std.Io.Writer, rows: usize, above: usize) !void {
-        const w = c.cols * cw + 2 * pad;
-        const h = rows * lh + 2 * pad;
-        try o.print(
-            \\<svg xmlns="http://www.w3.org/2000/svg" width="{d}" height="{d}" viewBox="0 0 {d} {d}" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="{d}" fill="{s}">
-            \\<rect width="100%" height="100%" rx="6" fill="{s}"/>
-            \\<clipPath id="r"><rect y="{d}" width="{d}" height="{d}"/></clipPath>
-            \\<g clip-path="url(#r)"><g class="s">
-            \\
-        , .{ w, h, w, h, font_size, fg, bg, pad, w, above * lh });
-    }
-
-    pub fn begin(c: *Cast, s: doc.Sigil, value: []const u8) !void {
-        c.rendered.clearRetainingCapacity();
-        c.said.clearRetainingCapacity();
-        c.body = try doc.ContentWriter.beginLooking(&c.rendered.writer, .m8, c.look, s, value);
-        c.sig = s;
-        c.value = try c.arena.dupe(u8, value);
-        c.lines = 0;
-    }
-
-    pub fn line(c: *Cast) !void {
-        if (c.lines > 0) {
-            try c.body.?.write("\n");
-            try c.said.append(c.arena, '\n');
-        }
-        c.lines += 1;
-    }
-
-    pub fn text(c: *Cast, bytes: []const u8) !void {
-        try c.body.?.write(bytes);
-        try c.said.appendSlice(c.arena, bytes);
-    }
-
-    pub fn end(c: *Cast) !void {
-        if (c.lines > 0) try c.body.?.finish();
-        c.body = null;
-        if (!c.snips and c.snip()) return;
-        // A still leaves its last 🙋 unsent, so each waits to see whether
-        // anything follows it.
-        if (c.held) |h| {
-            c.held = null;
-            try c.settle(h);
-        }
-        if (c.still != null and c.sig == .user) {
-            c.held = .{ .sig = .user, .said = try c.arena.dupe(u8, c.said.items), .rendered = try c.arena.dupe(u8, c.rendered.written()) };
-            return;
-        }
-        try c.settle(.{ .sig = c.sig, .said = c.said.items, .rendered = c.rendered.written() });
-    }
-
-    /// A record played: typed and sent when it is a 🙋, arriving otherwise.
-    fn settle(c: *Cast, r: Said) !void {
-        const first = !c.started;
-        if (first) {
-            if (r.sig != .user) return;
-            c.started = true;
+        fn init(arena: std.mem.Allocator, out: *std.Io.Writer, look: doc.Look, speeds: Speeds, cols: usize, rows: usize) !Self {
+            return .{
+                .arena = arena,
+                .out = out,
+                .look = look,
+                .speeds = speeds,
+                .cols = cols,
+                .rows = rows,
+                .rendered = .init(arena),
+                .later = .init(arena),
+                .scrollback = .init(arena),
+                .drafts = .init(arena),
+            };
         }
 
-        const pace: Pace = if (r.sig == .user) .{ .ms = 0, .unit = .block } else c.speeds.of(r.sig);
-        const last = c.last;
-        c.last = r.sig;
-        if (c.address) |address| {
-            // The answer starts on the row after the command, and every record
-            // and the next prompt after a blank one.
-            if (!first and !c.answering) c.row += 1;
-            if (r.sig == .user) {
-                try c.command(address, r.said, true);
-                c.answering = true;
+        /// The left margin riff keeps, the editor's edge sitting in its last cell.
+        fn margin(c: *const Self) usize {
+            return if (c.cols >= 6 * gutter) gutter else c.cols / 6;
+        }
+
+        /// Rows above the status bar and editor, which a plain terminal has none
+        /// of.
+        fn region(c: *const Self) usize {
+            if (card) return std.math.maxInt(u32);
+            return c.rows - 1 - c.e;
+        }
+
+        /// The most rows riff's editor has: the live rows are at most half the
+        /// terminal.
+        fn most(c: *const Self) usize {
+            return @max(1, c.rows / 2 -| 1);
+        }
+
+        /// How far apart the strips hold what they show, so that nothing but the
+        /// one shown is ever in the picture.
+        fn apart(c: *const Self) usize {
+            return (c.rows + 2) * lh;
+        }
+
+        /// The editor's first row, while it is one row.
+        fn editorTop(c: *const Self) usize {
+            return pad + (c.rows - 1) * lh;
+        }
+
+        fn open(c: *Self) !void {
+            if (!card) {
+                try c.header(c.out, c.rows, c.region());
+                try c.scroll.at(c.arena, .{ .t = 0 });
+                try c.panel.at(c.arena, .{ .t = 0 });
+                try c.editor.at(c.arena, .{ .t = 0 });
+                try c.cover.at(c.arena, .{ .t = 0, .x = px(c.margin(), cw), .y = @intCast(c.editorTop()) });
+                try c.status.at(c.arena, .{ .t = 0 });
+            }
+            try c.edge(0, 0, 0);
+        }
+
+        /// The picture `rows` high, its scrollback `above` rows of it.
+        fn header(c: *Self, o: *std.Io.Writer, rows: usize, above: usize) !void {
+            const w = c.cols * cw + 2 * pad;
+            const h = rows * lh + 2 * pad;
+            try o.print(
+                \\<svg xmlns="http://www.w3.org/2000/svg" width="{d}" height="{d}" viewBox="0 0 {d} {d}" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="{d}" fill="{s}">
+                \\<rect width="100%" height="100%" rx="6" fill="{s}"/>
+                \\<clipPath id="r"><rect y="{d}" width="{d}" height="{d}"/></clipPath>
+                \\<g clip-path="url(#r)"><g class="s">
+                \\
+            , .{ w, h, w, h, font_size, fg, bg, pad, w, above * lh });
+        }
+
+        pub fn begin(c: *Self, s: doc.Sigil, value: []const u8) !void {
+            c.rendered.clearRetainingCapacity();
+            c.said.clearRetainingCapacity();
+            c.body = try doc.ContentWriter.beginLooking(&c.rendered.writer, .m8, c.look, s, value);
+            c.sig = s;
+            c.value = try c.arena.dupe(u8, value);
+            c.lines = 0;
+        }
+
+        pub fn line(c: *Self) !void {
+            if (c.lines > 0) {
+                try c.body.?.write("\n");
+                try c.said.append(c.arena, '\n');
+            }
+            c.lines += 1;
+        }
+
+        pub fn text(c: *Self, bytes: []const u8) !void {
+            try c.body.?.write(bytes);
+            try c.said.appendSlice(c.arena, bytes);
+        }
+
+        pub fn end(c: *Self) !void {
+            if (c.lines > 0) try c.body.?.finish();
+            c.body = null;
+            if (!c.snips and c.snip()) return;
+            // A still leaves its last 🙋 unsent, so each waits to see whether
+            // anything follows it.
+            if (c.held) |h| {
+                c.held = null;
+                try c.settle(h);
+            }
+            if (card and c.sig == .user) {
+                c.held = .{ .sig = .user, .said = try c.arena.dupe(u8, c.said.items), .rendered = try c.arena.dupe(u8, c.rendered.written()) };
                 return;
             }
-        } else if (!first and !touches(last, r.sig)) {
-            c.row += 1;
+            try c.settle(.{ .sig = c.sig, .said = c.said.items, .rendered = c.rendered.written() });
         }
 
-        if (r.sig == .user)
-            try c.typeIn(r.said)
-        else
-            c.t += pace.pause orelse if (c.answering) latency else 0;
-        c.answering = r.sig == .user;
-        const from = c.t;
-        var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.rendered, "\n"), '\n');
-        while (it.next()) |l| try c.place(l, pace);
-        // The newline ending the last line takes the cursor onto the next,
-        // and a terminal scrolls to show it then, not when it is written in.
-        try c.reach(c.t);
-        if (pace.unit == .block) c.t = from + pace.ms;
-    }
-
-    /// Whether the record is a turn's aside, or the 🧠 naming where one went.
-    fn snip(c: *const Cast) bool {
-        return (c.sig == .thought and c.lines > 0 and session.isSnipValue(c.value)) or
-            (c.sig == .agent and session.namesSnip(c.value));
-    }
-
-    /// A message typed into the editor, and then sent.
-    fn typeIn(c: *Cast, message: []const u8) !void {
-        const pace = c.speeds.of(.user);
-        try c.say(waiting_empty, c.t);
-        c.t += pace.pause orelse 0;
-        try c.say(waiting_written, c.t);
-
-        // The message in its own place in the strip.
-        const m = c.margin();
-        c.messages += 1;
-        const base = c.editorTop() + c.messages * c.apart();
-        if (c.drafts.rows == 0) try c.draft_pages.append(c.arena, .{ .from = c.t });
-        for (try c.messageRows(message), 0..) |shown, j| {
-            const y = base + j * lh;
-            try c.texts(&c.drafts, shown, m, y);
-            try c.grow(j + 1, c.t);
-            try c.typed(&c.cover, shown, pace, m, @intCast(y), c.t);
-            c.t += duration(pace, shown);
-        }
-        // Sent: the editor empty and one row again, the rows it gave back
-        // left blank rather than scrolled into.
-        c.t += enter;
-        try c.editor.at(c.arena, .{ .t = c.t });
-        try c.cover.at(c.arena, .{ .t = c.t, .x = px(m, cw), .y = @intCast(c.editorTop()) });
-        c.e = 1;
-        try c.panel.at(c.arena, .{ .t = c.t });
-        try c.say(working, c.t);
-        c.draft_pages.items[c.draft_pages.items.len - 1].gone = c.t;
-        if (c.drafts.rows >= group_rows) try c.draftPage();
-    }
-
-    /// The messages gathered so far, written as a page.
-    fn draftPage(c: *Cast) !void {
-        if (c.drafts.rows == 0) return;
-        try c.later.writer.print("<g class=\"m{d}\">", .{c.draft_pages.items.len - 1});
-        try c.drafts.flush(&c.later.writer);
-        try c.later.writer.writeAll("</g>\n");
-    }
-
-    /// A message as riff's editor holds it: a row for each of its lines, and
-    /// for each time one is too wide.
-    fn messageRows(c: *Cast, message: []const u8) ![]const Shown {
-        const width = c.cols -| ((2 * c.margin() -| 1) + 2) -| rightGap(c.cols);
-        var rows: std.ArrayList(Shown) = .empty;
-        var lines = std.mem.splitScalar(u8, message, '\n');
-        while (lines.next()) |l| {
-            var rest = l;
-            while (true) {
-                const shown = try layout(c.arena, rest, @max(width, 1), .{});
-                try rows.append(c.arena, shown);
-                rest = rest[shown.rest orelse break ..];
+        /// A record played: typed and sent when it is a 🙋, arriving otherwise.
+        fn settle(c: *Self, r: Said) !void {
+            const first = !c.started;
+            if (first) {
+                if (r.sig != .user) return;
+                c.started = true;
             }
-        }
-        return rows.items;
-    }
 
-    /// The editor showing the latest message with `rows` rows of it written
-    /// from `t`: grown to hold them, as far as it may, and past that
-    /// scrolled within to keep the last in sight.
-    fn grow(c: *Cast, rows: usize, t: u64) !void {
-        const e = @min(c.most(), rows);
-        if (e > c.e) {
-            c.e = e;
-            try c.panel.at(c.arena, .{ .t = t, .y = -@as(i64, @intCast((e - 1) * lh)) });
-            try c.reach(t);
-        }
-        // The panel's rise carries the message up with it; what is left is
-        // which message, and how far it has scrolled within.
-        const shift: i64 = @intCast(c.messages * c.apart() + (rows - c.e) * lh);
-        try c.editor.at(c.arena, .{ .t = t, .y = -shift });
-    }
-
-    /// A plain terminal's prompt, waiting on the row.
-    fn prompted(c: *Cast) !void {
-        try c.reach(c.t);
-        try c.out.print("<text x=\"{d}\" y=\"{d}\" textLength=\"{d}\">&gt;&gt;&gt;</text>\n", .{ pad, pad + c.row * lh + baseline, 3 * cw });
-        try c.edge(c.t, prompt.len, c.row);
-    }
-
-    /// A message typed at a plain terminal's prompt as the command that says
-    /// it to the address, and entered if `sent`.
-    fn command(c: *Cast, address: []const u8, message: []const u8, sent: bool) !void {
-        const pace = c.speeds.of(.user);
-        try c.prompted();
-        c.t += pace.pause orelse 0;
-
-        const one = try std.fmt.allocPrint(c.arena, "m8 {s} -- '{s}'", .{ address, message });
-        const fits = std.mem.indexOfAny(u8, message, "'\n") == null and
-            prompt.len + (try layout(c.arena, one, std.math.maxInt(usize), .{})).last <= c.cols;
-        const said = if (fits) one else try std.fmt.allocPrint(c.arena, "m8 {s} <<'" ++ heredoc ++ "'\n{s}\n" ++ heredoc, .{ address, message });
-
-        var lines = std.mem.splitScalar(u8, said, '\n');
-        var col: usize = prompt.len;
-        while (lines.next()) |l| : (col = 0) {
-            // A line too wide for the terminal carries on in the next row.
-            var rest = l;
-            while (true) {
-                const shown = try layout(c.arena, rest, c.cols - col, .{});
-                try c.placeRow(shown, pace, col, shown.rest != null or lines.peek() != null);
-                rest = rest[shown.rest orelse break ..];
-                col = 0;
+            const pace: Pace = if (r.sig == .user) .{ .ms = 0, .unit = .block } else c.speeds.of(r.sig);
+            const last = c.last;
+            c.last = r.sig;
+            if (c.address) |address| {
+                // The answer starts on the row after the command, and every record
+                // and the next prompt after a blank one.
+                if (!first and !c.answering) c.row += 1;
+                if (r.sig == .user) {
+                    try c.command(address, r.said, true);
+                    c.answering = true;
+                    return;
+                }
+            } else if (!first and !touches(last, r.sig)) {
+                c.row += 1;
             }
+
+            if (r.sig == .user)
+                try c.typeIn(r.said)
+            else
+                c.t += pace.pause orelse if (c.answering) latency else 0;
+            c.answering = r.sig == .user;
+            const from = c.t;
+            var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.rendered, "\n"), '\n');
+            while (it.next()) |l| try c.place(l, pace);
+            // The newline ending the last line takes the cursor onto the next,
+            // and a terminal scrolls to show it then, not when it is written in.
+            try c.reach(c.t);
+            if (pace.unit == .block) c.t = from + pace.ms;
         }
-        // Entered, the cursor goes to the next row to wait for the answer.
-        if (!sent) return;
-        c.t += enter;
-        try c.edge(c.t, 0, c.row);
-        try c.reach(c.t);
-    }
 
-    /// One rendered line into the scrollback, arriving at the pace given. A
-    /// line wider than the terminal carries on in the next row, as a
-    /// terminal wraps it.
-    fn place(c: *Cast, rendered: []const u8, pace: Pace) !void {
-        var rest = rendered;
-        var style: Sgr = .{};
-        while (true) {
-            const shown = try layout(c.arena, rest, c.cols, style);
-            try c.placeRow(shown, pace, 0, true);
-            rest = rest[shown.rest orelse break ..];
-            style = shown.style;
+        /// Whether the record is a turn's aside, or the 🧠 naming where one went.
+        fn snip(c: *const Self) bool {
+            return (c.sig == .thought and c.lines > 0 and session.isSnipValue(c.value)) or
+                (c.sig == .agent and session.namesSnip(c.value));
         }
-    }
 
-    /// A row written from `col`, the curtain drawn back off it as it arrives
-    /// and, unless it is to wait at the row's end, onto the next row.
-    fn placeRow(c: *Cast, shown: Shown, pace: Pace, col: usize, onward: bool) !void {
-        const at = c.t;
-        if (c.scrollback.rows == 0) try c.pages.append(c.arena, .{ .from = at });
-        try c.texts(&c.scrollback, shown, col, pad + c.row * lh);
-        try c.reach(at);
-        try c.typed(&c.curtain, shown, pace, col, px(c.row, lh), at);
-        c.row += 1;
-        if (c.scrollback.rows >= group_rows) try c.page();
-        switch (pace.unit) {
-            .block => {},
-            .line => c.t += pace.ms,
-            .word, .char => c.t += duration(pace, shown),
-        }
-        if (onward) try c.edge(c.t, 0, c.row);
-    }
+        /// A message typed into the editor, and then sent.
+        fn typeIn(c: *Self, message: []const u8) !void {
+            const pace = c.speeds.of(.user);
+            try c.say(waiting_empty, c.t);
+            c.t += pace.pause orelse 0;
+            try c.say(waiting_written, c.t);
 
-    /// An edge moved along a row as it arrives at the pace given, from `at`:
-    /// a cell at a time, a word at a time, or to its end at once.
-    fn typed(c: *Cast, tr: *Track, shown: Shown, pace: Pace, col: usize, y: i64, at: u64) !void {
-        if (pace.ms > 0 and pace.unit == .char and shown.cells() > 0)
-            return tr.along(c.arena, at, px(col + shown.first, cw), y, shown.cells(), pace.ms);
-        if (pace.ms > 0 and pace.unit == .word) {
-            for (shown.word_ends, 0..) |e, j| try tr.at(c.arena, .{ .t = at + j * pace.ms, .x = px(col + e, cw), .y = y });
-            return;
-        }
-        try tr.at(c.arena, .{ .t = at, .x = px(col + shown.last, cw), .y = y });
-    }
-
-    /// The curtain's edge at `col` of `row`, from `t`.
-    fn edge(c: *Cast, t: u64, col: usize, row: usize) !void {
-        try c.curtain.at(c.arena, .{ .t = t, .x = px(col, cw), .y = px(row, lh) });
-    }
-
-    /// The scrollback scrolled from `at` as far as the row being written.
-    fn reach(c: *Cast, at: u64) !void {
-        if (c.row < c.region()) return;
-        const off = c.row + 1 - c.region();
-        if (off <= c.scrolled) return;
-        try c.scroll.at(c.arena, .{ .t = at, .y = -@as(i64, @intCast(off * lh)) });
-        c.scrolled = off;
-        for (c.pages.items) |*p| if (p.end > 0 and p.end <= off and p.gone == null) {
-            p.gone = at;
-        };
-    }
-
-    /// The scrollback gathered so far, written as a page.
-    fn page(c: *Cast) !void {
-        if (c.scrollback.rows == 0) return;
-        const k = c.pages.items.len - 1;
-        c.pages.items[k].end = c.row;
-        try c.out.print("<g class=\"p{d}\">", .{k});
-        try c.scrollback.flush(c.out);
-        try c.out.writeAll("</g>\n");
-    }
-
-    /// Every run of a line, each held to the width of its cells, and every
-    /// block character drawn.
-    fn texts(c: *Cast, g: *Group, shown: Shown, col: usize, y: usize) !void {
-        const w = &g.spans.writer;
-        for (shown.runs) |r| {
-            const x = pad + (col + r.col) * cw;
-            const plain = std.meta.eql(r.style, Sgr{});
-            const said = if (r.wide)
-                (if (plain) " class=\"w\"" else try std.fmt.allocPrint(c.arena, " class=\"w f{d}\"", .{try c.class(r.style)}))
-            else if (plain) "" else try std.fmt.allocPrint(c.arena, " class=\"f{d}\"", .{try c.class(r.style)});
-            if (r.block) |cp| {
-                try drawShape(&g.shapes.writer, cp, x, y, said);
-                continue;
+            // The message in its own place in the strip.
+            const m = c.margin();
+            c.messages += 1;
+            const base = c.editorTop() + c.messages * c.apart();
+            if (c.drafts.rows == 0) try c.draft_pages.append(c.arena, .{ .from = c.t });
+            for (try c.messageRows(message), 0..) |shown, j| {
+                const y = base + j * lh;
+                try c.texts(&c.drafts, shown, m, y);
+                try c.grow(j + 1, c.t);
+                try c.typed(&c.cover, shown, pace, m, @intCast(y), c.t);
+                c.t += duration(pace, shown);
             }
-            // A wide character sits a pixel low, so an emoji's top stays in
-            // its own row.
-            try w.print("<tspan x=\"{d}\" y=\"{d}\"{s}", .{ x, y + baseline + @intFromBool(r.wide), said });
-            if (r.cells > 1 and !r.wide) try w.print(" textLength=\"{d}\"", .{r.cells * cw});
-            try w.writeAll(">");
-            for (r.text) |b| switch (b) {
-                '&' => try w.writeAll("&amp;"),
-                '<' => try w.writeAll("&lt;"),
-                '>' => try w.writeAll("&gt;"),
-                else => try w.writeByte(b),
-            };
-            try w.writeAll("</tspan>");
+            // Sent: the editor empty and one row again, the rows it gave back
+            // left blank rather than scrolled into.
+            c.t += enter;
+            try c.editor.at(c.arena, .{ .t = c.t });
+            try c.cover.at(c.arena, .{ .t = c.t, .x = px(m, cw), .y = @intCast(c.editorTop()) });
+            c.e = 1;
+            try c.panel.at(c.arena, .{ .t = c.t });
+            try c.say(working, c.t);
+            c.draft_pages.items[c.draft_pages.items.len - 1].gone = c.t;
+            if (c.drafts.rows >= group_rows) try c.draftPage();
         }
-        g.rows += 1;
-    }
 
-    fn class(c: *Cast, s: Sgr) !usize {
-        for (c.styles.items, 0..) |known, k| if (std.meta.eql(known, s)) return k;
-        try c.styles.append(c.arena, s);
-        return c.styles.items.len - 1;
-    }
+        /// The messages gathered so far, written as a page.
+        fn draftPage(c: *Self) !void {
+            if (c.drafts.rows == 0) return;
+            try c.later.writer.print("<g class=\"m{d}\">", .{c.draft_pages.items.len - 1});
+            try c.drafts.flush(&c.later.writer);
+            try c.later.writer.writeAll("</g>\n");
+        }
 
-    /// The status line says `what` from `at`.
-    fn say(c: *Cast, what: []const u8, at: u64) !void {
-        const k = for (statuses, 0..) |s, k| {
-            if (s.ptr == what.ptr) break k;
-        } else unreachable;
-        if (k == c.saying) return;
-        c.saying = k;
-        try c.status.at(c.arena, .{ .t = at, .y = -@as(i64, @intCast(k * c.apart())) });
-    }
+        /// A message as riff's editor holds it: a row for each of its lines, and
+        /// for each time one is too wide.
+        fn messageRows(c: *Self, message: []const u8) ![]const Shown {
+            const width = c.cols -| ((2 * c.margin() -| 1) + 2) -| rightGap(c.cols);
+            var rows: std.ArrayList(Shown) = .empty;
+            var lines = std.mem.splitScalar(u8, message, '\n');
+            while (lines.next()) |l| {
+                var rest = l;
+                while (true) {
+                    const shown = try layout(c.arena, rest, @max(width, 1), .{});
+                    try rows.append(c.arena, shown);
+                    rest = rest[shown.rest orelse break ..];
+                }
+            }
+            return rows.items;
+        }
 
-    fn close(c: *Cast) !void {
-        if (c.still) |o| return c.closeStill(o);
-        const end_at = c.t + hold;
-        const o = c.out;
-        const w = c.cols * cw + 2 * pad;
-        const h = (c.row + c.rows + 2) * lh;
-        try c.page();
-        if (c.address != null) {
-            // The next prompt, waiting.
-            if (c.started) c.row += 1;
+        /// The editor showing the latest message with `rows` rows of it written
+        /// from `t`: grown to hold them, as far as it may, and past that
+        /// scrolled within to keep the last in sight.
+        fn grow(c: *Self, rows: usize, t: u64) !void {
+            const e = @min(c.most(), rows);
+            if (e > c.e) {
+                c.e = e;
+                try c.panel.at(c.arena, .{ .t = t, .y = -@as(i64, @intCast((e - 1) * lh)) });
+                try c.reach(t);
+            }
+            // The panel's rise carries the message up with it; what is left is
+            // which message, and how far it has scrolled within.
+            const shift: i64 = @intCast(c.messages * c.apart() + (rows - c.e) * lh);
+            try c.editor.at(c.arena, .{ .t = t, .y = -shift });
+        }
+
+        /// A plain terminal's prompt, waiting on the row.
+        fn prompted(c: *Self) !void {
+            try c.reach(c.t);
+            try c.out.print("<text x=\"{d}\" y=\"{d}\" textLength=\"{d}\">&gt;&gt;&gt;</text>\n", .{ pad, pad + c.row * lh + baseline, 3 * cw });
+            try c.edge(c.t, prompt.len, c.row);
+        }
+
+        /// A message typed at a plain terminal's prompt as the command that says
+        /// it to the address, and entered if `sent`.
+        fn command(c: *Self, address: []const u8, message: []const u8, sent: bool) !void {
+            const pace = c.speeds.of(.user);
             try c.prompted();
-            try o.print("<g class=\"cu\"><rect width=\"{d}\" height=\"{d}\"/><path fill=\"{s}\" d=\"M{d} 0H{d}V{d}H-{d}V{d}H{d}Z\"/></g>\n", .{ cw, lh, bg, cw, 2 * w, h, 2 * w, lh, cw });
-        } else try o.print("<path class=\"cu\" fill=\"{s}\" d=\"M0 0H{d}V{d}H-{d}V{d}H0Z\"/>\n", .{ bg, 2 * w, h, 2 * w, lh });
-        try o.writeAll("</g></g>\n");
-        if (c.address == null) try c.riffBelow();
+            c.t += pace.pause orelse 0;
 
-        try o.writeAll("<style><![CDATA[" ++ text_css ++ "svg:active *{animation-play-state:paused}");
-        try c.curtain.css(o, "cu", end_at);
-        try c.scroll.css(o, "s", end_at);
-        if (c.address == null) {
-            try c.panel.css(o, "pn", end_at);
-            try c.editor.css(o, "es", end_at);
-            try c.cover.css(o, "ec", end_at);
-            try c.status.css(o, "ss", end_at);
+            const one = try std.fmt.allocPrint(c.arena, "m8 {s} -- '{s}'", .{ address, message });
+            const fits = std.mem.indexOfAny(u8, message, "'\n") == null and
+                prompt.len + (try layout(c.arena, one, std.math.maxInt(usize), .{})).last <= c.cols;
+            const said = if (fits) one else try std.fmt.allocPrint(c.arena, "m8 {s} <<'" ++ heredoc ++ "'\n{s}\n" ++ heredoc, .{ address, message });
+
+            var lines = std.mem.splitScalar(u8, said, '\n');
+            var col: usize = prompt.len;
+            while (lines.next()) |l| : (col = 0) {
+                // A line too wide for the terminal carries on in the next row.
+                var rest = l;
+                while (true) {
+                    const shown = try layout(c.arena, rest, c.cols - col, .{});
+                    try c.placeRow(shown, pace, col, shown.rest != null or lines.peek() != null);
+                    rest = rest[shown.rest orelse break ..];
+                    col = 0;
+                }
+            }
+            // Entered, the cursor goes to the next row to wait for the answer.
+            if (!sent) return;
+            c.t += enter;
+            try c.edge(c.t, 0, c.row);
+            try c.reach(c.t);
         }
-        try switches(o, "p", c.pages.items, end_at);
-        try switches(o, "m", c.draft_pages.items, end_at);
-        try c.colours(o);
-        try o.writeAll("]]></style>\n</svg>\n");
-    }
 
-    /// The whole ledger at once, as tall as it is: no curtain and nothing
-    /// moving, the cursor where it was left, and a last 🙋 still unsent.
-    fn closeStill(c: *Cast, final: *std.Io.Writer) !void {
-        try c.page();
-        const o = c.out;
-        var rows: usize = undefined;
-        var above: usize = undefined;
-        if (c.address) |address| {
+        /// One rendered line into the scrollback, arriving at the pace given. A
+        /// line wider than the terminal carries on in the next row, as a
+        /// terminal wraps it.
+        fn place(c: *Self, rendered: []const u8, pace: Pace) !void {
+            var rest = rendered;
+            var style: Sgr = .{};
+            while (true) {
+                const shown = try layout(c.arena, rest, c.cols, style);
+                try c.placeRow(shown, pace, 0, true);
+                rest = rest[shown.rest orelse break ..];
+                style = shown.style;
+            }
+        }
+
+        /// A row written from `col`, the curtain drawn back off it as it arrives
+        /// and, unless it is to wait at the row's end, onto the next row.
+        fn placeRow(c: *Self, shown: Shown, pace: Pace, col: usize, onward: bool) !void {
+            const at = c.t;
+            if (c.scrollback.rows == 0) try c.pages.append(c.arena, .{ .from = at });
+            try c.texts(&c.scrollback, shown, col, pad + c.row * lh);
+            try c.reach(at);
+            try c.typed(&c.curtain, shown, pace, col, px(c.row, lh), at);
+            c.row += 1;
+            if (c.scrollback.rows >= group_rows) try c.page();
+            switch (pace.unit) {
+                .block => {},
+                .line => c.t += pace.ms,
+                .word, .char => c.t += duration(pace, shown),
+            }
+            if (onward) try c.edge(c.t, 0, c.row);
+        }
+
+        /// An edge moved along a row as it arrives at the pace given, from `at`:
+        /// a cell at a time, a word at a time, or to its end at once.
+        fn typed(c: *Self, tr: *Track, shown: Shown, pace: Pace, col: usize, y: i64, at: u64) !void {
+            if (pace.ms > 0 and pace.unit == .char and shown.cells() > 0)
+                return tr.along(c.arena, at, px(col + shown.first, cw), y, shown.cells(), pace.ms);
+            if (pace.ms > 0 and pace.unit == .word) {
+                for (shown.word_ends, 0..) |e, j| try tr.at(c.arena, .{ .t = at + j * pace.ms, .x = px(col + e, cw), .y = y });
+                return;
+            }
+            try tr.at(c.arena, .{ .t = at, .x = px(col + shown.last, cw), .y = y });
+        }
+
+        /// The curtain's edge at `col` of `row`, from `t`.
+        fn edge(c: *Self, t: u64, col: usize, row: usize) !void {
+            try c.curtain.at(c.arena, .{ .t = t, .x = px(col, cw), .y = px(row, lh) });
+        }
+
+        /// The scrollback scrolled from `at` as far as the row being written.
+        fn reach(c: *Self, at: u64) !void {
+            if (c.row < c.region()) return;
+            const off = c.row + 1 - c.region();
+            if (off <= c.scrolled) return;
+            try c.scroll.at(c.arena, .{ .t = at, .y = -@as(i64, @intCast(off * lh)) });
+            c.scrolled = off;
+            for (c.pages.items) |*p| if (p.end > 0 and p.end <= off and p.gone == null) {
+                p.gone = at;
+            };
+        }
+
+        /// The scrollback gathered so far, written as a page.
+        fn page(c: *Self) !void {
+            if (c.scrollback.rows == 0) return;
+            const k = c.pages.items.len - 1;
+            c.pages.items[k].end = c.row;
+            try c.out.print("<g class=\"p{d}\">", .{k});
+            try c.scrollback.flush(c.out);
+            try c.out.writeAll("</g>\n");
+        }
+
+        /// Every run of a line, each held to the width of its cells, and every
+        /// block character drawn.
+        fn texts(c: *Self, g: *Group, shown: Shown, col: usize, y: usize) !void {
+            const w = &g.spans.writer;
+            for (shown.runs) |r| {
+                const x = pad + (col + r.col) * cw;
+                const plain = std.meta.eql(r.style, Sgr{});
+                const said = if (r.wide)
+                    (if (plain) " class=\"w\"" else try std.fmt.allocPrint(c.arena, " class=\"w f{d}\"", .{try c.class(r.style)}))
+                else if (plain) "" else try std.fmt.allocPrint(c.arena, " class=\"f{d}\"", .{try c.class(r.style)});
+                if (r.block) |cp| {
+                    try drawShape(&g.shapes.writer, cp, x, y, said);
+                    continue;
+                }
+                // A wide character sits a pixel low, so an emoji's top stays in
+                // its own row.
+                try w.print("<tspan x=\"{d}\" y=\"{d}\"{s}", .{ x, y + baseline + @intFromBool(r.wide), said });
+                if (r.cells > 1 and !r.wide) try w.print(" textLength=\"{d}\"", .{r.cells * cw});
+                try w.writeAll(">");
+                for (r.text) |b| switch (b) {
+                    '&' => try w.writeAll("&amp;"),
+                    '<' => try w.writeAll("&lt;"),
+                    '>' => try w.writeAll("&gt;"),
+                    else => try w.writeByte(b),
+                };
+                try w.writeAll("</tspan>");
+            }
+            g.rows += 1;
+        }
+
+        fn class(c: *Self, s: Sgr) !usize {
+            for (c.styles.items, 0..) |known, k| if (std.meta.eql(known, s)) return k;
+            try c.styles.append(c.arena, s);
+            return c.styles.items.len - 1;
+        }
+
+        /// The status line says `what` from `at`.
+        fn say(c: *Self, what: []const u8, at: u64) !void {
+            const k = for (statuses, 0..) |s, k| {
+                if (s.ptr == what.ptr) break k;
+            } else unreachable;
+            if (k == c.saying) return;
+            c.saying = k;
+            try c.status.at(c.arena, .{ .t = at, .y = -@as(i64, @intCast(k * c.apart())) });
+        }
+
+        fn close(c: *Self) !void {
+            const end_at = c.t + hold;
+            const o = c.out;
+            const w = c.cols * cw + 2 * pad;
+            const h = (c.row + c.rows + 2) * lh;
+            try c.page();
+            if (c.address != null) {
+                // The next prompt, waiting.
+                if (c.started) c.row += 1;
+                try c.prompted();
+                try o.print("<g class=\"cu\"><rect width=\"{d}\" height=\"{d}\"/><path fill=\"{s}\" d=\"M{d} 0H{d}V{d}H-{d}V{d}H{d}Z\"/></g>\n", .{ cw, lh, bg, cw, 2 * w, h, 2 * w, lh, cw });
+            } else try o.print("<path class=\"cu\" fill=\"{s}\" d=\"M0 0H{d}V{d}H-{d}V{d}H0Z\"/>\n", .{ bg, 2 * w, h, 2 * w, lh });
+            try o.writeAll("</g></g>\n");
+            if (c.address == null) try c.riffBelow();
+
+            try o.writeAll("<style><![CDATA[" ++ text_css ++ "svg:active *{animation-play-state:paused}");
+            try c.curtain.css(o, "cu", end_at);
+            try c.scroll.css(o, "s", end_at);
+            if (c.address == null) {
+                try c.panel.css(o, "pn", end_at);
+                try c.editor.css(o, "es", end_at);
+                try c.cover.css(o, "ec", end_at);
+                try c.status.css(o, "ss", end_at);
+            }
+            try switches(o, "p", c.pages.items, end_at);
+            try switches(o, "m", c.draft_pages.items, end_at);
+            try c.colours(o);
+            try o.writeAll("]]></style>\n</svg>\n");
+        }
+
+        /// A plain terminal, written once at its final height.
+        fn closeCard(c: *Self, final: *std.Io.Writer) !void {
+            try c.page();
+            const o = c.out;
+            const address = c.address.?;
             if (c.held) |h| {
                 if (c.started and !c.answering) c.row += 1;
                 try c.command(address, h.said, false);
@@ -920,113 +897,108 @@ const Cast = struct {
             const at = c.curtain.frames.items[c.curtain.frames.items.len - 1];
             try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"/>\n", .{ at.x, at.y, cw, lh });
             try o.writeAll("</g></g>\n");
-            rows = c.row + 1;
-            above = rows;
-        } else {
-            above = if (c.started) c.row + 1 else 0;
+            const rows = c.row + 1;
+            try c.header(final, rows, rows);
+            try final.writeAll(o.buffered());
+            try final.writeAll("<style><![CDATA[" ++ text_css);
+            try c.colours(final);
+            try final.writeAll("]]></style>\n</svg>\n");
+        }
+
+        /// Riff's status bar at `sy` and its editor below, holding `message` as
+        /// typed if there is one. Gives the editor's rows.
+        fn riffStill(c: *Self, o: *std.Io.Writer, sy: usize, message: ?[]const u8) !usize {
+            const m = c.margin();
+            const ey = sy + lh;
+            const shown = if (message) |said| try c.messageRows(said) else &.{};
+            const e = @max(1, shown.len);
+            try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"" ++ grey ++ "\"/>\n", .{ pad + (m -| 1) * cw, ey, eighths(0, 1, cw), e * lh });
+            try c.bar(o, sy);
+            try c.statusText(o, if (message == null) waiting_empty else waiting_written, sy + baseline);
+            var g: Group = .init(c.arena);
+            for (shown, 0..) |row, j| try c.texts(&g, row, m, ey + j * lh);
+            try g.flush(o);
+            const x = if (shown.len > 0) px(m + shown[shown.len - 1].last, cw) else px(m, cw);
+            try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"/>\n", .{ x, ey + (e - 1) * lh, cw, lh });
+            return e;
+        }
+
+        /// The `.fN` classes, a colour each.
+        fn colours(c: *Self, o: *std.Io.Writer) !void {
+            for (c.styles.items, 0..) |s, k| {
+                try o.print(".f{d}{{", .{k});
+                try s.css(o);
+                try o.writeAll("}");
+            }
+        }
+
+        /// Each page switched on and off, as `.{prefix}K`.
+        fn switches(o: *std.Io.Writer, prefix: []const u8, pages: []const Page, end_at: u64) !void {
+            for (pages, 0..) |p, k| {
+                if (p.from == 0 and p.gone == null) continue;
+                var offsets: KeyframeOffsets = .{ .last = 0 };
+                try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}{d:.4}%{{display:inline}}", .{ prefix, k, prefix, k, end_at, prefix, k, offsets.next(p.from, end_at) });
+                if (p.gone) |g| try o.print("{d:.4}%{{display:none}}", .{offsets.next(g, end_at)});
+                try o.writeAll("}");
+            }
+        }
+
+        /// The status bar and the editor, below the scrollback: the panel's
+        /// back, the messages riding in it, and its front.
+        fn riffBelow(c: *Self) !void {
+            if (c.saying == 2) try c.say(waiting_empty, c.t);
+            try c.draftPage();
+            const o = c.out;
+            const w = c.cols * cw + 2 * pad;
+            const deep = 2 * c.rows * lh;
+            const m = c.margin();
+            const sy = pad + (c.rows - 2) * lh;
+            const ey = c.editorTop();
+            const x0 = pad + (m -| 1) * cw;
+            const in_grey = " fill=\"" ++ grey ++ "\"";
+
+            // The back: the terminal's own background from the status bar down,
+            // and the editor's edge the height of it.
+            try o.print("<g class=\"pn\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"{s}\"/><rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/></g>\n", .{ sy, w, deep, bg, x0, ey, eighths(0, 1, cw), deep, in_grey });
+
+            // Every message, seen only where the editor can ever be, and the
+            // curtain over what is not yet typed.
+            try o.print("<clipPath id=\"e\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\"/></clipPath><g clip-path=\"url(#e)\"><g class=\"pn\"><g class=\"es\">\n", .{ pad + (c.rows - c.most()) * lh, w, deep });
+            try o.writeAll(c.later.written());
+            try o.print("<g class=\"ec\"><rect width=\"{d}\" height=\"{d}\"/><path fill=\"{s}\" d=\"M{d} 0H{d}V{d}H-{d}V{d}H{d}Z\"/></g></g></g></g>\n", .{ cw, lh, bg, cw, 2 * w, c.apart(), 2 * w, lh, cw });
+
+            // The front: the status bar as riff draws it, and what it says.
+            try o.writeAll("<g class=\"pn\">");
+            try c.bar(o, sy);
+            try o.writeAll("<g class=\"ss\">");
+            for (statuses, 0..) |s, k| try c.statusText(o, s, sy + k * c.apart() + baseline);
             try o.writeAll("</g></g>\n");
-            rows = above + 1 + try c.riffStill(o, pad + above * lh, if (c.held) |h| h.said else null);
         }
-        try c.header(final, rows, above);
-        try final.writeAll(o.buffered());
-        try final.writeAll("<style><![CDATA[" ++ text_css);
-        try c.colours(final);
-        try final.writeAll("]]></style>\n</svg>\n");
-    }
 
-    /// Riff's status bar at `sy` and its editor below, holding `message` as
-    /// typed if there is one. Gives the editor's rows.
-    fn riffStill(c: *Cast, o: *std.Io.Writer, sy: usize, message: ?[]const u8) !usize {
-        const m = c.margin();
-        const ey = sy + lh;
-        const shown = if (message) |said| try c.messageRows(said) else &.{};
-        const e = @max(1, shown.len);
-        try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"" ++ grey ++ "\"/>\n", .{ pad + (m -| 1) * cw, ey, eighths(0, 1, cw), e * lh });
-        try c.bar(o, sy);
-        try c.statusText(o, if (message == null) waiting_empty else waiting_written, sy + baseline);
-        var g: Group = .init(c.arena);
-        for (shown, 0..) |row, j| try c.texts(&g, row, m, ey + j * lh);
-        try g.flush(o);
-        const x = if (shown.len > 0) px(m + shown[shown.len - 1].last, cw) else px(m, cw);
-        try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"/>\n", .{ x, ey + (e - 1) * lh, cw, lh });
-        return e;
-    }
-
-    /// The `.fN` classes, a colour each.
-    fn colours(c: *Cast, o: *std.Io.Writer) !void {
-        for (c.styles.items, 0..) |s, k| {
-            try o.print(".f{d}{{", .{k});
-            try s.css(o);
-            try o.writeAll("}");
+        /// Riff's status bar, its top at `sy`.
+        fn bar(c: *Self, o: *std.Io.Writer, sy: usize) !void {
+            const m = c.margin();
+            const inner = c.cols - (2 * m -| 1) -| rightGap(c.cols);
+            const x0 = pad + (m -| 1) * cw;
+            const in_grey = " fill=\"" ++ grey ++ "\"";
+            if (inner >= 8) {
+                try drawShape(o, 0x2582, x0, sy, in_grey);
+                try drawShape(o, 0x259F, x0 + cw, sy, in_grey);
+                try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/>", .{ x0 + 2 * cw, sy, (inner - 4) * cw, lh, in_grey });
+                try drawShape(o, 0x2599, x0 + (inner - 2) * cw, sy, in_grey);
+                try drawShape(o, 0x2582, x0 + (inner - 1) * cw, sy, in_grey);
+            } else try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/>", .{ x0, sy, inner * cw, lh, in_grey });
         }
-    }
 
-    /// Each page switched on and off, as `.{prefix}K`.
-    fn switches(o: *std.Io.Writer, prefix: []const u8, pages: []const Page, end_at: u64) !void {
-        for (pages, 0..) |p, k| {
-            if (p.from == 0 and p.gone == null) continue;
-            var offsets: KeyframeOffsets = .{ .last = 0 };
-            try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}{d:.4}%{{display:inline}}", .{ prefix, k, prefix, k, end_at, prefix, k, offsets.next(p.from, end_at) });
-            if (p.gone) |g| try o.print("{d:.4}%{{display:none}}", .{offsets.next(g, end_at)});
-            try o.writeAll("}");
+        /// What the status bar says, on its baseline at `y`.
+        fn statusText(c: *Self, o: *std.Io.Writer, s: []const u8, y: usize) !void {
+            const m = c.margin();
+            const inner = c.cols - (2 * m -| 1) -| rightGap(c.cols);
+            const width = inner -| 4;
+            try o.print("<text x=\"{d}\" y=\"{d}\" fill=\"{s}\">{s}</text>", .{ pad + (m + 1) * cw, y, bg, s[0..@min(s.len, width)] });
         }
-    }
-
-    /// The status bar and the editor, below the scrollback: the panel's
-    /// back, the messages riding in it, and its front.
-    fn riffBelow(c: *Cast) !void {
-        if (c.saying == 2) try c.say(waiting_empty, c.t);
-        try c.draftPage();
-        const o = c.out;
-        const w = c.cols * cw + 2 * pad;
-        const deep = 2 * c.rows * lh;
-        const m = c.margin();
-        const sy = pad + (c.rows - 2) * lh;
-        const ey = c.editorTop();
-        const x0 = pad + (m -| 1) * cw;
-        const in_grey = " fill=\"" ++ grey ++ "\"";
-
-        // The back: the terminal's own background from the status bar down,
-        // and the editor's edge the height of it.
-        try o.print("<g class=\"pn\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"{s}\"/><rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/></g>\n", .{ sy, w, deep, bg, x0, ey, eighths(0, 1, cw), deep, in_grey });
-
-        // Every message, seen only where the editor can ever be, and the
-        // curtain over what is not yet typed.
-        try o.print("<clipPath id=\"e\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\"/></clipPath><g clip-path=\"url(#e)\"><g class=\"pn\"><g class=\"es\">\n", .{ pad + (c.rows - c.most()) * lh, w, deep });
-        try o.writeAll(c.later.written());
-        try o.print("<g class=\"ec\"><rect width=\"{d}\" height=\"{d}\"/><path fill=\"{s}\" d=\"M{d} 0H{d}V{d}H-{d}V{d}H{d}Z\"/></g></g></g></g>\n", .{ cw, lh, bg, cw, 2 * w, c.apart(), 2 * w, lh, cw });
-
-        // The front: the status bar as riff draws it, and what it says.
-        try o.writeAll("<g class=\"pn\">");
-        try c.bar(o, sy);
-        try o.writeAll("<g class=\"ss\">");
-        for (statuses, 0..) |s, k| try c.statusText(o, s, sy + k * c.apart() + baseline);
-        try o.writeAll("</g></g>\n");
-    }
-
-    /// Riff's status bar, its top at `sy`.
-    fn bar(c: *Cast, o: *std.Io.Writer, sy: usize) !void {
-        const m = c.margin();
-        const inner = c.cols - (2 * m -| 1) -| rightGap(c.cols);
-        const x0 = pad + (m -| 1) * cw;
-        const in_grey = " fill=\"" ++ grey ++ "\"";
-        if (inner >= 8) {
-            try drawShape(o, 0x2582, x0, sy, in_grey);
-            try drawShape(o, 0x259F, x0 + cw, sy, in_grey);
-            try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/>", .{ x0 + 2 * cw, sy, (inner - 4) * cw, lh, in_grey });
-            try drawShape(o, 0x2599, x0 + (inner - 2) * cw, sy, in_grey);
-            try drawShape(o, 0x2582, x0 + (inner - 1) * cw, sy, in_grey);
-        } else try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/>", .{ x0, sy, inner * cw, lh, in_grey });
-    }
-
-    /// What the status bar says, on its baseline at `y`.
-    fn statusText(c: *Cast, o: *std.Io.Writer, s: []const u8, y: usize) !void {
-        const m = c.margin();
-        const inner = c.cols - (2 * m -| 1) -| rightGap(c.cols);
-        const width = inner -| 4;
-        try o.print("<text x=\"{d}\" y=\"{d}\" fill=\"{s}\">{s}</text>", .{ pad + (m + 1) * cw, y, bg, s[0..@min(s.len, width)] });
-    }
-};
+    };
+}
 
 /// Match converse's display grouping: reply chunks touch, but other
 /// transitions start a new paragraph.
@@ -1037,8 +1009,7 @@ fn touches(last: ?doc.Sigil, current: doc.Sigil) bool {
         .bot => l == .bot,
         .thought => l == .thought,
         .agent => true,
-        .result, .scroll, .link, .ok, .failed =>
-            l == .call or l == .agent or l == .result or l == .scroll or l == .link,
+        .result, .scroll, .link, .ok, .failed => l == .call or l == .agent or l == .result or l == .scroll or l == .link,
         else => false,
     };
 }
@@ -1422,32 +1393,9 @@ test "what does not fit is handed back, in the style it was in" {
     try testing.expectEqual(@as(?usize, null), next.rest);
 }
 
-test "cast static consumes supplied ledger through EOF, including terminal-marked input" {
-    const Invocation = @import("../command_input_test.zig").Invocation;
-    for ([_]bool{ false, true }) |terminal| {
-        var invocation = try Invocation.init();
-        defer invocation.deinit();
-        var input: std.Io.Reader = .fixed("▐ 🤖:\n│ HiddenPrelude\n▐ 🙋:\n│ SentQuestion\n▐ 🤖:\n│ VisibleReply\n▐ 🙋:\n│ UnsentDraft");
-        var ctx = invocation.ctx(&.{"--static"}, &input);
-        ctx.stdin_terminal = terminal;
-        try testing.expectEqual(@as(u8, 0), try command.run(ctx));
-        const svg = invocation.out.written();
-        try testing.expect(std.mem.startsWith(u8, svg, "<svg"));
-        try testing.expect(std.mem.endsWith(u8, svg, "</svg>\n"));
-        try testing.expect(std.mem.indexOf(u8, svg, "HiddenPrelude") == null);
-        const question = std.mem.indexOf(u8, svg, "SentQuestion").?;
-        const reply = std.mem.indexOf(u8, svg, "VisibleReply").?;
-        try testing.expect(question < reply);
-        try testing.expect(std.mem.indexOf(u8, svg, "UnsentDraft") != null);
-        try testing.expect(std.mem.indexOf(u8, svg, "@keyframes") == null);
-        try testing.expectEqualStrings("", input.buffered());
-        try testing.expectEqualStrings("", invocation.err.written());
-    }
-}
-
 test "cast absent input is an empty SVG, not process stdin" {
     const Invocation = @import("../command_input_test.zig").Invocation;
-    for ([_][]const []const u8{ &.{}, &.{"--static"} }) |args| {
+    for ([_][]const []const u8{&.{}}) |args| {
         var invocation = try Invocation.init();
         defer invocation.deinit();
         try testing.expectEqual(@as(u8, 0), try command.run(invocation.ctx(args, null)));
@@ -1463,6 +1411,8 @@ test "cast rejects invalid arguments before consuming input or writing SVG" {
         .{ .args = &.{ "--size", "7x4" }, .diagnostic = "m8 cast: --size is at least 8x4\n" },
         .{ .args = &.{ "--speed", "oops" }, .diagnostic = "m8 cast: --speed is a default" },
         .{ .args = &.{"--unknown"}, .diagnostic = "m8 cast: '--unknown' is not something it takes" },
+        .{ .args = &.{"--static"}, .diagnostic = "m8 cast: '--static' is not something it takes" },
+        .{ .args = &.{ "--no-riff", ":games/zork" }, .diagnostic = "m8 cast: '--no-riff' is not something it takes" },
     };
     for (cases) |case| {
         var invocation = try Invocation.init();
@@ -1493,7 +1443,7 @@ test "cast malformed supplied ledger diagnoses on stderr, not SVG output" {
     var invocation = try Invocation.init();
     defer invocation.deinit();
     var input: std.Io.Reader = .fixed("not a ledger\n");
-    try testing.expectError(error.Said, command.run(invocation.ctx(&.{"--static"}, &input)));
+    try testing.expectError(error.Said, command.run(invocation.ctx(&.{}, &input)));
     try testing.expectEqualStrings("m8 cast: line 1: first line is not a record header\n", invocation.err.written());
     try testing.expect(std.mem.indexOf(u8, invocation.out.written(), "m8 cast:") == null);
 }

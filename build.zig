@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     const said_small = b.option(
         bool,
         "small",
-        "Build ReleaseSmall artifacts with debug symbols omitted; -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to cast,z-machine",
+        "Build ReleaseSmall artifacts with debug symbols omitted; -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to card,z-machine",
     ) orelse false;
     const minimal = core or said_minimal;
     const small = minimal or said_small;
@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     else if (minimal)
         "cast,z-machine,munge,secure-shield,ask-shield"
     else if (small)
-        "cast,z-machine"
+        "card,z-machine"
     else
         "";
     const split = if (std.mem.eql(u8, said_split, "all")) every else said_split;
@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }) });
+    tuneLinker(fixture, target, optimize);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
@@ -88,6 +89,7 @@ pub fn build(b: *std.Build) void {
     // Source tests see every command; CLI tests use a private mono launcher
     // unless an installed launcher is supplied explicitly.
     tests.root_module.addOptions("build_options", options(b, "", every, no_curl_dep, formats, "", layout, version, output_margin));
+    tuneLinker(tests, target, optimize);
     const test_options = b.addOptions();
     if (b.option([]const u8, "test-launcher", "Executable used by CLI tests (absolute path); defaults to a private mono launcher")) |path| {
         if (!std.fs.path.isAbsolute(path)) std.process.fatal("-Dtest-launcher must be an absolute path", .{});
@@ -116,8 +118,18 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
         }),
     });
+    tuneLinker(zrun, target, optimize);
     const zrun_step = b.addRunArtifact(zrun);
     b.step("zrun", "Play a story file").dependOn(&zrun_step.step);
+}
+
+/// Optimized Linux executables use LLD and full LTO. Debug LTO crashes LLVM
+/// in the supported Zig toolchain, so debug builds retain the ordinary linker.
+fn tuneLinker(exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    if (target.result.os.tag == .linux and optimize != .debug) {
+        exe.use_lld = true;
+        exe.lto = .full;
+    }
 }
 
 fn command(
@@ -147,6 +159,7 @@ fn command(
             .unwind_tables = if (small and target.result.os.tag == .linux) .none else null,
         }),
     });
+    tuneLinker(exe, target, optimize);
     // Mach-O retains local symbols with .strip alone. Drop them at link time
     // without requiring a host strip tool or removing unwind tables.
     exe.discard_local_symbols = small and target.result.os.tag == .macos;

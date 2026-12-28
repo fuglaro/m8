@@ -47,8 +47,10 @@ The build fetches no dependencies. Linux executables compile without libc;
 macOS uses its system libSystem.
 
 `-Dsmall=true` selects `ReleaseSmall` and strips debug symbols. On Darwin it
-also removes local symbols Mach-O retains after linking. `small` also changes
-the default wire formats and split commands, as described below.
+also removes local symbols Mach-O retains after linking. Optimized Linux
+executables use LLD with full LTO; Debug builds do not, because LTO crashes in
+the supported Zig toolchain. `small` also changes the default wire formats
+and split commands, as described below.
 
 ### HTTP transport
 
@@ -96,8 +98,8 @@ zig build -Dsplit=all
   * Nothing is lost: `m8 NAME` reaches it there.
   * Leaving one out altogether is not installing its
     program.
-* `small` with no `split` builds `cast` and `z-machine`
-  apart too. The `demo-provider` stays in `m8`.
+* `small` with no `split` builds `card` and `z-machine`
+  apart. `cast` stays in `m8`; the `demo-provider` stays there too.
   `-Dsmall=true -Dsplit=` says otherwise, and holds every command.
 * The names are the files in `src/command`: one file is one
   command, and what it keeps to itself is in a folder
