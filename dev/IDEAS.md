@@ -1,6 +1,6 @@
 # IDEAS
 
-* Include ELIZA without Z-machine in default small build somwhow? How?
+* Feature list in README - "Here's what we have squeezed into the wee beastie".
 
 ## TODO (Upcoming and WIP)
 

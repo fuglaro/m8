@@ -167,12 +167,24 @@ pub fn available(ctx: Ctx) ![]const []const u8 {
     // Case is ignored *here* and nowhere else: this is the order a list is
     // read in rather than a rule about what matches, and Advent belongs next
     // to advent on a page somebody is scanning.
-    std.mem.sort([]const u8, out.items, {}, lessThan);
+    sortNames(out.items);
     return out.items;
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.ascii.lessThanIgnoreCase(a, b);
+}
+
+/// Story lists are short; insertion sort avoids a large general-purpose sort.
+fn sortNames(names: [][]const u8) void {
+    var i: usize = 1;
+    while (i < names.len) : (i += 1) {
+        const name = names[i];
+        var at = i;
+        while (at > 0 and lessThan({}, name, names[at - 1])) : (at -= 1)
+            names[at] = names[at - 1];
+        names[at] = name;
+    }
 }
 
 // ---------------------------------------------------------------- playing
@@ -323,6 +335,12 @@ fn writeIndented(w: *std.Io.Writer, text: []const u8) !void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test "story names sort case-insensitively" {
+    var names = [_][]const u8{ "zork", "advent", "Curses", "Advent" };
+    sortNames(&names);
+    try testing.expectEqualSlices([]const u8, &.{ "advent", "Advent", "Curses", "zork" }, &names);
+}
 
 test "the game's own text is indented, and its empty lines are left empty" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);

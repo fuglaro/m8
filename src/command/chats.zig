@@ -4,6 +4,7 @@ const std = @import("std");
 const config = @import("../config.zig");
 const session = @import("../session.zig");
 const api = @import("../api.zig");
+const small_sort = @import("../small_sort.zig");
 const Ctx = api.Ctx;
 
 const Chat = struct { address: []const u8, modified: i96 };
@@ -43,7 +44,7 @@ fn run(ctx: Ctx) !u8 {
     const base = try std.fs.path.join(ctx.arena, &.{ home, config.state_dir, name[mob.len + 1 ..] });
     var found: std.ArrayList(Chat) = .empty;
     try scan(ctx, base, name, "", &found);
-    std.mem.sort(Chat, found.items, {}, newer);
+    small_sort.heap(Chat, found.items, {}, newer);
     for (found.items) |chat| try ctx.out.print(":{s}\n", .{chat.address});
     return 0;
 }
@@ -81,4 +82,18 @@ fn scan(ctx: Ctx, path: []const u8, agent_name: []const u8, relative: []const u8
 
 fn newer(_: void, a: Chat, b: Chat) bool {
     return if (a.modified != b.modified) a.modified > b.modified else std.mem.lessThan(u8, a.address, b.address);
+}
+
+test "chat sort is newest first with address tie-breaking" {
+    var found = [_]Chat{
+        .{ .address = ":z", .modified = 1 },
+        .{ .address = ":c", .modified = 3 },
+        .{ .address = ":a", .modified = 3 },
+        .{ .address = ":b", .modified = 2 },
+    };
+    small_sort.heap(Chat, &found, {}, newer);
+    try std.testing.expectEqualStrings(":a", found[0].address);
+    try std.testing.expectEqualStrings(":c", found[1].address);
+    try std.testing.expectEqualStrings(":b", found[2].address);
+    try std.testing.expectEqualStrings(":z", found[3].address);
 }

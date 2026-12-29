@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("../api.zig");
 const config = @import("../config.zig");
+const small_sort = @import("../small_sort.zig");
 const Ctx = api.Ctx;
 const process = @import("service/process.zig");
 const connection = @import("service/connection.zig");
@@ -739,7 +740,7 @@ fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
         if (mob != null) return usage(ctx, "service list [--active] [--mob MOB]");
         const configured_names = try servicesNames(ctx);
         if (configured_names.len == 0) return 0;
-        std.mem.sort([]const u8, configured_names, {}, lessThan);
+        small_sort.names(configured_names);
         for (configured_names) |name| try ctx.out.print("{s}\n", .{name});
         try ctx.out.flush();
         return 0;
@@ -768,7 +769,7 @@ fn listCommand(ctx: Ctx, args: []const []const u8) !u8 {
             }
         }
     }
-    std.mem.sort([]const u8, active.items, {}, lessThan);
+    small_sort.names(active.items);
     for (active.items) |item| try ctx.out.print("{s}\n", .{item});
     try ctx.out.flush();
     return 0;
@@ -833,10 +834,6 @@ fn usage(ctx: Ctx, text: []const u8) !u8 {
     try ctx.err.print("usage: m8 {s}\n", .{text});
     return 2;
 }
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
-
 test "Unix socket address matches the native sockaddr_un layout" {
     try std.testing.expectEqual(@as(usize, 2), @offsetOf(SockAddrUn, "path"));
     if (builtin.os.tag == .macos) {

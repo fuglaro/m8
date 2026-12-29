@@ -25,6 +25,7 @@ const api = @import("../../api.zig");
 const read = @import("read.zig");
 const opts = @import("opts.zig");
 const regex = @import("regex.zig");
+const small_sort = @import("../../small_sort.zig");
 const Ctx = api.Ctx;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -73,7 +74,7 @@ fn run(ctx: Ctx) !u8 {
 
     var paths: std.ArrayList([]const u8) = .empty;
     try gather(ctx, glob, &paths);
-    std.mem.sort([]const u8, paths.items, {}, byName);
+    small_sort.names(paths.items);
 
     var results: std.ArrayList(ScanResult) = .empty;
     for (paths.items) |path| {
@@ -548,10 +549,6 @@ fn wild(pat: []const u8, name: []const u8) bool {
 }
 
 // ----------------------------------------------------------------- plumbing
-
-fn byName(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
 
 fn size(arena: Allocator, n: u64) ![]const u8 {
     if (n < 1024) return std.fmt.allocPrint(arena, "{d}B", .{n});

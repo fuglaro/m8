@@ -18,6 +18,7 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const opts = @import("opts.zig");
 const test_tmp = @import("../../testing/test_tmp.zig");
+const small_sort = @import("../../small_sort.zig");
 const Ctx = api.Ctx;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -82,7 +83,11 @@ fn listing_limit(cap: usize) usize {
 
 fn run(ctx: Ctx) !u8 {
     const given = (try opts.parse(ctx, "read", &options, 1)) orelse return 1;
-    if (given.words.len == 0) { try ctx.err.writeAll("no path given\n"); try ctx.err.flush(); return 1; }
+    if (given.words.len == 0) {
+        try ctx.err.writeAll("no path given\n");
+        try ctx.err.flush();
+        return 1;
+    }
     const path = given.words[0];
     const cap = given.number("byte-cap") orelse default_byte_cap;
     const config = pageConfig(given);
@@ -512,7 +517,7 @@ fn list(ctx: Ctx, path: []const u8, cap: usize, config: PageConfig, asked: ?[]co
     var names: std.ArrayList(Dir.Entry) = .empty;
     var it = dir.iterate();
     while (try it.next(ctx.io)) |e| try names.append(ctx.arena, .{ .name = try ctx.arena.dupe(u8, e.name), .kind = e.kind, .inode = e.inode });
-    std.mem.sort(Dir.Entry, names.items, {}, byName);
+    small_sort.heap(Dir.Entry, names.items, {}, byName);
     const base = std.mem.trimEnd(u8, path, "/");
     var rows: std.ArrayList(ListingRow) = .empty;
     var page: usize = 0;
@@ -659,6 +664,18 @@ fn byName(_: void, a: Dir.Entry, b: Dir.Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+test "directory entries sort by name" {
+    var entries = [_]Dir.Entry{
+        .{ .name = "z", .kind = .file, .inode = 3 },
+        .{ .name = "a", .kind = .directory, .inode = 1 },
+        .{ .name = "m", .kind = .sym_link, .inode = 2 },
+    };
+    small_sort.heap(Dir.Entry, &entries, {}, byName);
+    try std.testing.expectEqualStrings("a", entries[0].name);
+    try std.testing.expectEqualStrings("m", entries[1].name);
+    try std.testing.expectEqualStrings("z", entries[2].name);
+}
+
 /// Cheap upper estimate used before any selected file is opened. The metadata
 /// suffix is deliberately representative rather than an artificial maximum;
 /// actual rendering is allowed to move above or below the page target.
@@ -681,8 +698,7 @@ fn readFailure(ctx: Ctx, path: []const u8, err: anyerror) !u8 {
     const why = switch (err) {
         error.FileNotFound => "not found",
         error.AccessDenied, error.PermissionDenied => "access denied",
-        error.IsDir, error.NotDir, error.SymLinkLoop, error.NameTooLong,
-        error.InvalidUtf8, error.StreamTooLong => "cannot read",
+        error.IsDir, error.NotDir, error.SymLinkLoop, error.NameTooLong, error.InvalidUtf8, error.StreamTooLong => "cannot read",
         else => "cannot read",
     };
     try ctx.err.print("{s} - {s}\n", .{ why, path });

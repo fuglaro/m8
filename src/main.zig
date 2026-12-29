@@ -267,11 +267,7 @@ fn siblings(
         if (name.len == 0 or command.find(name) != null) continue;
         try names.append(arena, try arena.dupe(u8, name));
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    sortSiblingNames(names.items);
 
     var asking = try env.clone(arena);
     try asking.put(listing, "1");
@@ -288,9 +284,28 @@ fn siblings(
     }
 }
 
+/// Sort the small number of sibling command names without the general sort's
+/// larger code footprint.
+fn sortSiblingNames(names: [][]const u8) void {
+    var i: usize = 1;
+    while (i < names.len) : (i += 1) {
+        const name = names[i];
+        var at = i;
+        while (at > 0 and std.mem.lessThan(u8, name, names[at - 1])) : (at -= 1)
+            names[at] = names[at - 1];
+        names[at] = name;
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test "sibling command names sort lexicographically" {
+    var names = [_][]const u8{ "m8-z-machine", "m8-card", "m8-cast", "m8-agents" };
+    sortSiblingNames(&names);
+    try testing.expectEqualSlices([]const u8, &.{ "m8-agents", "m8-card", "m8-cast", "m8-z-machine" }, &names);
+}
 
 test "interactive preflight rejects unknown agents and missing turns, but permits new chats" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});

@@ -5,6 +5,7 @@ const config = @import("../config.zig");
 const session = @import("../session.zig");
 const agent = @import("../agent.zig");
 const api = @import("../api.zig");
+const small_sort = @import("../small_sort.zig");
 const Ctx = api.Ctx;
 
 pub const command: api.Command = .{
@@ -41,7 +42,7 @@ fn run(ctx: Ctx) !u8 {
         const mobs = try std.fs.path.join(ctx.arena, &.{ root, "mobs" });
         try walk(ctx, dirs, mobs, "", &names);
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    small_sort.names(names.items);
     for (names.items) |name| try ctx.out.print(":{s}\n", .{name});
     return 0;
 }
@@ -78,8 +79,4 @@ fn walk(ctx: Ctx, dirs: config.Dirs, path: []const u8, relative: []const u8, nam
         };
         if (!duplicate) try names.append(ctx.arena, name);
     }
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }

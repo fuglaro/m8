@@ -335,7 +335,8 @@ const Track = struct {
         try w.print(".{s}{{animation:{s} {d}ms step-end infinite}}@keyframes {s}{{", .{ name, name, end_at, name });
         var offsets: KeyframeOffsets = .{};
         for (tr.frames.items) |f| {
-            try w.print("{d:.4}%{{transform:translate({d}px,{d}px)", .{ offsets.next(f.t, end_at), f.x, f.y });
+            try writePercent(w, offsets.next(f.t, end_at));
+            try w.print("%{{transform:translate({d}px,{d}px)", .{ f.x, f.y });
             if (f.steps > 0) try w.print(";animation-timing-function:steps({d})", .{f.steps});
             try w.writeAll("}");
         }
@@ -346,18 +347,22 @@ const Track = struct {
 /// Keep four-decimal keyframe offsets ordered after formatting. If two
 /// events round to the same percentage, move the later one by one tick.
 const KeyframeOffsets = struct {
-    last: f64 = -0.0001,
+    // Percent scaled by 10,000: one unit is 0.0001 percentage points.
+    last: i64 = -1,
 
-    fn next(offsets: *KeyframeOffsets, t: u64, end_at: u64) f64 {
-        const rounded = @round(pct(t, end_at) * 10_000.0) / 10_000.0;
-        offsets.last = @max(rounded, offsets.last + 0.0001);
-        return offsets.last;
+    fn next(offsets: *KeyframeOffsets, t: u64, end_at: u64) u64 {
+        const denominator: u128 = @max(1, end_at);
+        const numerator: u128 = @as(u128, t) * 1_000_000;
+        const rounded: u64 = @intCast((numerator + denominator / 2) / denominator);
+        const ordered = @max(@as(i64, @intCast(rounded)), offsets.last + 1);
+        offsets.last = ordered;
+        return @intCast(ordered);
     }
 };
 
-/// A moment as a share of the play, as a keyframe gives it.
-fn pct(t: u64, end_at: u64) f64 {
-    return @as(f64, @floatFromInt(t)) * 100.0 / @as(f64, @floatFromInt(end_at));
+/// Write a percentage rounded to four decimal places, without float formatting.
+fn writePercent(w: *std.Io.Writer, scaled: u64) !void {
+    try w.print("{d}.{d:0>4}", .{ scaled / 10_000, scaled % 10_000 });
 }
 
 fn px(cell: usize, size: usize) i64 {
@@ -912,7 +917,9 @@ fn Cast(comptime card: bool) type {
             const ey = sy + lh;
             const shown = if (message) |said| try c.messageRows(said) else &.{};
             const e = @max(1, shown.len);
-            try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"" ++ grey ++ "\"/>\n", .{ pad + (m -| 1) * cw, ey, eighths(0, 1, cw), e * lh });
+            try o.print("<rect x=\"{d}\" y=\"{d}\" width=\"", .{ pad + (m -| 1) * cw, ey });
+            try writeEighths(o, 0, 1, cw);
+            try o.print("\" height=\"{d}\" fill=\"" ++ grey ++ "\"/>\n", .{e * lh});
             try c.bar(o, sy);
             try c.statusText(o, if (message == null) waiting_empty else waiting_written, sy + baseline);
             var g: Group = .init(c.arena);
@@ -937,8 +944,13 @@ fn Cast(comptime card: bool) type {
             for (pages, 0..) |p, k| {
                 if (p.from == 0 and p.gone == null) continue;
                 var offsets: KeyframeOffsets = .{ .last = 0 };
-                try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}{d:.4}%{{display:inline}}", .{ prefix, k, prefix, k, end_at, prefix, k, offsets.next(p.from, end_at) });
-                if (p.gone) |g| try o.print("{d:.4}%{{display:none}}", .{offsets.next(g, end_at)});
+                try o.print(".{s}{d}{{animation:{s}{d} {d}ms step-end infinite}}@keyframes {s}{d}{{0%{{display:none}}", .{ prefix, k, prefix, k, end_at, prefix, k });
+                try writePercent(o, offsets.next(p.from, end_at));
+                try o.writeAll("%{display:inline}");
+                if (p.gone) |g| {
+                    try writePercent(o, offsets.next(g, end_at));
+                    try o.writeAll("%{display:none}");
+                }
                 try o.writeAll("}");
             }
         }
@@ -959,7 +971,9 @@ fn Cast(comptime card: bool) type {
 
             // The back: the terminal's own background from the status bar down,
             // and the editor's edge the height of it.
-            try o.print("<g class=\"pn\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"{s}\"/><rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}/></g>\n", .{ sy, w, deep, bg, x0, ey, eighths(0, 1, cw), deep, in_grey });
+            try o.print("<g class=\"pn\"><rect y=\"{d}\" width=\"{d}\" height=\"{d}\" fill=\"{s}\"/><rect x=\"{d}\" y=\"{d}\" width=\"", .{ sy, w, deep, bg, x0, ey });
+            try writeEighths(o, 0, 1, cw);
+            try o.print("\" height=\"{d}\"{s}/></g>\n", .{ deep, in_grey });
 
             // Every message, seen only where the editor can ever be, and the
             // curtain over what is not yet typed.
@@ -1075,16 +1089,35 @@ fn shape(cp: u21) ?Shape {
 fn drawShape(w: *std.Io.Writer, cp: u21, x: usize, y: usize, attrs: []const u8) !void {
     const s = shape(cp).?;
     for (s.rects[0..s.n]) |q| {
-        try w.print("<rect x=\"{d}\" y=\"{d}\" width=\"{d}\" height=\"{d}\"{s}", .{
-            eighths(x, q[0], cw), eighths(y, q[1], lh), eighths(0, q[2], cw), eighths(0, q[3], lh), attrs,
-        });
+        try w.writeAll("<rect x=\"");
+        try writeEighths(w, x, q[0], cw);
+        try w.writeAll("\" y=\"");
+        try writeEighths(w, y, q[1], lh);
+        try w.writeAll("\" width=\"");
+        try writeEighths(w, 0, q[2], cw);
+        try w.writeAll("\" height=\"");
+        try writeEighths(w, 0, q[3], lh);
+        try w.print("\"{s}", .{attrs});
         if (s.alpha < 100) try w.print(" fill-opacity=\".{d}\"", .{s.alpha});
         try w.writeAll("/>");
     }
 }
 
-fn eighths(at: usize, n: u8, size: usize) f64 {
-    return @as(f64, @floatFromInt(at)) + @as(f64, @floatFromInt(n * size)) / 8;
+/// Write `at + n * size / 8` exactly, avoiding float-to-decimal formatting.
+fn writeEighths(w: *std.Io.Writer, at: usize, n: u8, size: usize) !void {
+    const scaled = at * 8 + @as(usize, n) * size;
+    try w.print("{d}", .{scaled / 8});
+    const fraction = scaled % 8;
+    if (fraction != 0) try w.writeAll(switch (fraction) {
+        1 => ".125",
+        2 => ".25",
+        3 => ".375",
+        4 => ".5",
+        5 => ".625",
+        6 => ".75",
+        7 => ".875",
+        else => unreachable,
+    });
 }
 
 // ---------------------------------------------------------------- a line, laid out
@@ -1293,7 +1326,22 @@ test "keyframe offsets keep ordered events distinct at four decimals" {
     var offsets: KeyframeOffsets = .{};
     const first = offsets.next(15_300, 1_086_800);
     const second = offsets.next(15_301, 1_086_800);
-    try testing.expectEqual(first + 0.0001, second);
+    try testing.expectEqual(first + 1, second);
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writePercent(&output.writer, first);
+    try testing.expectEqualStrings("1.4078", output.written());
+}
+
+test "eighth-cell dimensions are written exactly without floats" {
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writeEighths(&output.writer, 90, 1, cw);
+    try output.writer.writeAll(",");
+    try writeEighths(&output.writer, 0, 4, cw);
+    try output.writer.writeAll(",");
+    try writeEighths(&output.writer, 0, 8, lh);
+    try testing.expectEqualStrings("91.125,4.5,18", output.written());
 }
 
 test "cast record gaps match converse grouping" {
