@@ -1,6 +1,11 @@
 //! Pure JSON-RPC envelope parsing and validation.
 const std = @import("std");
 
+/// Look up a JSON object member, returning null for non-objects or absent keys.
+pub fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
+    return if (v == .object) v.object.get(key) else null;
+}
+
 /// Parse and validate a JSON-RPC 2.0 request or response envelope.
 ///
 /// This module intentionally has no transport or service dependencies so it can

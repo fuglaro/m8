@@ -51,11 +51,7 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
     }
     // The ledger's own, in this api's words, passed through untranslated.
     const params = try api.parameterObject(arena, target.params);
-    var param_it = params.object.iterator();
-    while (param_it.next()) |p| {
-        try s.objectField(p.key_ptr.*);
-        try s.write(p.value_ptr.*);
-    }
+    _ = try api.writeObjectFields(&s, params.object, null);
 
     if (target.tools.len > 0) {
         try s.objectField("tools");
@@ -77,19 +73,13 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
 /// Every 🧭, joined and hoisted to the front. The api takes one system message
 /// and takes it first; a ledger may hold several, anywhere.
 fn writeSystem(arena: Allocator, s: *std.json.Stringify, records: []const doc.Record) !void {
-    var text: std.ArrayList(u8) = .empty;
-    for (records) |r| {
-        if (r.sigil != .system) continue;
-        const c = r.content orelse continue;
-        if (text.items.len > 0) try text.append(arena, '\n');
-        try text.appendSlice(arena, c);
-    }
-    if (text.items.len == 0) return;
+    const text = try api.systemText(arena, records);
+    if (text.len == 0) return;
     try s.beginObject();
     try s.objectField("role");
     try s.write("system");
     try s.objectField("content");
-    try s.write(text.items);
+    try s.write(text);
     try s.endObject();
 }
 

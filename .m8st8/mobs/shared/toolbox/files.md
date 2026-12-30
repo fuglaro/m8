@@ -26,6 +26,7 @@
 
 * :toolbox::glob
   > > Find files
+  >
   > :shield:workbench
   > :shield:secure contain-reads no-writes
   > `m8` `call` `m8` `munge` `{{pages}}` `scan` `{{pattern|--glob}}`

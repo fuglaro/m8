@@ -31,6 +31,7 @@ const modelform = @import("m8/model.zig");
 const ledger = @import("ledger.zig");
 const toolbox = @import("toolbox.zig");
 const link = @import("link.zig");
+const json_object = @import("json_object.zig");
 
 pub const Error = error{UnknownCodec};
 
@@ -165,6 +166,30 @@ pub const Call = struct {
 
 /// Assemble model parameters into their request object. Paths may share
 /// object prefixes; disjoint objects merge, while incompatible collisions fail.
+pub fn writeObjectFields(s: *std.json.Stringify, object: std.json.ObjectMap, presence_key: ?[]const u8) !bool {
+    var present = false;
+    var fields = object.iterator();
+    while (fields.next()) |field| {
+        if (presence_key) |key| {
+            if (std.mem.eql(u8, field.key_ptr.*, key)) present = true;
+        }
+        try s.objectField(field.key_ptr.*);
+        try s.write(field.value_ptr.*);
+    }
+    return present;
+}
+
+pub fn systemText(arena: Allocator, records: []const doc.Record) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (records) |record| {
+        if (record.sigil != .system) continue;
+        const content = record.content orelse continue;
+        if (text.items.len > 0) try text.append(arena, '\n');
+        try text.appendSlice(arena, content);
+    }
+    return text.items;
+}
+
 pub fn parameterObject(arena: Allocator, params: []const modelform.Param) !std.json.Value {
     var root: std.json.ObjectMap = .empty;
     for (params) |p| {
@@ -180,7 +205,7 @@ fn insertParameter(arena: Allocator, object: *std.json.ObjectMap, path: []const 
     if (path.len == 1) {
         if (object.get(path[0])) |old| {
             if (old == .object and value == .object) {
-                try object.put(arena, path[0], .{ .object = try mergeParameterObjects(arena, old.object, value.object) });
+                try object.put(arena, path[0], .{ .object = try json_object.merge(arena, old.object, value.object, .reject, null) });
                 return;
             }
             return error.ParameterCollision;
@@ -195,19 +220,6 @@ fn insertParameter(arena: Allocator, object: *std.json.ObjectMap, path: []const 
     }
     try insertParameter(arena, &nested, path[1..], value);
     try object.put(arena, path[0], .{ .object = nested });
-}
-
-fn mergeParameterObjects(arena: Allocator, left: std.json.ObjectMap, right: std.json.ObjectMap) anyerror!std.json.ObjectMap {
-    var merged = left;
-    var it = right.iterator();
-    while (it.next()) |entry| {
-        if (merged.get(entry.key_ptr.*)) |old| {
-            if (old == .object and entry.value_ptr.* == .object) {
-                try merged.put(arena, entry.key_ptr.*, .{ .object = try mergeParameterObjects(arena, old.object, entry.value_ptr.object) });
-            } else return error.ParameterCollision;
-        } else try merged.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-    }
-    return merged;
 }
 
 /// Machine diagnostic carrying the failure bit across the provider pipeline.

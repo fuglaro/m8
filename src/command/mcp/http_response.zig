@@ -144,9 +144,7 @@ pub const Reply = struct {
     }
 };
 
-fn get(value: std.json.Value, key: []const u8) ?std.json.Value {
-    return if (value == .object) value.object.get(key) else null;
-}
+const get = rpc_envelope.get;
 pub fn validSession(value: []const u8) bool {
     if (value.len == 0) return false;
     for (value) |byte| if (byte < 0x21 or byte > 0x7e) return false;

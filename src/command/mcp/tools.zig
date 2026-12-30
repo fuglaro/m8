@@ -3,14 +3,11 @@ const std = @import("std");
 const doc = @import("../../m8/doc.zig");
 const toolbox = @import("../../toolbox.zig");
 const argline = @import("../call/argline.zig");
+const rpc_envelope = @import("envelope.zig");
+const field = rpc_envelope.get;
 
 pub const Invoke = *const fn (context: *anyopaque, method: []const u8, params: std.json.Value) anyerror!std.json.Value;
 pub const Client = struct { context: *anyopaque, invoke: Invoke };
-
-fn field(v: std.json.Value, key: []const u8) ?std.json.Value {
-    if (v != .object) return null;
-    return v.object.get(key);
-}
 
 /// Fetch all pages and return the tools array. Cursor repetition is rejected
 /// rather than turning a broken server into an infinite CLI invocation.

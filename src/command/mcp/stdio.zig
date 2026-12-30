@@ -4,6 +4,8 @@ const api = @import("../../api.zig");
 const broker = @import("broker.zig");
 const service = @import("../service.zig");
 const process = @import("../service/process.zig");
+const rpc_envelope = @import("envelope.zig");
+const get = rpc_envelope.get;
 
 const frame_limit = 64 * 1024 * 1024;
 const aggregate_limit = 256 * 1024 * 1024;
@@ -62,9 +64,6 @@ fn writePipe(io: std.Io, fd: c_int, bytes: []const u8) !void {
 fn json(a: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value, .{});
 }
-fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
-    return if (v == .object) v.object.get(key) else null;
-}
 fn equal(a: std.mem.Allocator, lhs: std.json.Value, rhs: std.json.Value) bool {
     const x = json(a, lhs) catch return false;
     const y = json(a, rhs) catch return false;
@@ -110,7 +109,7 @@ fn routeClientLine(ctx: api.Ctx, c: *Client, line: []const u8, next_id: *i64, up
         const cancelled = if (get(envelope, "params")) |p| get(p, "requestId") else null;
         if (c.pending) |pending| {
             if (cancelled != null and equal(ctxv.arena, cancelled.?, pending.original_id)) {
-                const cancel = try std.fmt.allocPrint(ctxv.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{pending.wrapped_id});
+                const cancel = try broker.cancelled(ctxv.arena, pending.wrapped_id);
                 try queueControl(std.heap.page_allocator, upstream_queue, cancel);
                 c.pending = null;
                 return true;
@@ -138,9 +137,7 @@ fn routeClientLine(ctx: api.Ctx, c: *Client, line: []const u8, next_id: *i64, up
     }
     const wrapped_id = next_id.*;
     next_id.* +%= 1;
-    var rewritten = envelope.object;
-    try rewritten.put(ctxv.arena, "id", .{ .integer = wrapped_id });
-    const bytes = try json(ctxv.arena, .{ .object = rewritten });
+    const bytes = try broker.forwarded(ctxv.arena, envelope, wrapped_id);
     try queueBytes(std.heap.page_allocator, upstream_queue, bytes);
     c.pending = .{ .original_id = req_id.?, .wrapped_id = wrapped_id };
     return false;

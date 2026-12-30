@@ -174,6 +174,38 @@ const BatchControl = struct {
     }
 };
 
+fn recordToolAnswers(
+    arena: Allocator,
+    answers: []const doc.Record,
+    id: []const u8,
+    how: Went,
+    streaming: bool,
+    live_remaining: *usize,
+    control: *BatchControl,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+) !void {
+    control.observe(answers, id, how);
+    var after_control = false;
+    for (answers) |record| {
+        if (brainControl(record)) |requested| {
+            control.requested = requested;
+            after_control = true;
+            continue;
+        }
+        if (after_control and record.sigil != .ok and record.sigil != .failed)
+            try control.handoff.append(arena, record);
+        if (streaming and policy.fromTool(record.sigil) and live_remaining.* > 0) {
+            live_remaining.* -= 1;
+            try shown.traceRecord(arena, record);
+        } else try show(arena, out, mode, shown, record);
+        try appendTurnRecord(arena, records, turn, record);
+    }
+}
+
 /// One independent tool execution. Its arena owns everything returned by
 /// `answer` until the coordinator has copied the records into the ledger.
 const ParallelTool = struct {
@@ -260,6 +292,22 @@ fn copyRecords(arena: Allocator, source: []const doc.Record) ![]const doc.Record
     return records;
 }
 
+fn dispatchParallelTools(
+    workers: []ParallelTool,
+    threads: []?std.Thread,
+    next: *usize,
+    remaining: *usize,
+    thread_limit: usize,
+    stop_on_interrupt: bool,
+) void {
+    while (next.* < workers.len and remaining.* < thread_limit and
+        (!stop_on_interrupt or !interrupted.load(.monotonic))) : (next.* += 1)
+    {
+        startParallelTool(&workers[next.*], &threads[next.*]);
+        remaining.* += 1;
+    }
+}
+
 fn startParallelTool(worker: *ParallelTool, thread: *?std.Thread) void {
     worker.arena = .init(std.heap.page_allocator);
     worker.consumed = false;
@@ -269,6 +317,49 @@ fn startParallelTool(worker: *ParallelTool, thread: *?std.Thread) void {
         thread.* = std.Thread.spawn(.{}, ParallelTool.run, .{worker}) catch null;
         if (thread.* == null) worker.run();
     }
+}
+
+fn appendTurnRecord(
+    arena: Allocator,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+    record: doc.Record,
+) !void {
+    try records.append(arena, record);
+    try turn.append(arena, record);
+}
+
+fn closeCall(
+    arena: Allocator,
+    id: []const u8,
+    reason: []const u8,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+) !void {
+    const closed = (try failure(arena, id, "{s}", .{reason}))[0];
+    try show(arena, out, mode, shown, closed);
+    try appendTurnRecord(arena, records, turn, closed);
+}
+
+fn revealUnshownCalls(
+    arena: Allocator,
+    call_records: []const doc.Record,
+    call_shown: []bool,
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+) !bool {
+    var revealed = false;
+    for (call_records, 0..) |record, n| if (!call_shown[n]) {
+        try show(arena, out, mode, shown, record);
+        call_shown[n] = true;
+        revealed = true;
+    };
+    if (revealed) try shown.separate(out);
+    return revealed;
 }
 
 fn closeUnstarted(
@@ -288,15 +379,12 @@ fn closeUnstarted(
     control.succeeded = false;
     while (next.* < calls.len) : (next.* += 1) {
         const n = next.*;
-        const closed = (try failure(arena, calls[n].id, "{s}", .{stopped}))[0];
         if (!call_shown[n]) {
             try show(arena, out, mode, shown, call_records[n]);
             call_shown[n] = true;
         }
-        try show(arena, out, mode, shown, closed);
+        try closeCall(arena, calls[n].id, stopped, records, turn, out, mode, shown);
         try out.flush();
-        try records.append(arena, closed);
-        try turn.append(arena, closed);
         try progress.keep(arena, turn.items);
     }
 }
@@ -354,33 +442,14 @@ fn parallelBatch(
         const asked = try called(arena, c);
         call_records[n] = asked;
         try status.call(arena, c);
-        try records.append(arena, asked);
-        try turn.append(arena, asked);
-        var asides: [2]doc.Record = undefined;
-        var aside_count: usize = 0;
-        if (c.aside_value.len > 0) {
-            asides[aside_count] = .{ .sigil = .thought, .value = c.aside_value, .content = c.aside_content };
-            aside_count += 1;
-        }
-        if (c.metadata.len > 0) {
-            asides[aside_count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, c.metadata) };
-            aside_count += 1;
-        }
-        if (aside_count > 0) {
-            const aside_records = asides[0..aside_count];
-            const kept = try keptAsides(arena, ctx.io, dirs, opts.keep, out, mode, shown, aside_records);
-            try records.appendSlice(arena, aside_records);
-            try turn.appendSlice(arena, kept);
-        }
+        try appendTurnRecord(arena, records, turn, asked);
+        try appendCallAsides(arena, ctx.io, dirs, opts.keep, out, mode, shown, c, records, turn);
     }
     // The entire batch is durable before any member starts. A stop while
     // dispatching can therefore close every member that never started.
     try progress.keep(arena, turn.items);
     var next_to_dispatch: usize = 0;
-    while (next_to_dispatch < calls.len and remaining < thread_limit and !interrupted.load(.monotonic)) : (next_to_dispatch += 1) {
-        startParallelTool(&workers[next_to_dispatch], &threads[next_to_dispatch]);
-        remaining += 1;
-    }
+    dispatchParallelTools(workers, threads, &next_to_dispatch, &remaining, thread_limit, true);
     if (interrupted.load(.monotonic))
         try closeUnstarted(arena, calls, call_records, call_shown, &next_to_dispatch, records, turn, progress, &control_state, out, mode, shown);
 
@@ -421,23 +490,7 @@ fn parallelBatch(
                     try show(arena, out, mode, shown, call_records[n]);
                     call_shown[n] = true;
                 }
-                control_state.observe(answers, c.id, workers[n].how);
-                var after_control = false;
-                for (answers) |record| {
-                    if (brainControl(record)) |control| {
-                        control_state.requested = control;
-                        after_control = true;
-                        continue;
-                    }
-                    if (after_control and record.sigil != .ok and record.sigil != .failed)
-                        try control_state.handoff.append(arena, record);
-                    if (policy.fromTool(record.sigil) and live_remaining > 0) {
-                        live_remaining -= 1;
-                        try shown.traceRecord(arena, record);
-                    } else try show(arena, out, mode, shown, record);
-                    try records.append(arena, record);
-                    try turn.append(arena, record);
-                }
+                try recordToolAnswers(arena, answers, c.id, workers[n].how, true, &live_remaining, &control_state, records, turn, out, mode, shown);
                 try out.flush();
                 last_output = std.Io.Timestamp.now(ctx.io, .awake);
                 if (workers[n].how != .settled) stop_for_question = true;
@@ -452,11 +505,9 @@ fn parallelBatch(
         if (!stop_for_question and interrupted.load(.monotonic) and next_to_dispatch < calls.len)
             try closeUnstarted(arena, calls, call_records, call_shown, &next_to_dispatch, records, turn, progress, &control_state, out, mode, shown);
         if (!stop_for_question and !interrupted.load(.monotonic)) {
-            while (next_to_dispatch < calls.len and remaining < thread_limit) : (next_to_dispatch += 1) {
-                startParallelTool(&workers[next_to_dispatch], &threads[next_to_dispatch]);
-                remaining += 1;
-                made_progress = true;
-            }
+            const before_dispatch = remaining;
+            dispatchParallelTools(workers, threads, &next_to_dispatch, &remaining, thread_limit, false);
+            made_progress = made_progress or remaining != before_dispatch;
         }
         if (remaining == 0) break;
         if (active_stream) |*stream| {
@@ -492,13 +543,7 @@ fn parallelBatch(
             const deadline = last_output.addDuration(.fromSeconds(@intCast(quiet_seconds)));
             const now = std.Io.Timestamp.now(ctx.io, .awake);
             if (std.Io.Timestamp.compare(now, .gte, deadline)) {
-                var revealed = false;
-                for (call_records, 0..) |r, n| if (!call_shown[n]) {
-                    try show(arena, out, mode, shown, r);
-                    call_shown[n] = true;
-                    revealed = true;
-                };
-                if (revealed) try shown.separate(out);
+                _ = try revealUnshownCalls(arena, call_records, call_shown, out, mode, shown);
                 try out.flush();
                 disclosed = true;
                 last_output = now;
@@ -507,13 +552,7 @@ fn parallelBatch(
         }
         if (!made_progress) ctx.io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
     }
-    var final_reveal = false;
-    for (call_records, 0..) |record, n| if (!call_shown[n]) {
-        try show(arena, out, mode, shown, record);
-        call_shown[n] = true;
-        final_reveal = true;
-    };
-    if (final_reveal) try shown.separate(out);
+    _ = try revealUnshownCalls(arena, call_records, call_shown, out, mode, shown);
     try out.flush();
     if (first_failure) |e| return e;
     return .{ .control = control_state, .stop_for_question = stop_for_question };
@@ -545,6 +584,26 @@ fn contextNotifications(arena: Allocator, records: []const doc.Record, input_tok
         if (!present) try notifications.append(arena, .{ .sigil = .user, .value = text });
     }
     return notifications.items;
+}
+
+fn continueAtControl(
+    arena: Allocator,
+    ctx: Ctx,
+    opts: Options,
+    dirs: config.Dirs,
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+    progress: *Progress,
+    turn: []const doc.Record,
+    state: BatchControl,
+) !?Continuation {
+    const control = state.requested orelse return null;
+    try progress.keep(arena, turn);
+    if (!state.succeeded) return null;
+    const base = try controlBase(arena, ctx, dirs, control);
+    try emitStreamBoundary(arena, opts, out, mode, shown, control, base, state.handoff.items);
+    return try restartAtControl(arena, ctx, opts, base, state.handoff.items, shown.last);
 }
 
 fn controlBase(arena: Allocator, ctx: Ctx, dirs: config.Dirs, start: address.Start) ![]const u8 {
@@ -651,9 +710,10 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     // belongs to the mob rather than to a call, which is what lets a tool
     // write a file and answer with a path the next call can open.
     const owner = if (config.mobName(opts.owner) != null) opts.owner else expanded.origin;
-    const mob_dir = (try config.mobHome(arena, io, dirs, owner)) orelse "";
-    const mob_st8_dir = (try config.mobSt8Dir(arena, io, dirs, owner)) orelse "";
-    const scratch = (try config.mobTmp(arena, io, dirs, owner)) orelse "";
+    const mob_paths = try config.mobPaths(arena, io, dirs, owner);
+    const mob_dir = if (mob_paths) |paths| paths.home else "";
+    const mob_st8_dir = if (mob_paths) |paths| paths.config_root else "";
+    const scratch = if (mob_paths) |paths| try config.mobHomeTmp(arena, io, paths.home) else "";
 
     var records: std.ArrayList(doc.Record) = .empty;
     const input = ledger.withInheritedInitDiagnosed(arena, io, full_dirs, expanded, &diagnostic) catch |err|
@@ -664,8 +724,9 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
     if (def.model.len == 0) return agent.Error.NoModel;
     if (def.provider.len == 0) return agent.Error.NoProvider;
 
+    const core_dirs = try config.coreDirs(arena, io, ctx.env);
     var provider_diagnostic: config.ProviderDiagnostic = .{};
-    const providers = config.providers(arena, io, ctx.env, &provider_diagnostic) catch |err| {
+    const providers = config.providersIn(arena, io, core_dirs, &provider_diagnostic) catch |err| {
         if (provider_diagnostic.message.len == 0) return err;
         try ctx.err.print("m8: {s}\n", .{provider_diagnostic.message});
         return error.Said;
@@ -674,11 +735,9 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
 
     // The commands are found once, before anything is said, so a provider
     // that is not there fails before a turn is half made.
-    const stages = try provider.stages(arena, io, ctx.self, try config.coreDirs(arena, io, ctx.env), p);
+    const stages = try provider.stages(arena, io, ctx.self, core_dirs, p);
     var provider_env: std.ArrayList(api.EnvVar) = .empty;
-    if (scratch.len > 0) try provider_env.append(arena, .{ .key = "TMPDIR", .value = scratch });
-    if (mob_dir.len > 0) try provider_env.append(arena, .{ .key = "M8_MOB_DIR", .value = mob_dir });
-    if (mob_st8_dir.len > 0) try provider_env.append(arena, .{ .key = "M8_MOB_ST8_DIR", .value = mob_st8_dir });
+    try appendMobEnvironment(arena, &provider_env, scratch, mob_dir, mob_st8_dir);
     const environ = try api.childEnvironment(arena, ctx, provider_env.items);
     try provider.addEnvironment(arena, p, environ);
 
@@ -737,10 +796,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             } else false;
             if (cut or interrupted.load(.monotonic)) {
                 owed_state.succeeded = false;
-                const closed = (try failure(arena, ledger.callId(asked.value), "{s}", .{if (cut) died else stopped}))[0];
-                try show(arena, out, mode, &shown, closed);
-                try records.append(arena, closed);
-                try turn.append(arena, closed);
+                try closeCall(arena, ledger.callId(asked.value), if (cut) died else stopped, &records, &turn, out, mode, &shown);
                 try progress.keep(arena, turn.items);
                 continue;
             }
@@ -756,33 +812,14 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             var how: Went = .settled;
             var live: LiveTool = .{ .arena = arena, .out = out, .mode = mode, .shown = &shown };
             const streaming = owed.len == 1;
-            const answers = try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, said, &how, if (streaming) &live else null);
-            owed_state.observe(answers, c.id, how);
+            const answers = try answerWithCapture(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, said, &how, if (streaming) &live else null, null);
             var live_remaining = live.displayed;
-            var after_control = false;
-            for (answers) |record| {
-                if (brainControl(record)) |control| {
-                    owed_state.requested = control;
-                    after_control = true;
-                    continue;
-                }
-                if (after_control and record.sigil != .ok and record.sigil != .failed)
-                    try owed_state.handoff.append(arena, record);
-                if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
-                    live_remaining -= 1;
-                    try shown.traceRecord(arena, record);
-                } else try show(arena, out, mode, &shown, record);
-                try records.append(arena, record);
-                try turn.append(arena, record);
-            }
+            try recordToolAnswers(arena, answers, c.id, how, streaming, &live_remaining, &owed_state, &records, &turn, out, mode, &shown);
             // The person said no. Calls made together lean on each other, so
             // none of the rest is run: each is closed saying why, and it is
             // the person rather than the model who is waited on next.
             if (how == .refused) for (owed[n + 1 ..]) |later| {
-                const closed = (try failure(arena, ledger.callId(later.value), "{s}", .{dropped}))[0];
-                try show(arena, out, mode, &shown, closed);
-                try records.append(arena, closed);
-                try turn.append(arena, closed);
+                try closeCall(arena, ledger.callId(later.value), dropped, &records, &turn, out, mode, &shown);
             };
             try out.flush();
             try progress.keep(arena, turn.items);
@@ -791,15 +828,8 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
                 break;
             }
         }
-        if (owed_state.requested) |control| {
-            if (owed_state.succeeded) {
-                try progress.keep(arena, turn.items);
-                const base = try controlBase(arena, ctx, dirs, control);
-                try emitStreamBoundary(arena, opts, out, mode, &shown, control, base, owed_state.handoff.items);
-                return .{ .restart = try restartAtControl(arena, ctx, opts, base, owed_state.handoff.items, shown.last) };
-            }
-            try progress.keep(arena, turn.items);
-        }
+        if (try continueAtControl(arena, ctx, opts, dirs, out, mode, &shown, &progress, turn.items, owed_state)) |next|
+            return .{ .restart = next };
         if (owed_stop_for_question) break :talking;
 
         // No cap. A model that keeps calling tools is doing what it was given
@@ -857,8 +887,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             if (no_response and !wasInterrupted()) {
                 const record: doc.Record = .{ .sigil = .bot, .value = "(no response)" };
                 try show(arena, out, mode, &shown, record);
-                try records.append(arena, record);
-                try turn.append(arena, record);
+                try appendTurnRecord(arena, &records, &turn, record);
             }
             try progress.keep(arena, turn.items);
             if (answered.aside.len > 0) {
@@ -901,32 +930,13 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
                     try show(arena, out, mode, &shown, asked);
                     try out.flush();
                     try status.call(arena, c);
-                    try records.append(arena, asked);
-                    try turn.append(arena, asked);
-                    var asides: [2]doc.Record = undefined;
-                    var aside_count: usize = 0;
-                    if (c.aside_value.len > 0) {
-                        asides[aside_count] = .{ .sigil = .thought, .value = c.aside_value, .content = c.aside_content };
-                        aside_count += 1;
-                    }
-                    if (c.metadata.len > 0) {
-                        asides[aside_count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, c.metadata) };
-                        aside_count += 1;
-                    }
-                    if (aside_count > 0) {
-                        const aside_records = asides[0..aside_count];
-                        const kept = try keptAsides(arena, io, dirs, opts.keep, out, mode, &shown, aside_records);
-                        try records.appendSlice(arena, aside_records);
-                        try turn.appendSlice(arena, kept);
-                    }
+                    try appendTurnRecord(arena, &records, &turn, asked);
+                    try appendCallAsides(arena, io, dirs, opts.keep, out, mode, &shown, c, &records, &turn);
 
                     // Made, and never started.
                     if (interrupted.load(.monotonic)) {
                         control_state.succeeded = false;
-                        const closed = (try failure(arena, c.id, "{s}", .{stopped}))[0];
-                        try show(arena, out, mode, &shown, closed);
-                        try records.append(arena, closed);
-                        try turn.append(arena, closed);
+                        try closeCall(arena, c.id, stopped, &records, &turn, out, mode, &shown);
                         try progress.keep(arena, turn.items);
                         continue;
                     }
@@ -937,34 +947,17 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
                     var how: Went = .settled;
                     var live: LiveTool = .{ .arena = arena, .out = out, .mode = mode, .shown = &shown };
                     const streaming = calls.len == 1;
-                    const answers = try answer(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, &.{}, &how, if (streaming) &live else null);
+                    const answers = try answerWithCapture(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, c, &.{}, &how, if (streaming) &live else null, null);
                     // A question stops the run, so the calls behind it are written
                     // down first. They are owed, and whoever picks this up with the
                     // person's answer runs them once the one that asked is through.
                     if (how == .asked) for (calls[n + 1 ..]) |later| {
                         const waits = try called(arena, later);
                         try show(arena, out, mode, &shown, waits);
-                        try records.append(arena, waits);
-                        try turn.append(arena, waits);
+                        try appendTurnRecord(arena, &records, &turn, waits);
                     };
-                    control_state.observe(answers, c.id, how);
                     var live_remaining = live.displayed;
-                    var after_control = false;
-                    for (answers) |record| {
-                        if (brainControl(record)) |control| {
-                            control_state.requested = control;
-                            after_control = true;
-                            continue;
-                        }
-                        if (after_control and record.sigil != .ok and record.sigil != .failed)
-                            try control_state.handoff.append(arena, record);
-                        if (streaming and policy.fromTool(record.sigil) and live_remaining > 0) {
-                            live_remaining -= 1;
-                            try shown.traceRecord(arena, record);
-                        } else try show(arena, out, mode, &shown, record);
-                        try records.append(arena, record);
-                        try turn.append(arena, record);
-                    }
+                    try recordToolAnswers(arena, answers, c.id, how, streaming, &live_remaining, &control_state, &records, &turn, out, mode, &shown);
                     try out.flush();
                     try progress.keep(arena, turn.items);
                     if (how != .settled) {
@@ -976,20 +969,12 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             // Controls take effect only after every member of the provider's
             // tool batch returned a successful verdict. Until then they are
             // transient and the ordinary history remains authoritative.
-            if (control_state.requested) |control| {
-                if (control_state.succeeded) {
-                    try progress.keep(arena, turn.items);
-                    const base = try controlBase(arena, ctx, dirs, control);
-                    try emitStreamBoundary(arena, opts, out, mode, &shown, control, base, control_state.handoff.items);
-                    return .{ .restart = try restartAtControl(arena, ctx, opts, base, control_state.handoff.items, shown.last) };
-                }
-                try progress.keep(arena, turn.items);
-            }
+            if (try continueAtControl(arena, ctx, opts, dirs, out, mode, &shown, &progress, turn.items, control_state)) |next|
+                return .{ .restart = next };
             if (stop_for_question) break :talking;
             for (try contextNotifications(arena, records.items, answered.input_tokens)) |notification| {
                 try show(arena, out, mode, &shown, notification);
-                try records.append(arena, notification);
-                try turn.append(arena, notification);
+                try appendTurnRecord(arena, &records, &turn, notification);
                 try out.flush();
                 try progress.keep(arena, turn.items);
             }
@@ -1082,6 +1067,18 @@ fn asks(who: []const u8) bool {
     if (!std.mem.startsWith(u8, who, api.asks_shield) or who.len == api.asks_shield.len) return false;
     for (who) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
     return true;
+}
+
+fn appendMobEnvironment(
+    arena: Allocator,
+    vars: *std.ArrayList(api.EnvVar),
+    scratch: []const u8,
+    mob_dir: []const u8,
+    mob_st8_dir: []const u8,
+) !void {
+    if (scratch.len > 0) try vars.append(arena, .{ .key = "TMPDIR", .value = scratch });
+    if (mob_dir.len > 0) try vars.append(arena, .{ .key = "M8_MOB_DIR", .value = mob_dir });
+    if (mob_st8_dir.len > 0) try vars.append(arena, .{ .key = "M8_MOB_ST8_DIR", .value = mob_st8_dir });
 }
 
 fn mergeEnv(arena: Allocator, vars: *std.ArrayList(api.EnvVar)) !void {
@@ -1195,9 +1192,7 @@ fn answerWithCapture(
     var env: std.ArrayList(api.EnvVar) = .empty;
     // The mob's scratch and identity. Scratch is made by m8, so a tool
     // neither creates one nor finds a trailing slash on it.
-    if (scratch.len > 0) try env.append(arena, .{ .key = "TMPDIR", .value = scratch });
-    if (mob_dir.len > 0) try env.append(arena, .{ .key = "M8_MOB_DIR", .value = mob_dir });
-    if (mob_st8_dir.len > 0) try env.append(arena, .{ .key = "M8_MOB_ST8_DIR", .value = mob_st8_dir });
+    try appendMobEnvironment(arena, &env, scratch, mob_dir, mob_st8_dir);
     // What the tool's own definition adds, which is neither the machine's nor
     // the call's and so is written down once rather than supplied every time.
     if (tool.env_vars.len > 0) {
@@ -1326,6 +1321,7 @@ fn toolAnswer(
 ) ![]const doc.Record {
     var kept: std.ArrayList(doc.Record) = .empty;
     var disallowed: ?sigil.Sigil = null;
+    var has_verdict = false;
     var after_control = false;
     for (records) |r| {
         if (brainControl(r) != null) after_control = true;
@@ -1333,6 +1329,7 @@ fn toolAnswer(
         // into ordinary history without having first opened a control boundary.
         if (policy.fromTool(r.sigil) or (after_control and r.sigil == .user)) {
             try kept.append(arena, r);
+            if ((r.sigil == .ok or r.sigil == .failed) and std.mem.eql(u8, r.value, id)) has_verdict = true;
         } else if (disallowed == null) {
             disallowed = r.sigil;
         }
@@ -1340,7 +1337,7 @@ fn toolAnswer(
 
     if (disallowed) |which| {
         try kept.append(arena, (try failure(arena, id, "a tool may not hand back {s}", .{which.word()}))[0]);
-    } else if (!hasVerdict(kept.items, id)) {
+    } else if (!has_verdict) {
         const verdict = if (was_interrupted and complaint.len > 0)
             (try failure(arena, id, "Interrupted while it was running: {s}", .{complaint}))[0]
         else if (was_interrupted)
@@ -1386,11 +1383,15 @@ const Shown = struct {
     trace_written: bool = false,
     trace_last: ?sigil.Sigil = null,
 
+    fn beginState(written: *bool, last: *?sigil.Sigil, out: *std.Io.Writer, s: sigil.Sigil) !void {
+        if (written.* and !touches(last.*, s)) try out.writeByte('\n');
+        written.* = true;
+        last.* = s;
+    }
+
     fn traceBegin(self: *Shown, s: sigil.Sigil) !?*std.Io.Writer {
         const out = self.trace orelse return null;
-        if (self.trace_written and !touches(self.trace_last, s)) try out.writeByte('\n');
-        self.trace_written = true;
-        self.trace_last = s;
+        try beginState(&self.trace_written, &self.trace_last, out, s);
         return out;
     }
 
@@ -1416,9 +1417,7 @@ const Shown = struct {
     }
 
     fn begin(self: *Shown, out: *std.Io.Writer, s: sigil.Sigil) !void {
-        if (self.written and !touches(self.last, s)) try out.writeByte('\n');
-        self.written = true;
-        self.last = s;
+        try beginState(&self.written, &self.last, out, s);
     }
 
     /// A reply's 💭 run together and so do its 🤖, and a call runs into its
@@ -1455,6 +1454,36 @@ fn snippedRecords(
     const reference = try arena.alloc(doc.Record, 1);
     reference[0] = .{ .sigil = .agent, .value = name };
     return reference;
+}
+
+/// Keep and show optional thought records attached to a tool call.
+fn appendCallAsides(
+    arena: Allocator,
+    io: std.Io,
+    dirs: config.Dirs,
+    keeper: ?Keeper,
+    out: *std.Io.Writer,
+    mode: doc.Mode,
+    shown: *Shown,
+    call: codec.Call,
+    records: *std.ArrayList(doc.Record),
+    turn: *std.ArrayList(doc.Record),
+) !void {
+    var asides: [2]doc.Record = undefined;
+    var count: usize = 0;
+    if (call.aside_value.len > 0) {
+        asides[count] = .{ .sigil = .thought, .value = call.aside_value, .content = call.aside_content };
+        count += 1;
+    }
+    if (call.metadata.len > 0) {
+        asides[count] = .{ .sigil = .thought, .value = session.call_metadata, .content = try codec.sealedCall(arena, call.metadata) };
+        count += 1;
+    }
+    if (count == 0) return;
+    const attached = asides[0..count];
+    const kept = try keptAsides(arena, io, dirs, keeper, out, mode, shown, attached);
+    try records.appendSlice(arena, attached);
+    try turn.appendSlice(arena, kept);
 }
 
 /// Preserve adjacent call asides for providers and traces, showing one snip

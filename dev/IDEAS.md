@@ -1,6 +1,9 @@
 # IDEAS
 
 * Feature list in README - "Here's what we have squeezed into the wee beastie".
+* zork provider which self downloads free games?
+* make .m8st8/mobs/shared/skills/spawn.md nice and discoverable via pre-existing agent-harnesses.
+* m8 signin? - or a demo agent with tools that walk you through with asks? - "what would you like to setup?" etc. e.g: https://github.com/vercel-labs/fx#quick-start
 
 ## TODO (Upcoming and WIP)
 

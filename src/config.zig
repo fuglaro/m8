@@ -12,6 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const highlight = @import("m8/highlight.zig");
 const build_options = @import("build_options");
+const json_object = @import("json_object.zig");
 
 /// The config directories m8 found, nearest first and `:` between, as a
 /// child is told them.
@@ -571,9 +572,18 @@ pub fn providers(
     env: *const std.process.Environ.Map,
     diagnostic: *ProviderDiagnostic,
 ) !std.json.ObjectMap {
+    return providersIn(arena, io, try coreDirs(arena, io, env), diagnostic);
+}
+
+pub fn providersIn(
+    arena: Allocator,
+    io: std.Io,
+    roots: []const []const u8,
+    diagnostic: *ProviderDiagnostic,
+) !std.json.ObjectMap {
     diagnostic.message = "";
     var selected: std.StringArrayHashMapUnmanaged(SelectedProvider) = .empty;
-    for (try coreDirs(arena, io, env)) |root| {
+    for (roots) |root| {
         const dir_path = try std.fs.path.join(arena, &.{ root, "providers" });
         var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -634,7 +644,7 @@ fn resolveProvider(
     }
     try active.append(arena, name);
     defer _ = active.pop();
-    var result: std.json.ObjectMap = .empty;
+    var base: std.json.ObjectMap = .empty;
     if (value.object.get("parent")) |parent_value| {
         if (parent_value != .string or parent_value.string.len == 0) {
             diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): invalid parent", .{ name, selected_entry.path });
@@ -644,54 +654,16 @@ fn resolveProvider(
             diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): missing parent {s}", .{ name, selected_entry.path, parent_value.string });
             return Error.MissingProviderParent;
         }
-        const base = try resolveProvider(arena, selected, resolved, active, diagnostic, parent_value.string);
-        if (base != .object) {
+        const parent = try resolveProvider(arena, selected, resolved, active, diagnostic, parent_value.string);
+        if (parent != .object) {
             diagnostic.message = try std.fmt.allocPrint(arena, "provider {s} ({s}): parent {s} is not an object", .{ name, selected_entry.path, parent_value.string });
             return Error.BadProviderParent;
         }
-        result = try copyProviderObject(arena, base.object);
+        base = parent.object;
     }
-    var fields = value.object.iterator();
-    while (fields.next()) |field| {
-        if (std.mem.eql(u8, field.key_ptr.*, "parent")) continue;
-        const old = result.get(field.key_ptr.*);
-        const child = field.value_ptr.*;
-        const merged: std.json.Value = if (old) |previous|
-            if (previous == .object and child == .object)
-                .{ .object = try mergeProviderObjects(arena, previous.object, child.object) }
-            else
-                child
-        else
-            child;
-        try result.put(arena, field.key_ptr.*, merged);
-    }
-    const resolved_value: std.json.Value = .{ .object = result };
+    const resolved_value: std.json.Value = .{ .object = try json_object.merge(arena, base, value.object, .override, "parent") };
     try resolved.put(arena, name, resolved_value);
     return resolved_value;
-}
-
-fn copyProviderObject(arena: Allocator, source: std.json.ObjectMap) !std.json.ObjectMap {
-    var result: std.json.ObjectMap = .empty;
-    var fields = source.iterator();
-    while (fields.next()) |field| try result.put(arena, field.key_ptr.*, field.value_ptr.*);
-    return result;
-}
-
-fn mergeProviderObjects(arena: Allocator, parent: std.json.ObjectMap, child: std.json.ObjectMap) !std.json.ObjectMap {
-    var result = try copyProviderObject(arena, parent);
-    var fields = child.iterator();
-    while (fields.next()) |field| {
-        const old = result.get(field.key_ptr.*);
-        const merged: std.json.Value = if (old) |previous|
-            if (previous == .object and field.value_ptr.* == .object)
-                .{ .object = try mergeProviderObjects(arena, previous.object, field.value_ptr.object) }
-            else
-                field.value_ptr.*
-        else
-            field.value_ptr.*;
-        try result.put(arena, field.key_ptr.*, merged);
-    }
-    return result;
 }
 
 pub const Error = error{

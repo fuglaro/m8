@@ -53,14 +53,70 @@ pub fn readLine(allocator: std.mem.Allocator, fd: c_int, buffer: *std.ArrayList(
     }
 }
 
+const Outcome = union(enum) {
+    result: std.json.Value,
+    rpc_error: struct { code: i64, message: []const u8 },
+    cancelled: i64,
+};
+
+fn writeReply(a: std.mem.Allocator, id: std.json.Value, outcome: Outcome) ![]const u8 {
+    var buf: std.Io.Writer.Allocating = .init(a);
+    var s: std.json.Stringify = .{ .writer = &buf.writer };
+    try s.beginObject();
+    try s.objectField("jsonrpc");
+    try s.write("2.0");
+    switch (outcome) {
+        .result => |value| {
+            try s.objectField("id");
+            try s.write(id);
+            try s.objectField("result");
+            try s.write(value);
+        },
+        .rpc_error => |failure| {
+            try s.objectField("id");
+            try s.write(id);
+            try s.objectField("error");
+            try s.beginObject();
+            try s.objectField("code");
+            try s.write(failure.code);
+            try s.objectField("message");
+            try s.write(failure.message);
+            try s.endObject();
+        },
+        .cancelled => |request_id| {
+            try s.objectField("method");
+            try s.write("notifications/cancelled");
+            try s.objectField("params");
+            try s.beginObject();
+            try s.objectField("requestId");
+            try s.write(request_id);
+            try s.endObject();
+        },
+    }
+    try s.endObject();
+    return buf.written();
+}
+
 /// Construct a JSON-RPC result independently of the transport.
 pub fn response(a: std.mem.Allocator, id: std.json.Value, result: std.json.Value) ![]const u8 {
-    return std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = result }, .{});
+    return writeReply(a, id, .{ .result = result });
 }
 
 /// Construct a JSON-RPC error independently of the transport.
 pub fn rpcError(a: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) ![]const u8 {
-    return std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } }, .{});
+    return writeReply(a, id, .{ .rpc_error = .{ .code = code, .message = message } });
+}
+
+/// Construct the cancellation notification relayed by both persistent transports.
+pub fn cancelled(a: std.mem.Allocator, request_id: i64) ![]const u8 {
+    return writeReply(a, .null, .{ .cancelled = request_id });
+}
+
+/// Rewrite a validated request's ID for its upstream exchange.
+pub fn forwarded(a: std.mem.Allocator, request: std.json.Value, id: i64) ![]const u8 {
+    var copy = request;
+    try copy.object.put(a, "id", .{ .integer = id });
+    return std.json.Stringify.valueAlloc(a, copy, .{});
 }
 
 /// The same local roots are advertised by both persistent transports.
@@ -160,6 +216,23 @@ test "shared result and error replies preserve local JSON-RPC IDs" {
         const reply = try validEnvelope(a, try response(a, id, .{ .object = .empty }));
         const failure = try validEnvelope(a, try rpcError(a, id, -32601, "method not found"));
         const expected = try std.json.Stringify.valueAlloc(a, id, .{});
+        try std.testing.expectEqualStrings(
+            try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{expected}),
+            try response(a, id, .{ .object = .empty }),
+        );
+        try std.testing.expectEqualStrings(
+            try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}", .{expected}),
+            try rpcError(a, id, -32601, "method not found"),
+        );
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":-19}}",
+            try cancelled(a, -19),
+        );
+        const forwarded_request = try validEnvelope(a, "{\"jsonrpc\":\"2.0\",\"id\":\"caller\",\"method\":\"tools/list\",\"params\":{\"cursor\":\"next\"}}");
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{\"cursor\":\"next\"}}",
+            try forwarded(a, forwarded_request, 12),
+        );
         for ([_]std.json.Value{ reply, failure }) |message| {
             try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, message.object.get("id").?, .{}));
         }

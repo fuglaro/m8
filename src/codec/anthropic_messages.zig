@@ -72,14 +72,8 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
     }
 
     // The ledger's own, in this api's words, passed through untranslated.
-    var asked_for_tokens = false;
     const params = try api.parameterObject(arena, target.params);
-    var param_it = params.object.iterator();
-    while (param_it.next()) |p| {
-        if (std.mem.eql(u8, p.key_ptr.*, "max_tokens")) asked_for_tokens = true;
-        try s.objectField(p.key_ptr.*);
-        try s.write(p.value_ptr.*);
-    }
+    const asked_for_tokens = try api.writeObjectFields(&s, params.object, "max_tokens");
     if (!asked_for_tokens) {
         try s.objectField("max_tokens");
         try s.write(default_max_tokens);
@@ -119,16 +113,10 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
 /// Every 🧭, joined into the field this api keeps them in. A ledger may hold
 /// several, anywhere; the api has one, and it is not a message.
 fn writeSystem(arena: Allocator, s: *std.json.Stringify, records: []const doc.Record) !void {
-    var text: std.ArrayList(u8) = .empty;
-    for (records) |r| {
-        if (r.sigil != .system) continue;
-        const c = r.content orelse continue;
-        if (text.items.len > 0) try text.append(arena, '\n');
-        try text.appendSlice(arena, c);
-    }
-    if (text.items.len == 0) return;
+    const text = try api.systemText(arena, records);
+    if (text.len == 0) return;
     try s.objectField("system");
-    try s.write(text.items);
+    try s.write(text);
 }
 
 /// Which of the two roles a record speaks as. A tool's answer is the person's

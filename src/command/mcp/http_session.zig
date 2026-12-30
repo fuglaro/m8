@@ -6,6 +6,8 @@ const process = @import("../service/process.zig");
 const http_request = @import("http_request.zig");
 const Config = http_request.Config;
 const broker = @import("broker.zig");
+const rpc_envelope = @import("envelope.zig");
+const get = rpc_envelope.get;
 const Io = std.Io;
 const frame_limit = 64 * 1024 * 1024;
 const aggregate_limit = 256 * 1024 * 1024;
@@ -91,9 +93,6 @@ const Phase = enum { initializing, barrier, ready, failed, stopping };
 fn now(io: std.Io) i96 {
     return std.Io.Clock.awake.now(io).nanoseconds;
 }
-fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
-    return if (v == .object) v.object.get(key) else null;
-}
 fn json(a: std.mem.Allocator, v: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, v, .{});
 }
@@ -133,7 +132,7 @@ const Owner = struct {
         const cl = &self.clients[i];
         if (cl.dispatched and !cl.done and self.phase == .ready) {
             if (cl.wrapped_id) |id| {
-                const payload = json(cl.arena.allocator(), .{ .jsonrpc = "2.0", .method = "notifications/cancelled", .params = .{ .requestId = id } }) catch {
+                const payload = broker.cancelled(cl.arena.allocator(), id) catch {
                     self.closeClient(i);
                     return;
                 };
@@ -244,15 +243,13 @@ const Owner = struct {
         } else if (std.mem.eql(u8, method.string, "ping")) {
             if (get(request, "id")) |id| try self.queueReply(i, try broker.response(a, id, .{ .object = .empty })) else self.closeClient(i);
         } else {
-            var forwarded = request;
-            if (get(request, "id")) |id| {
+            const payload = if (get(request, "id")) |id| blk: {
                 cl.original_id = id;
                 cl.wrapped_id = self.next_id;
                 self.next_id = std.math.add(i64, self.next_id, 1) catch return error.IdentityExhausted;
-                // The parsed map belongs to this client only.
-                try forwarded.object.put(a, "id", .{ .integer = cl.wrapped_id.? });
-            }
-            self.start(.call, i, try json(a, forwarded)) catch {
+                break :blk try broker.forwarded(a, request, cl.wrapped_id.?);
+            } else try json(a, request);
+            self.start(.call, i, payload) catch {
                 try self.failClient(i, "cannot start upstream exchange");
             };
         }

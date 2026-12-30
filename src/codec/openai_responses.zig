@@ -73,11 +73,7 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
         try s.write(true);
     }
     const params = try api.parameterObject(arena, target.params);
-    var param_it = params.object.iterator();
-    while (param_it.next()) |p| {
-        try s.objectField(p.key_ptr.*);
-        try s.write(p.value_ptr.*);
-    }
+    _ = try api.writeObjectFields(&s, params.object, null);
 
     try writeInstructions(arena, &s, records);
 
@@ -115,16 +111,10 @@ pub fn encode(arena: Allocator, ledger: []const doc.Record, target: api.Target) 
 /// Every 🧭, joined into the field this api keeps them in. A ledger may hold
 /// several, anywhere; the api has one, and it is not an item.
 fn writeInstructions(arena: Allocator, s: *std.json.Stringify, records: []const doc.Record) !void {
-    var text: std.ArrayList(u8) = .empty;
-    for (records) |r| {
-        if (r.sigil != .system) continue;
-        const c = r.content orelse continue;
-        if (text.items.len > 0) try text.append(arena, '\n');
-        try text.appendSlice(arena, c);
-    }
-    if (text.items.len == 0) return;
+    const text = try api.systemText(arena, records);
+    if (text.len == 0) return;
     try s.objectField("instructions");
-    try s.write(text.items);
+    try s.write(text);
 }
 
 /// Call metadata is the thought record immediately after the call it belongs to.

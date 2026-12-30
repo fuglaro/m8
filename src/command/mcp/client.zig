@@ -6,12 +6,27 @@ const params = @import("params.zig");
 const tools = @import("tools.zig");
 const process = @import("../service/process.zig");
 const service_exchange = @import("../service/exchange.zig");
+const rpc_envelope = @import("envelope.zig");
+const get = rpc_envelope.get;
 
 pub const Error = error{ InvalidArguments, InvalidResponse, ResponseIdMismatch, RpcFailure, CommandFailed, MissingStdin, MissingResult, InvalidToolResult };
 var next_id: u64 = 1;
 
 pub fn request(a: std.mem.Allocator, id: u64, method: []const u8, arguments: std.json.Value) ![]const u8 {
-    return std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .jsonrpc = "2.0", .id = id, .method = method, .params = arguments }, .{})});
+    var buf: std.Io.Writer.Allocating = .init(a);
+    var s: std.json.Stringify = .{ .writer = &buf.writer };
+    try s.beginObject();
+    try s.objectField("jsonrpc");
+    try s.write("2.0");
+    try s.objectField("id");
+    try s.write(id);
+    try s.objectField("method");
+    try s.write(method);
+    try s.objectField("params");
+    try s.write(arguments);
+    try s.endObject();
+    try buf.writer.writeByte('\n');
+    return buf.written();
 }
 
 const Response = union(enum) {
@@ -191,9 +206,6 @@ fn separator(args: []const []const u8, start: usize) ?usize {
 fn jsonOut(ctx: api.Ctx, value: std.json.Value) !void {
     try std.json.Stringify.value(value, .{}, ctx.out);
     try ctx.out.writeByte('\n');
-}
-fn get(v: std.json.Value, key: []const u8) ?std.json.Value {
-    return if (v == .object) v.object.get(key) else null;
 }
 
 const Invocation = struct { ctx: api.Ctx, argv: []const []const u8 };
@@ -412,8 +424,11 @@ test "request and response envelope validates ID and method encoding" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const req = try request(a, 4, "tools/list", .{ .object = .empty });
-    try std.testing.expect(std.mem.indexOf(u8, req, "\"id\":4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, req, "tools/list") != null);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}\n", req);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"quote\\\"\\n\",\"params\":\"line\\n\"}\n",
+        try request(a, 4, "quote\"\n", .{ .string = "line\n" }),
+    );
     try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}", 4)).result == .object);
     try std.testing.expectEqual(@as(i64, 3), (try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", 4)).wrong_id);
     try std.testing.expect((try validateResponse(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{},\"error\":{\"code\":-1,\"message\":\"bad\"}}", 4)) == .invalid);
