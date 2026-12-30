@@ -143,11 +143,15 @@ pub fn check() !void {
 /// SIGCHLD and other wakeups are drained and do not complete this task.
 pub fn awaitInterrupt(io: std.Io) !void {
     if (wakeFd() < 0) return error.WakeUnavailable;
-    var storage: [1]std.Io.Operation.Storage = undefined;
+    // Keep two cancellable reads outstanding. Zig 0.17.1's threaded batch
+    // fast-path executes a single nonblocking read directly, so one empty wake
+    // pipe would complete with WouldBlock and hot-loop here.
+    var storage: [2]std.Io.Operation.Storage = undefined;
     var batch = std.Io.Batch.init(&storage);
-    var vectors: [1][]u8 = undefined;
-    var byte: [1]u8 = undefined;
-    if (!addWake(&batch, 0, &vectors, &byte)) return error.WakeUnavailable;
+    var vectors: [2][1][]u8 = undefined;
+    var bytes: [2][1]u8 = undefined;
+    if (!addWake(&batch, 0, &vectors[0], &bytes[0]) or !addWake(&batch, 1, &vectors[1], &bytes[1]))
+        return error.WakeUnavailable;
     defer batch.cancel(io);
     while (true) {
         try check();
@@ -158,7 +162,8 @@ pub fn awaitInterrupt(io: std.Io) !void {
                 else => return error.WakeFailed,
             };
             try consumeWake();
-            if (!addWake(&batch, 0, &vectors, &byte)) return error.WakeUnavailable;
+            const index: usize = completion.index;
+            if (!addWake(&batch, @intCast(completion.index), &vectors[index], &bytes[index])) return error.WakeUnavailable;
         }
     }
 }
