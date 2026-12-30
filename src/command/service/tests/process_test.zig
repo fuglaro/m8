@@ -43,6 +43,47 @@ test "nested signal scopes share a wake notification" {
     try std.testing.expectEqual(@as(c_int, 0), @as(c_int, @intCast(try std.posix.poll(&fds, 0))));
 }
 
+test "interrupt wait blocks while idle and ignores child notifications" {
+    const posix = std.posix;
+    const io = std.testing.io;
+    const scope = process.Signals.init();
+    defer scope.deinit();
+
+    const Waiter = struct {
+        result: std.atomic.Value(u8) = .init(0),
+
+        fn run(self: *@This(), thread_io: std.Io) void {
+            var result: u8 = 0;
+            process.awaitInterrupt(thread_io) catch |err| {
+                result = if (err == error.Interrupted) 1 else 2;
+            };
+            self.result.store(result, .release);
+        }
+    };
+    var waiter: Waiter = .{};
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{ &waiter, io });
+    var joined = false;
+    defer {
+        if (!joined) {
+            posix.kill(@intCast(posix.system.getpid()), .TERM) catch {};
+            thread.join();
+        }
+    }
+    const before = std.Io.Clock.now(.cpu_process, io).nanoseconds;
+    std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+    const cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds - before;
+    try std.testing.expect(cpu < 60 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, 0), waiter.result.load(.acquire));
+
+    try posix.kill(@intCast(posix.system.getpid()), .CHLD);
+    std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    try std.testing.expectEqual(@as(u8, 0), waiter.result.load(.acquire));
+    try posix.kill(@intCast(posix.system.getpid()), .TERM);
+    thread.join();
+    joined = true;
+    try std.testing.expectEqual(@as(u8, 1), waiter.result.load(.acquire));
+}
+
 test "signal scope restores the complete previous action" {
     const posix = std.posix;
     var previous: posix.Sigaction = undefined;
