@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     const said_small = b.option(
         bool,
         "small",
-        "Build ReleaseSmall artifacts with debug symbols omitted; -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to card,z-machine",
+        "Build ReleaseSmall artifacts with debug symbols omitted; -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to card",
     ) orelse false;
     const minimal = core or said_minimal;
     const small = minimal or said_small;
@@ -46,11 +46,11 @@ pub fn build(b: *std.Build) void {
         "split",
         "Commands to build as programs of their own, comma-separated, or `all` (default: none, or what -Dsmall, -Dminimal or -Dcore name)",
     ) orelse if (core)
-        "cast,z-machine,munge,secure-shield,ask-shield,riff"
+        "cast,munge,secure-shield,ask-shield,riff"
     else if (minimal)
-        "cast,z-machine,munge,secure-shield,ask-shield"
+        "cast,munge,secure-shield,ask-shield"
     else if (small)
-        "card,z-machine"
+        "card"
     else
         "";
     const split = if (std.mem.eql(u8, said_split, "all")) every else said_split;

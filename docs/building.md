@@ -100,8 +100,9 @@ zig build -Dsplit=all
   * Nothing is lost: `m8 NAME` reaches it there.
   * Leaving one out altogether is not installing its
     program.
-* `small` with no `split` builds `card` and `z-machine`
-  apart. `cast` stays in `m8`; the `demo-provider` stays there too.
+* `small` with no `split` builds `card` apart. `z-machine`, `cast`,
+  and the `demo-provider` stay in `m8`. `-Dsplit=z-machine` can still
+  build z-machine apart explicitly.
   `-Dsmall=true -Dsplit=` says otherwise, and holds every command.
 * The names are the files in `src/command`: one file is one
   command, and what it keeps to itself is in a folder
