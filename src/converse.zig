@@ -975,10 +975,7 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             if (try continueAtControl(arena, ctx, opts, dirs, out, mode, &shown, &progress, turn.items, control_state)) |next|
                 return .{ .restart = next };
             if (stop_for_question) break :talking;
-            const notifications = try (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
-                @call(.never_inline, contextNotifications, .{ arena, records.items, answered.input_tokens })
-            else
-                contextNotifications(arena, records.items, answered.input_tokens));
+            const notifications = try contextNotifications(arena, records.items, answered.input_tokens);
             for (notifications) |notification| {
                 try show(arena, out, mode, &shown, notification);
                 try appendTurnRecord(arena, &records, &turn, notification);

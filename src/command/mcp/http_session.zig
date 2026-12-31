@@ -1,6 +1,5 @@
 //! Persistent HTTP session: one protocol owner, independently scoped socket and HTTP tasks.
 const std = @import("std");
-const builtin = @import("builtin");
 const api = @import("../../api.zig");
 const service = @import("../service.zig");
 const process = @import("../service/process.zig");
@@ -543,10 +542,7 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 owner.disconnectClient(i);
                 continue;
             }
-            try (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
-                @call(.never_inline, Owner.dispatch, .{ &owner, i })
-            else
-                owner.dispatch(i));
+            try owner.dispatch(i);
             if (cl.stream == null) continue;
             if (cl.done and cl.sent == cl.output.items.len and !cl.write_running) {
                 owner.closeClient(i);
@@ -622,10 +618,7 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                     if (t.kind == .initialize and owner.session == null) {
                         if (message.session) |sid| owner.session = try owner.session_arena.allocator().dupe(u8, sid);
                     }
-                    (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
-                        @call(.never_inline, Owner.event, .{ &owner, t, message.json })
-                    else
-                        owner.event(t, message.json)) catch |err| try owner.transferError(t, err);
+                    owner.event(t, message.json) catch |err| try owner.transferError(t, err);
                     break;
                 };
             },
