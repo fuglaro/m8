@@ -268,9 +268,15 @@ pub fn main(ctx: Ctx) !u8 {
         if (ctx.args.len < 3) return error.InvalidServiceLaunch;
         try validateSocketPath(ctx.args[1]);
         if (std.mem.indexOfAny(u8, ctx.args[1], "\r\n") != null) return error.InvalidSocketPath;
-        return process.supervise(ctx, ctx.args[2..], ctx.args[1]);
+        return if (comptime builtin.os.tag == .linux)
+            @call(.never_inline, process.supervise, .{ ctx, ctx.args[2..], ctx.args[1] })
+        else
+            process.supervise(ctx, ctx.args[2..], ctx.args[1]);
     }
-    if (std.mem.eql(u8, op, "connect")) return connectCommand(ctx, ctx.args[1..]);
+    if (std.mem.eql(u8, op, "connect")) return if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+        @call(.never_inline, connectCommand, .{ ctx, ctx.args[1..] })
+    else
+        connectCommand(ctx, ctx.args[1..]);
     if (std.mem.eql(u8, op, "send")) {
         const args = ctx.args[1..];
         if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
@@ -404,7 +410,10 @@ fn connectCommand(ctx: Ctx, args: []const []const u8) !u8 {
 }
 
 fn existingSocket(io: std.Io, path: []const u8) !?c_int {
-    return connectSocket(io, path) catch |err| {
+    return (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+        @call(.never_inline, connectSocket, .{ io, path })
+    else
+        connectSocket(io, path)) catch |err| {
         if (err == error.ConnectFailed) return null;
         return err;
     };

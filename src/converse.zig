@@ -916,7 +916,10 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             var stop_for_question = false;
             const thread_limit = @min(def.m8.parallel_threads orelse calls.len, calls.len);
             if (def.m8.parallelEnabled() and calls.len > 1 and thread_limit > 1) {
-                const parallel = try parallelBatch(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, calls, &records, &turn, &progress, opts, dirs, out, mode, &shown, &status, def.m8.parallel_wait orelse 0, thread_limit);
+                const parallel = try (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+                    @call(.never_inline, parallelBatch, .{ ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, calls, &records, &turn, &progress, opts, dirs, out, mode, &shown, &status, def.m8.parallel_wait orelse 0, thread_limit })
+                else
+                    parallelBatch(ctx, scratch, mob_dir, mob_st8_dir, shields, offered, def.tools, calls, &records, &turn, &progress, opts, dirs, out, mode, &shown, &status, def.m8.parallel_wait orelse 0, thread_limit));
                 control_state = parallel.control;
                 stop_for_question = parallel.stop_for_question;
             } else {
@@ -972,7 +975,11 @@ fn runContinued(handed: Ctx, opts: Options) !Step {
             if (try continueAtControl(arena, ctx, opts, dirs, out, mode, &shown, &progress, turn.items, control_state)) |next|
                 return .{ .restart = next };
             if (stop_for_question) break :talking;
-            for (try contextNotifications(arena, records.items, answered.input_tokens)) |notification| {
+            const notifications = try (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+                @call(.never_inline, contextNotifications, .{ arena, records.items, answered.input_tokens })
+            else
+                contextNotifications(arena, records.items, answered.input_tokens));
+            for (notifications) |notification| {
                 try show(arena, out, mode, &shown, notification);
                 try appendTurnRecord(arena, &records, &turn, notification);
                 try out.flush();

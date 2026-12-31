@@ -244,6 +244,79 @@ const Collect = struct {
 /// `h` is told `begin(sigil, value)`, `line()` as each content line opens,
 /// `text(bytes)` for what is on it, and `end()` once a record is over. What it
 /// is handed is only borrowed.
+fn parserHandlerErrors(comptime Handler: type) type {
+    const begin = if (comptime @hasDecl(Handler, "beginLocated"))
+        @TypeOf(Handler.beginLocated)
+    else
+        @TypeOf(Handler.begin);
+    return ParseError || errorType(begin) || errorType(@TypeOf(Handler.line)) ||
+        errorType(@TypeOf(Handler.text)) || errorType(@TypeOf(Handler.end));
+}
+
+fn errorType(comptime Method: type) type {
+    const return_type = @typeInfo(Method).@"fn".return_type.?;
+    return @typeInfo(return_type).error_union.error_set;
+}
+
+const ParserSink = struct {
+    context: *anyopaque,
+    beginFn: *const fn (*anyopaque, Sigil, []const u8, usize) anyerror!void,
+    lineFn: *const fn (*anyopaque) anyerror!void,
+    textFn: *const fn (*anyopaque, []const u8) anyerror!void,
+    endFn: *const fn (*anyopaque) anyerror!void,
+
+    fn from(handler: anytype) ParserSink {
+        const Adapter = ParserHandler(@TypeOf(handler.*));
+        return .{
+            .context = @ptrCast(handler),
+            .beginFn = Adapter.begin,
+            .lineFn = Adapter.line,
+            .textFn = Adapter.text,
+            .endFn = Adapter.end,
+        };
+    }
+
+    fn begin(self: ParserSink, record_sigil: Sigil, value: []const u8, line_no: usize) anyerror!void {
+        return self.beginFn(self.context, record_sigil, value, line_no);
+    }
+    fn line(self: ParserSink) anyerror!void {
+        return self.lineFn(self.context);
+    }
+    fn text(self: ParserSink, bytes: []const u8) anyerror!void {
+        return self.textFn(self.context, bytes);
+    }
+    fn end(self: ParserSink) anyerror!void {
+        return self.endFn(self.context);
+    }
+};
+
+fn ParserHandler(comptime Handler: type) type {
+    return struct {
+        fn get(context: *anyopaque) *Handler {
+            return @ptrCast(@alignCast(context));
+        }
+
+        fn begin(context: *anyopaque, record_sigil: Sigil, value: []const u8, line_no: usize) anyerror!void {
+            const handler = get(context);
+            if (comptime @hasDecl(Handler, "beginLocated"))
+                return handler.beginLocated(record_sigil, value, line_no)
+            else
+                return handler.begin(record_sigil, value);
+        }
+        fn line(context: *anyopaque) anyerror!void {
+            return get(context).line();
+        }
+        fn text(context: *anyopaque, bytes: []const u8) anyerror!void {
+            return get(context).text(bytes);
+        }
+        fn end(context: *anyopaque) anyerror!void {
+            return get(context).end();
+        }
+    };
+}
+
+/// The parser's state machine is shared by all consumers. Only its small
+/// callback adapter is specialized for the handler type.
 pub const Parser = struct {
     arena: Allocator,
     /// The spelling, once the first header has said, unless a caller already
@@ -259,7 +332,11 @@ pub const Parser = struct {
     open: bool = false,
     line_no: usize = 0,
 
-    pub fn feed(p: *Parser, bytes: []const u8, h: anytype) !void {
+    pub fn feed(p: *Parser, bytes: []const u8, handler: anytype) (parserHandlerErrors(@TypeOf(handler.*)))!void {
+        p.feedSink(bytes, ParserSink.from(handler)) catch |err| return @errorCast(err);
+    }
+
+    fn feedSink(p: *Parser, bytes: []const u8, h: ParserSink) anyerror!void {
         for (bytes) |b| {
             if (p.passing) {
                 if (p.cr) {
@@ -286,7 +363,11 @@ pub const Parser = struct {
 
     /// The end of the document: a last line with no newline is still a line,
     /// and its \r is still dropped.
-    pub fn finish(p: *Parser, h: anytype) !void {
+    pub fn finish(p: *Parser, handler: anytype) (parserHandlerErrors(@TypeOf(handler.*)))!void {
+        p.finishSink(ParserSink.from(handler)) catch |err| return @errorCast(err);
+    }
+
+    fn finishSink(p: *Parser, h: ParserSink) anyerror!void {
         p.cr = false;
         if (!p.passing and p.held.items.len > 0) {
             p.line_no += 1;
@@ -301,7 +382,7 @@ pub const Parser = struct {
     /// A content line whose opening has been seen in full is handed on now,
     /// rather than when it ends. Anything still in question waits for its
     /// newline, where `whole` says what is wrong with it.
-    fn early(p: *Parser, h: anytype) !void {
+    fn early(p: *Parser, h: ParserSink) anyerror!void {
         const mode = p.mode orelse return;
         const s = p.cur orelse return;
         if (!p.open or !s.takesContent()) return;
@@ -322,7 +403,7 @@ pub const Parser = struct {
         p.passing = true;
     }
 
-    fn packedRecord(p: *Parser, line: []const u8, h: anytype) !void {
+    fn packedRecord(p: *Parser, line: []const u8, h: ParserSink) anyerror!void {
         var decoded: std.ArrayList(u8) = .empty;
         try decoded.appendSlice(p.arena, header(.md));
         const arrow = "\u{21B5}";
@@ -356,12 +437,12 @@ pub const Parser = struct {
         p.open = false;
     }
 
-    fn whole(p: *Parser, line: []const u8, h: anytype) !void {
+    fn whole(p: *Parser, line: []const u8, h: ParserSink) anyerror!void {
         if (std.mem.startsWith(u8, line, "- ")) return p.packedRecord(line, h);
         return p.wholeBlock(line, h);
     }
 
-    fn wholeBlock(p: *Parser, line: []const u8, h: anytype) !void {
+    fn wholeBlock(p: *Parser, line: []const u8, h: ParserSink) anyerror!void {
         const line_no = p.line_no;
         if (line.len == 0) {
             p.open = false;
@@ -396,10 +477,7 @@ pub const Parser = struct {
                 return error.UnexpectedValue;
             }
             if (p.cur != null) try h.end();
-            if (comptime @hasDecl(@TypeOf(h.*), "beginLocated"))
-                try h.beginLocated(m.sigil, value, line_no)
-            else
-                try h.begin(m.sigil, value);
+            try h.begin(m.sigil, value, line_no);
             p.cur = m.sigil;
             p.open = true;
             return;

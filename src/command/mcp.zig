@@ -1,5 +1,6 @@
 //! MCP adapters are ordinary commands; the harness and service relay stay protocol-blind.
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("../api.zig");
 const client = @import("mcp/client.zig");
 const broker = @import("mcp/broker.zig");
@@ -20,7 +21,10 @@ fn run(ctx: api.Ctx) !u8 {
         return 2;
     }
     if (std.mem.eql(u8, ctx.args[0], "stdio") or std.mem.eql(u8, ctx.args[0], "stream")) {
-        return broker.run(ctx, ctx.args) catch |err| {
+        return (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+            @call(.never_inline, broker.run, .{ ctx, ctx.args })
+        else
+            broker.run(ctx, ctx.args)) catch |err| {
             try ctx.err.print("m8 mcp: {s}\n", .{@errorName(err)});
             return 1;
         };

@@ -172,5 +172,81 @@ Additional measured trials, all reverted:
 - `converse.contextNotifications` noinline: +136 B x86_64 ReleaseSmall.
 - `http_session.Owner.readClient` never-inline at its owner-loop call: +80 B x86_64 ReleaseSmall.
 - `http_session.Owner.disconnectClient` noinline: tied x86_64 and aarch64 ReleaseSmall.
+- `converse.Status.call` never-inline at its three runtime call sites: tied x86_64 ReleaseSmall.
 
-Both `zig build test-compile` and `zig build test-compile -Dsmall=true` passed with the retained change. `git diff --check` and `git diff --cached --check` pass. The rejected trials left no other project source modifications.
+### Symbol-guided parallel batch outlining
+
+Built an unstripped, production-profile analysis launcher and confirmed `converse.parallelBatch` was inlined into `converse.runContinued` on the current x86_64 build (no linked `parallelBatch` symbol). A never-inline call at the one parallel-batch dispatch is not beneficial on x86_64 (+160 B), but saves 408 B on aarch64-linux-musl ReleaseSmall (719,376 -> 718,968 B). Retained the call boundary only for Linux aarch64; x86_64 and macOS preserve the inline path. Matched current sizes: x86_64-linux-musl **839,056 B** (tie), aarch64-linux-musl **718,968 B** (−408 B), native aarch64 macOS **815,600 B** (tie). An unstripped arm64 symbol view now shows a separate 0x129c-byte `converse.parallelBatch` and `converse.runContinued` at 0x304c bytes.
+
+Both test-compile variants pass after this change. No full suite run was made; this changes only the call boundary, and earlier full-suite process-cleanup caveat remains.
+
+A second ARM-only inlining result outlines `contextNotifications` at its call site only on Linux aarch64. It saves another 8 B (718,968 -> 718,960 B) and ties x86_64-linux-musl (839,056 B) and native aarch64 macOS (815,600 B); the all-target noinline version previously grew x86_64 by 136 B. The two configured context-reminder tests passed with the targeted `zig build test -Dsmall=true -- --test-filter 'context reminder'`, and both test-compile variants pass. Current matched sizes: x86_64-linux-musl **839,056 B**, aarch64-linux-musl **718,960 B**, native macOS **815,600 B**.
+
+A third target-specific outline retains `Owner.dispatch` as never-inline only on Linux aarch64, at its runtime owner-loop call. It saves another 8 B (718,960 -> 718,952 B); x86_64 and macOS tie at their baselines. The unguarded noinline trial had grown x86_64 by 40 B. The focused `http session` test filter and both test-compile variants pass. Current matched sizes: x86_64-linux-musl **839,056 B**, aarch64-linux-musl **718,952 B**, native macOS **815,600 B**.
+
+Additional ARM-specific checks, reverted: `service.main` never-inline from its wrapper grew aarch64-linux-musl ReleaseSmall by 24 B; `http_session.Owner.readClient` never-inline at the owner-loop call grew aarch64 by 32 B; `Owner.start`, `Owner.failClient`, `Owner.failSession`, `Owner.transferError`, `Owner.closeTransfer`, `Owner.closeClient`, and `dispose` noinline tied; `Owner.cacheProfile` noinline grew 96 B; `Owner.expired` noinline grew 64 B. `Status.call`, `Progress.keep`, `appendCallAsides`, `closeCall`, `closeUnstarted`, `recordToolAnswers`, and `show` noinline trials all tied on aarch64. No change retained from these trials.
+
+### MCP broker outlining
+
+Symbol inspection showed `command.mcp.run` as a 0x1574-byte ARM function with `broker.run` inlined. Outlining the broker branch only on Linux aarch64 leaves `command.mcp.run` at 0x138 bytes and `command.mcp.broker.run` as a separate 0x1384-byte function, saving 112 B on aarch64-linux-musl ReleaseSmall (718,952 -> 718,840 B); x86_64 and macOS tie at 839,056 and 815,600 B. Outlining `client.run` too grows ARM by 56 B, outlining `stdio.run` within the broker grows 56 B, and outlining `http.run` grows 16 B, so only the outer broker boundary is retained. Both test-compile variants pass after the retained change.
+
+Current matched launcher sizes: x86_64-linux-musl **839,056 B**, aarch64-linux-musl **718,840 B**, native macOS **815,600 B**.
+
+### Service connect branch outlining
+
+Unstripped ARM symbols showed `service.main` was 0x3a50 bytes with `connectCommand` inlined; after the conditional outline, `service.main` is 0x1b08 and `connectCommand` is a separate 0x1c38 symbol. Outlining just the `connect` branch at its dispatch site only on Linux aarch64 saves 1,016 B (718,840 -> 717,824 B); x86_64 and native macOS tie. Outlining the `list` branch on ARM grows 424 B, `stop` grows 496 B, `connectOrStart` within `connectCommand` grows 832 B, `connectExisting` grows 240 B, `socketPath` grows 888 B, outlining `relayFd` from `connectCommand` grows 96 B, and outlining `process.launch` from `connectOrStart` grows 840 B, so those retain the inline path. Both test-compile variants pass with the connect-only conditional call. Current matched sizes: x86_64-linux-musl **839,056 B**, aarch64-linux-musl **717,824 B**, native macOS **815,600 B**.
+
+Outlining `process.supervise` at the service `--supervise` branch on Linux saves 136 B on x86_64 (839,056 -> 838,920 B) and 80 B on aarch64 (717,824 -> 717,744 B); macOS ties. Widening this call boundary to Linux-only therefore helps both Linux architectures. Both test-compile variants pass. Current matched sizes: x86_64-linux-musl **838,920 B**, aarch64-linux-musl **717,744 B**, native macOS **815,600 B**.
+
+### x86_64 URL retry hint outlining trial
+
+Outlining the inlined `Retry-After` parser only on Linux x86_64 grew the launcher by 80 B (838,920 -> 839,000 B), so it was reverted. The pure delta-seconds and HTTP-date test filters passed. Current retained sizes remain x86_64-linux-musl **838,920 B**, aarch64-linux-musl **717,744 B**, native macOS **815,600 B**.
+
+Both `zig build test-compile` and `zig build test-compile -Dsmall=true` passed with the retained changes. `git diff --check` and `git diff --cached --check` pass. The rejected trials left no other project source modifications.
+
+### Context handoff / next-pass direction
+
+The user committed their prior progress as `47dab63 Hones binary size`; do not rewrite or reset it. Current branch is `sizetune`. At the latest check, the user commit is still HEAD and these changes are uncommitted/unstaged: `dev/m8-size-hunt-further.md`, `src/command/mcp.zig`, `src/command/mcp/http_session.zig`, `src/command/service.zig`, and `src/converse.zig`. Preserve them.
+
+Latest matched ReleaseSmall/full-LTO launcher sizes: x86_64-linux-musl **838,920 B**, aarch64-linux-musl **717,744 B**, native aarch64 macOS **815,600 B**. Retained recent source boundaries:
+- `src/converse.zig`: `parallelBatch` and `contextNotifications` called never-inline only on Linux aarch64.
+- `src/command/mcp/http_session.zig`: `Owner.dispatch` called never-inline only on Linux aarch64; prior committed `Owner.event` x86_64-only outlining remains.
+- `src/command/mcp.zig`: broker run call never-inline only on Linux aarch64.
+- `src/command/service.zig`: `connectCommand` call never-inline only on Linux aarch64; `process.supervise` call never-inline on Linux x86_64 and aarch64.
+These produced the measured wins recorded above. The x86_64-only `Retry-After` parser outline was +80 B and reverted.
+
+Both test-compile variants passed after the retained source changes. Focused `http session`, `context reminder`, and URL pure date/delta test filters passed. No full suite was run; retain the earlier process-cleanup caveat and do not launch an unbounded suite without a reliable cleanup plan.
+
+**Next pass: focus x86_64-linux-musl ReleaseSmall, the primary target; do not spend time on ARM-only noinline sweeps unless a new symbol-backed hypothesis has a clear upside.** Latest unstripped x86_64 symbol view had `converse.runContinued` ~23.7 KB, `command.mcp.http_session.run` ~15.6 KB, `command.mcp.client.runInner` ~13.3 KB, `command.url-provider.runCurl` ~12.7 KB, and `command.service.run` ~16.3 KB after `process.supervise` outlining. Existing trials around many obvious helpers are recorded above. Find a concrete duplicated linked sequence by disassembling these functions and mapping repeated blocks/callsite expansions to source; do not infer duplication from source similarity alone. User asked to keep going and avoid pausing for routine progress reports. No user input is needed to continue.
+
+### Resume after 47dab63 — service and parser wins
+
+The user asked to continue the full measured hunt, putting updates only in `dev/PROGRESS_UPDATES.md` and requests for user input only in `dev/CONFIRM_LATER.md`. No input was needed. Existing uncommitted work from the prior handoff was preserved.
+
+#### Retained service call boundary
+
+In `src/command/service.zig`, `existingSocket` now calls `connectSocket` with `@call(.never_inline, ...)` only on Linux x86_64. The unstripped current-source analysis showed `connectSocket` had been inlined into `existingSocket`; making the boundary explicit reduced the matched x86_64 ReleaseSmall launcher from 838,920 to **838,824 B** (−96 B). On ARM Linux and native aarch64 macOS the guarded inline paths tie their baselines, **717,744 B** and **815,600 B** respectively.
+
+With the `connectSocket` boundary retained, other x86_64 service outlines were tried and reverted: `stopCommand` +368 B, `relayFd` +432 B, `connectOrStart` +920 B, and `connectExisting` +560 B. These left no project-source changes.
+
+#### Retained shared document parser state machine
+
+`src/m8/doc.zig` now routes the public generic `Parser.feed`/`finish` handler API through a small type-erased `ParserSink`. The state machine and block parser are no longer separately specialized for each handler type; per-handler adapters preserve `beginLocated` when available and preserve the typed union of parser and callback errors using `@errorCast` at the public boundary. No input, ordering, error, or streaming behavior was intentionally changed.
+
+The matched launcher reductions, measured after the x86_64-only service boundary, are:
+
+| Target/profile | Before parser | After parser | Reduction |
+|---|---:|---:|---:|
+| x86_64-linux-musl ReleaseSmall | 838,824 B | **828,936 B** | **9,888 B** |
+| aarch64-linux-musl ReleaseSmall | 717,744 B | **710,864 B** | **6,880 B** |
+| native aarch64 macOS ReleaseSmall | 815,600 B | **799,184 B** | **16,416 B** |
+
+Fresh unstripped x86_64 symbols show one shared `m8.doc.Parser.wholeBlock` (0x5ef) and `feedSink` (0x29b), with ~0x3d per-handler feed/finish wrappers. Before the refactor, multiple `wholeBlock` specializations were linked. A native 10.5 MB document through `m8 render` took about 0.47 s both before and after, with nearly identical retired instructions (~7.0 billion); this sample showed no measurable throughput regression.
+
+Focused `document` and `packed` test filters passed. Both `zig build test -Dsmall=true` and `zig build test` passed with the retained source changes. Both test-compile variants also passed. The host's `pgrep` could not enumerate processes (`Cannot get process list`); the successful test commands returned normally.
+
+#### Final symbol pass and diminishing returns
+
+The current unstripped analysis still shows the major remaining named code paths as `converse.runContinued` (~23.7 KB), `command.service.run` (~16.3 KB), `command.mcp.http_session.run` (~15.6 KB), `command.mcp.client.runInner` (~13.3 KB), and `command.url-provider.runCurl` (~12.7 KB). These paths and their obvious helpers have already received the documented outlining/duplication trials. Read-only reviews of converse/MCP and config/ledger/agent/toolbox/codec did not identify a new linked duplicate. Suggestions to outline `service.exchange.relayOutput` and `drain` were rejected because the current symbol file already shows one standalone helper for each, used at both stream callsites.
+
+At this point the concrete candidate queue is exhausted: dominant functions implement distinct behavior, the most plausible duplicated parser specialization has been removed, and the other current outlines mostly tie or grow. Further broad noinline sweeps would be low-signal and are considered diminishing returns. Current matched ReleaseSmall launcher sizes: **828,936 B** x86_64-linux-musl, **710,864 B** aarch64-linux-musl, **799,184 B** native aarch64 macOS. No commit was made.

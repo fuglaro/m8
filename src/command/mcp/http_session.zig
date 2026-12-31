@@ -543,7 +543,10 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                 owner.disconnectClient(i);
                 continue;
             }
-            try owner.dispatch(i);
+            try (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+                @call(.never_inline, Owner.dispatch, .{ &owner, i })
+            else
+                owner.dispatch(i));
             if (cl.stream == null) continue;
             if (cl.done and cl.sent == cl.output.items.len and !cl.write_running) {
                 owner.closeClient(i);
