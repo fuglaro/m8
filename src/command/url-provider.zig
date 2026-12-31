@@ -409,8 +409,8 @@ fn runCurl(ctx: Ctx, args: []const []const u8, forward_stdin: bool) !u8 {
             } else if (retry_seconds) |_| {
                 try ctx.err.writeAll(pending.items);
                 try ctx.err.writeAll(chunk);
-                if (pending.items.len > 0) retry_body_last = pending.items[pending.items.len - 1];
-                if (chunk.len > 0) retry_body_last = chunk[chunk.len - 1];
+                const tail = if (chunk.len > 0) chunk else pending.items;
+                if (tail.len > 0) retry_body_last = tail[tail.len - 1];
                 try ctx.err.flush();
                 pending.clearRetainingCapacity();
             } else {

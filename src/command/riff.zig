@@ -362,7 +362,7 @@ const Riff = struct {
         r.out.flush() catch {};
     }
 
-    fn loop(r: *Riff) !void {
+    noinline fn loop(r: *Riff) !void {
         var chunk: [4096]u8 = undefined;
         var held: usize = 0;
         while (!@atomicLoad(bool, &quit, .seq_cst)) {

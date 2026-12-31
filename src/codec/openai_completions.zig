@@ -372,16 +372,11 @@ fn callName(value: []const u8) []const u8 {
 /// what actually arrived — the same move `doc.detect` makes on stdin: decide
 /// from the first line, then commit.
 fn parse(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink) !api.Reply {
-    // The first line that says anything decides.
-    while (true) {
-        const raw = (try api.nextLine(arena, r)) orelse return .{};
-        const line = std.mem.trimEnd(u8, raw, "\r\n");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
-
-        if (std.mem.startsWith(u8, line, "data:") or std.mem.startsWith(u8, line, "event:"))
-            return events(arena, io, r, sink, line);
-        return whole(arena, io, r, sink, raw);
-    }
+    return switch (try api.responseStart(arena, r)) {
+        .empty => .{},
+        .events => |line| try events(arena, io, r, sink, line),
+        .whole => |raw| try whole(arena, io, r, sink, raw),
+    };
 }
 
 /// Server-sent events: each `data:` line carries a whole JSON fragment whose
@@ -424,14 +419,8 @@ fn events(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first
 }
 
 /// One JSON object, from a provider that answered all at once.
-fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
-    var body: std.ArrayList(u8) = .empty;
-    try body.appendSlice(arena, first);
-    const rest = try r.allocRemaining(arena, .unlimited);
-    try body.appendSlice(arena, rest);
-
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body.items, .{}) catch
-        return error.InvalidResponseJson;
+noinline fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
+    const v = try api.wholeJson(arena, r, first);
 
     if (errorOf(v)) |e| {
         try api.failed(arena, sink, e);

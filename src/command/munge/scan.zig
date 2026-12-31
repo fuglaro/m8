@@ -186,23 +186,16 @@ fn listed(ctx: Ctx, path: []const u8, config: read.PageConfig) ![]const u8 {
 /// named with the one thing that can be said about it without reading it —
 /// pages are a thing text has, and claiming them for a binary would be a lie.
 fn named(arena: Allocator, path: []const u8, held: ?[]const u8, len: u64, config: read.PageConfig) ![]const u8 {
-    const bytes = held orelse return std.fmt.allocPrint(arena, "{s} ({s})\n", .{
-        path,
-        try size(arena, len),
-    });
-    if (std.mem.indexOfScalar(u8, bytes, 0) != null) return std.fmt.allocPrint(
-        arena,
-        "{s} ({s})\n",
-        .{ path, try size(arena, len) },
-    );
-
-    const pages = try read.paginateConfig(arena, bytes, config);
-    return std.fmt.allocPrint(arena, "{s} ({s}, {d} lines, 1-{d} pages)\n", .{
-        path,
-        try size(arena, len),
-        pages[pages.len - 1].last_line,
-        pages.len,
-    });
+    if (held) |bytes| if (std.mem.indexOfScalar(u8, bytes, 0) == null) {
+        const pages = try read.paginateConfig(arena, bytes, config);
+        return std.fmt.allocPrint(arena, "{s} ({s}, {d} lines, 1-{d} pages)\n", .{
+            path,
+            try size(arena, len),
+            pages[pages.len - 1].last_line,
+            pages.len,
+        });
+    };
+    return std.fmt.allocPrint(arena, "{s} ({s})\n", .{ path, try size(arena, len) });
 }
 
 // ---------------------------------------------------------------- answering

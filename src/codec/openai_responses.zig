@@ -473,15 +473,11 @@ fn callName(value: []const u8) []const u8 {
 /// what actually arrived — the same move `doc.detect` makes on stdin: decide
 /// from the first line, then commit.
 fn parse(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink) !api.Reply {
-    while (true) {
-        const raw = (try api.nextLine(arena, r)) orelse return .{};
-        const line = std.mem.trimEnd(u8, raw, "\r\n");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
-
-        if (std.mem.startsWith(u8, line, "data:") or std.mem.startsWith(u8, line, "event:"))
-            return events(arena, io, r, sink, line);
-        return whole(arena, io, r, sink, raw);
-    }
+    return switch (try api.responseStart(arena, r)) {
+        .empty => .{},
+        .events => |line| try events(arena, io, r, sink, line),
+        .whole => |raw| try whole(arena, io, r, sink, raw),
+    };
 }
 
 /// Server-sent events may interleave output items. Only the earliest item
@@ -706,13 +702,8 @@ fn delta(built: *Building, v: std.json.Value) !void {
 }
 
 /// One JSON object, from a provider that answered all at once.
-fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
-    var body: std.ArrayList(u8) = .empty;
-    try body.appendSlice(arena, first);
-    try body.appendSlice(arena, try r.allocRemaining(arena, .unlimited));
-
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body.items, .{}) catch
-        return error.InvalidResponseJson;
+noinline fn whole(arena: Allocator, io: std.Io, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
+    const v = try api.wholeJson(arena, r, first);
     if (v != .object) return error.InvalidResponseObject;
     if (v.object.get("error")) |e| if (e != .null) {
         try fail(arena, sink, v);

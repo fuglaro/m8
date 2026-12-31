@@ -271,7 +271,12 @@ pub fn main(ctx: Ctx) !u8 {
         return process.supervise(ctx, ctx.args[2..], ctx.args[1]);
     }
     if (std.mem.eql(u8, op, "connect")) return connectCommand(ctx, ctx.args[1..]);
-    if (std.mem.eql(u8, op, "send")) return sendCommand(ctx, ctx.args[1..]);
+    if (std.mem.eql(u8, op, "send")) {
+        const args = ctx.args[1..];
+        if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+            return @call(.never_inline, sendCommand, .{ ctx, args });
+        return sendCommand(ctx, args);
+    }
     if (std.mem.eql(u8, op, "list")) return listCommand(ctx, ctx.args[1..]);
     if (std.mem.eql(u8, op, "stop")) return stopCommand(ctx, ctx.args[1..]);
     try ctx.err.print("m8 service: unknown operation '{s}' (expected connect, send, list, or stop)\n", .{op});

@@ -505,6 +505,25 @@ pub fn list(w: *std.Io.Writer) !void {
 /// an event stream carrying a whole response object in one event is the same
 /// thing again — so how big a buffer happens to be is no business of the
 /// caller's.
+pub const ResponseStart = union(enum) { empty, events: []const u8, whole: []const u8 };
+
+pub fn responseStart(arena: Allocator, r: *std.Io.Reader) !ResponseStart {
+    while (true) {
+        const raw = (try nextLine(arena, r)) orelse return .empty;
+        const line = std.mem.trimEnd(u8, raw, "\r\n");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        if (std.mem.startsWith(u8, line, "data:") or std.mem.startsWith(u8, line, "event:")) return .{ .events = line };
+        return .{ .whole = raw };
+    }
+}
+
+pub fn wholeJson(arena: Allocator, r: *std.Io.Reader, first: []const u8) !std.json.Value {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(arena, first);
+    try body.appendSlice(arena, try r.allocRemaining(arena, .unlimited));
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, body.items, .{}) catch error.InvalidResponseJson;
+}
+
 pub fn nextLine(arena: Allocator, r: *std.Io.Reader) !?[]const u8 {
     if (r.takeDelimiterInclusive('\n')) |line| {
         return line;

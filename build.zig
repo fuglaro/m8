@@ -123,12 +123,14 @@ pub fn build(b: *std.Build) void {
     b.step("zrun", "Play a story file").dependOn(&zrun_step.step);
 }
 
-/// Optimized Linux executables use LLD and full LTO. Debug LTO crashes LLVM
-/// in the supported Zig toolchain, so debug builds retain the ordinary linker.
+/// Optimized Linux executables use LLD. Full LTO is size-positive for
+/// ReleaseSmall, but grows the matched ReleaseSafe and ReleaseFast launcher.
+/// Debug LTO crashes LLVM in the supported Zig toolchain, so debug builds
+/// retain the ordinary linker.
 fn tuneLinker(exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
     if (target.result.os.tag == .linux and optimize != .debug) {
         exe.use_lld = true;
-        exe.lto = .full;
+        exe.lto = if (optimize == .small) .full else .none;
     }
 }
 

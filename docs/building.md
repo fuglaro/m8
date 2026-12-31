@@ -48,9 +48,11 @@ macOS uses its system libSystem.
 
 `-Dsmall=true` selects `ReleaseSmall` and strips debug symbols. On Darwin it
 also removes local symbols Mach-O retains after linking. Optimized Linux
-executables use LLD with full LTO; Debug builds do not, because LTO crashes in
-the supported Zig toolchain. `small` also changes the default wire formats
-and split commands, as described below.
+executables use LLD. `ReleaseSmall` uses full LTO, which reduces the measured
+small launcher; `ReleaseSafe` and `ReleaseFast` leave LTO off because it grew
+the matched launcher in those modes. Debug builds use the ordinary linker;
+LTO crashes in the supported Zig toolchain. `small` also changes the default
+wire formats and split commands, as described below.
 
 ### HTTP transport
 

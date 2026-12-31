@@ -28,6 +28,7 @@
 //! only what is written when the ledger says nothing.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const doc = @import("../m8/doc.zig");
 const sigil = @import("../m8/sigil.zig");
@@ -534,15 +535,14 @@ fn callName(value: []const u8) []const u8 {
 /// what actually arrived — the same move `doc.detect` makes on stdin: decide
 /// from the first line, then commit.
 fn parse(arena: Allocator, _: std.Io, r: *std.Io.Reader, sink: api.Sink) !api.Reply {
-    while (true) {
-        const raw = (try api.nextLine(arena, r)) orelse return .{};
-        const line = std.mem.trimEnd(u8, raw, "\r\n");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
-
-        if (std.mem.startsWith(u8, line, "data:") or std.mem.startsWith(u8, line, "event:"))
-            return events(arena, r, sink, line);
-        return whole(arena, r, sink, raw);
-    }
+    return switch (try api.responseStart(arena, r)) {
+        .empty => .{},
+        .events => |line| if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+            try @call(.never_inline, events, .{ arena, r, sink, line })
+        else
+            try events(arena, r, sink, line),
+        .whole => |raw| try whole(arena, r, sink, raw),
+    };
 }
 
 /// Server-sent events: a block is opened, deltaed and closed, and the message
@@ -625,13 +625,8 @@ fn event(built: *Building, v: std.json.Value) !Event {
 }
 
 /// One JSON object, from a provider that answered all at once.
-fn whole(arena: Allocator, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
-    var body: std.ArrayList(u8) = .empty;
-    try body.appendSlice(arena, first);
-    try body.appendSlice(arena, try r.allocRemaining(arena, .unlimited));
-
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body.items, .{}) catch
-        return error.InvalidResponseJson;
+noinline fn whole(arena: Allocator, r: *std.Io.Reader, sink: api.Sink, first: []const u8) !api.Reply {
+    const v = try api.wholeJson(arena, r, first);
     if (v != .object) return error.InvalidResponseObject;
     if (v.object.get("type")) |t| if (t == .string and std.mem.eql(u8, t.string, "error")) {
         try api.failed(arena, sink, v.object.get("error"));

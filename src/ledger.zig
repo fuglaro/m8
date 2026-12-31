@@ -517,20 +517,18 @@ fn walk(
                 };
             }
         }
-        const want: Part = switch (r.sigil) {
-            .agent => if (model.is(r.value) or breaks.at(reference.name)) {
-                try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
-                continue;
-            } else .body,
+        const want: ?Part = switch (r.sigil) {
+            .agent => if (model.is(r.value) or breaks.at(reference.name)) null else .body,
             .skill => .top,
-            else => {
-                try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
-                continue;
-            },
+            else => null,
+        };
+        const part = want orelse {
+            try appendExpanded(arena, &out, &provenance, try canonical(arena, top.mode, r), top.*, diagnostic != null);
+            continue;
         };
 
         const target = if (r.sigil == .agent) reference.name else r.value;
-        const direct_self = std.mem.eql(u8, target, top.name) and top.source_root.len > 0 and want == top.part;
+        const direct_self = std.mem.eql(u8, target, top.name) and top.source_root.len > 0 and part == top.part;
         const definition = if (config.authored(target))
             try config.definition(arena, io, scoped, target, if (direct_self) top.source_root else null)
         else
@@ -545,7 +543,7 @@ fn walk(
         const next_root = if (definition) |d| d.root else "";
 
         const identity = try pathKey(arena, target, next_root);
-        if (paths[@backingInt(want)].contains(identity)) {
+        if (paths[@backingInt(part)].contains(identity)) {
             if (diagnostic) |info| try setDiagnostic(arena, info, stack.items, r.value, target, "reference closes a cycle", "");
             return if (session.isGenerated(target)) Error.LineageLoops else Error.IncludeLoops;
         }
@@ -565,8 +563,8 @@ fn walk(
         };
         const parsed = located.records;
         const split = try Split.of(parsed);
-        const half = split.half(want);
-        const half_start = if (want == .top and half.len > 0) @as(usize, 1) else parsed.len - half.len;
+        const half = split.half(part);
+        const half_start = if (part == .top and half.len > 0) @as(usize, 1) else parsed.len - half.len;
         const parent = top.*;
         const edge_line = if (parent.at > 0 and parent.at - 1 < parent.lines.len) parent.lines[parent.at - 1] else 0;
         const via: ?*const Include = if (diagnostic != null) blk: {
@@ -582,7 +580,7 @@ fn walk(
             .starts_document = half.len == parsed.len,
             .mode = located.mode,
             .name = target,
-            .part = want,
+            .part = part,
             .source_root = next_root,
             .state_context = session.isGenerated(target) or session.isChat(target),
             .overlay = reference.params,
@@ -591,7 +589,7 @@ fn walk(
 
         // Nothing above is read again after this: appending may move the
         // frames, and `top` is a pointer into them.
-        try paths[@backingInt(want)].put(arena, identity, {});
+        try paths[@backingInt(part)].put(arena, identity, {});
         try stack.append(arena, next);
     }
 

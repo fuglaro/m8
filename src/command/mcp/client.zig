@@ -251,7 +251,7 @@ fn toolDetails(ctx: api.Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
-fn saveEmbedded(ctx: api.Ctx, mime: []const u8, encoded: []const u8) ![]const u8 {
+noinline fn saveEmbedded(ctx: api.Ctx, mime: []const u8, encoded: []const u8) ![]const u8 {
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(encoded) catch return Error.InvalidToolResult;
     const bytes = try ctx.arena.alloc(u8, size);

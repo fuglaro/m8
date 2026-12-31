@@ -64,10 +64,8 @@ fn writePipe(io: std.Io, fd: c_int, bytes: []const u8) !void {
 fn json(a: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value, .{});
 }
-fn equal(a: std.mem.Allocator, lhs: std.json.Value, rhs: std.json.Value) bool {
-    const x = json(a, lhs) catch return false;
-    const y = json(a, rhs) catch return false;
-    return std.mem.eql(u8, x, y);
+fn equal(_: std.mem.Allocator, lhs: std.json.Value, rhs: std.json.Value) bool {
+    return broker.sameValue(lhs, rhs);
 }
 fn queueBytes(a: std.mem.Allocator, queue: *std.ArrayList(u8), bytes: []const u8) !void {
     try queueBytesLimit(a, queue, bytes, frame_limit);
@@ -146,7 +144,7 @@ fn routeClientLine(ctx: api.Ctx, c: *Client, line: []const u8, next_id: *i64, up
 // Parse borrowed input before compaction. validEnvelope owns all retained strings.
 // Both the production task owner and the synchronous test adapter use this exact
 // newline framing path, including CR trimming and final unterminated EOF frames.
-fn frameClientInput(ctx: api.Ctx, client: *Client, bytes: []const u8, eof: bool, next_id: *i64, upstream_queue: *std.ArrayList(u8), init_result: std.json.Value) !bool {
+noinline fn frameClientInput(ctx: api.Ctx, client: *Client, bytes: []const u8, eof: bool, next_id: *i64, upstream_queue: *std.ArrayList(u8), init_result: std.json.Value) !bool {
     if (bytes.len > frame_limit -| client.input.items.len) return error.FrameLimit;
     try client.input.appendSlice(client.allocator(), bytes);
     while (true) {
@@ -484,13 +482,24 @@ fn stopOwner(ctx: api.Ctx, clients: []Client, tasks: *std.Io.Select(OwnerComplet
         group.cancel(ctx.io);
         watching[i] = false;
     };
-    while (tasks.cancel()) |completion| switch (completion) {
-        .accept => |result| if (result) |stream| stream.close(ctx.io) else |_| {},
+    while (tasks.cancel()) |completion| disposeOwnerCompletion(ctx.io, completion);
+    try failPending(ctx, clients, message);
+}
+
+fn disposeOwnerCompletion(io: std.Io, completion: OwnerCompletion) void {
+    switch (completion) {
+        .accept => |result| if (result) |stream| stream.close(io) else |_| {},
         .upstream_write => |write| std.heap.page_allocator.free(write.bytes),
         .client_write => |write| std.heap.page_allocator.free(write.bytes),
         else => {},
-    };
-    try failPending(ctx, clients, message);
+    }
+}
+
+fn completionClient(clients: []Client, generations: []const u64, slot: usize, generation: u64) ?*Client {
+    if (slot >= clients.len) return null;
+    const client = &clients[slot];
+    if (client.fd < 0 or generations[slot] != generation) return null;
+    return client;
 }
 
 fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_fd: c_int, init_result: std.json.Value, upstream_buffer: *std.ArrayList(u8), clients: []Client) !u8 {
@@ -505,12 +514,7 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
     };
     var storage: [capacity]OwnerCompletion = undefined;
     var tasks = std.Io.Select(OwnerCompletion).init(ctx.io, &storage);
-    defer while (tasks.cancel()) |completion| switch (completion) {
-        .accept => |result| if (result) |stream| stream.close(ctx.io) else |_| {},
-        .upstream_write => |write| std.heap.page_allocator.free(write.bytes),
-        .client_write => |write| std.heap.page_allocator.free(write.bytes),
-        else => {},
-    };
+    defer while (tasks.cancel()) |completion| disposeOwnerCompletion(ctx.io, completion);
     var upstream_pending: std.ArrayList(u8) = .empty;
     defer upstream_pending.deinit(std.heap.page_allocator);
     var upstream_chunk: [8192]u8 = undefined;
@@ -678,9 +682,7 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
                 upstream_pending.items.len -= used;
             },
             .client_read => |read| {
-                if (read.slot >= clients.len) continue;
-                var client = &clients[read.slot];
-                if (client.fd < 0 or generation[read.slot] != read.generation) continue;
+                var client = completionClient(clients, &generation, read.slot, read.generation) orelse continue;
                 client.read_running = false;
                 if (client.retiring) {
                     if (!client.write_running) releaseClient(client);
@@ -709,9 +711,7 @@ fn taskSessionLoop(ctx: api.Ctx, server: ?*std.Io.net.Server, in_fd: c_int, out_
             },
             .client_write => |write| {
                 defer std.heap.page_allocator.free(write.bytes);
-                if (write.slot >= clients.len) continue;
-                var client = &clients[write.slot];
-                if (client.fd < 0 or generation[write.slot] != write.generation) continue;
+                var client = completionClient(clients, &generation, write.slot, write.generation) orelse continue;
                 client.write_running = false;
                 client.write_inflight = 0;
                 if (client.retiring) {

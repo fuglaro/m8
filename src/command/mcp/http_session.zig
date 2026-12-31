@@ -1,5 +1,6 @@
 //! Persistent HTTP session: one protocol owner, independently scoped socket and HTTP tasks.
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("../../api.zig");
 const service = @import("../service.zig");
 const process = @import("../service/process.zig");
@@ -274,14 +275,14 @@ const Owner = struct {
         const caps = get(result, "capabilities") orelse return error.InvalidInitReply;
         if (version != .string or !std.mem.eql(u8, version.string, protocol) or caps != .object) return error.IncompatibleUpstreamProfile;
         if (self.profile) |original| {
-            if (!sameValue(get(original, "capabilities").?, caps)) return error.IncompatibleUpstreamProfile;
+            if (!broker.sameValue(get(original, "capabilities").?, caps)) return error.IncompatibleUpstreamProfile;
         } else {
             const a = self.profile_arena.allocator();
             self.profile = try std.json.parseFromSliceLeaky(std.json.Value, a, try json(a, result), .{ .allocate = .alloc_always });
         }
     }
 
-    fn finished(self: *Owner, t: *Transfer, completed: *http_request.Result) !void {
+    noinline fn finished(self: *Owner, t: *Transfer, completed: *http_request.Result) !void {
         const ex = &completed.reply;
         if (t.kind == .initialize and ex.session != null and self.session == null)
             self.session = try self.session_arena.allocator().dupe(u8, ex.session.?);
@@ -352,29 +353,6 @@ const Owner = struct {
         }
     }
 };
-
-fn sameValue(lhs: std.json.Value, rhs: std.json.Value) bool {
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
-    return switch (lhs) {
-        .null => true,
-        .bool => |v| v == rhs.bool,
-        .integer => |v| v == rhs.integer,
-        .float => |v| v == rhs.float,
-        .number_string => |v| std.mem.eql(u8, v, rhs.number_string),
-        .string => |v| std.mem.eql(u8, v, rhs.string),
-        .array => |v| blk: {
-            if (v.items.len != rhs.array.items.len) break :blk false;
-            for (v.items, rhs.array.items) |x, y| if (!sameValue(x, y)) break :blk false;
-            break :blk true;
-        },
-        .object => |v| blk: {
-            if (v.count() != rhs.object.count()) break :blk false;
-            var it = v.iterator();
-            while (it.next()) |entry| if (!sameValue(entry.value_ptr.*, rhs.object.get(entry.key_ptr.*) orelse break :blk false)) break :blk false;
-            break :blk true;
-        },
-    };
-}
 
 const ClientEvent = struct { slot: usize, generation: u64, result: anyerror!usize };
 const Peer = struct { slot: usize, generation: u64 };
@@ -641,7 +619,10 @@ pub fn run(ctx: api.Ctx, cfg: Config) !u8 {
                     if (t.kind == .initialize and owner.session == null) {
                         if (message.session) |sid| owner.session = try owner.session_arena.allocator().dupe(u8, sid);
                     }
-                    owner.event(t, message.json) catch |err| try owner.transferError(t, err);
+                    (if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+                        @call(.never_inline, Owner.event, .{ &owner, t, message.json })
+                    else
+                        owner.event(t, message.json)) catch |err| try owner.transferError(t, err);
                     break;
                 };
             },
@@ -688,7 +669,7 @@ test "direct local initialize preserves independent client IDs and cached profil
         try std.testing.expect(owner.clients[i].done);
         const reply = try broker.validEnvelope(a, std.mem.trimEnd(u8, owner.clients[i].output.items, "\n"));
         try std.testing.expectEqualStrings("same-id", get(reply, "id").?.string);
-        try std.testing.expect(sameValue(profile, get(reply, "result").?));
+        try std.testing.expect(broker.sameValue(profile, get(reply, "result").?));
     }
 }
 
@@ -699,8 +680,8 @@ test "recovery capabilities compare structurally rather than JSON key order" {
     const one = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tools\":{},\"resources\":{\"subscribe\":false}}", .{});
     const two = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"resources\":{\"subscribe\":false},\"tools\":{}}", .{});
     const different = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tools\":{}}", .{});
-    try std.testing.expect(sameValue(one, two));
-    try std.testing.expect(!sameValue(one, different));
+    try std.testing.expect(broker.sameValue(one, two));
+    try std.testing.expect(!broker.sameValue(one, different));
 }
 
 test "initialization cache rejects recovery changes and retains original identity" {

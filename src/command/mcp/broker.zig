@@ -65,16 +65,16 @@ fn writeReply(a: std.mem.Allocator, id: std.json.Value, outcome: Outcome) ![]con
     try s.beginObject();
     try s.objectField("jsonrpc");
     try s.write("2.0");
+    if (outcome != .cancelled) {
+        try s.objectField("id");
+        try s.write(id);
+    }
     switch (outcome) {
         .result => |value| {
-            try s.objectField("id");
-            try s.write(id);
             try s.objectField("result");
             try s.write(value);
         },
         .rpc_error => |failure| {
-            try s.objectField("id");
-            try s.write(id);
             try s.objectField("error");
             try s.beginObject();
             try s.objectField("code");
@@ -119,6 +119,30 @@ pub fn forwarded(a: std.mem.Allocator, request: std.json.Value, id: i64) ![]cons
     return std.json.Stringify.valueAlloc(a, copy, .{});
 }
 
+/// Compare JSON values structurally, independent of object member order.
+pub fn sameValue(lhs: std.json.Value, rhs: std.json.Value) bool {
+    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
+    return switch (lhs) {
+        .null => true,
+        .bool => |v| v == rhs.bool,
+        .integer => |v| v == rhs.integer,
+        .float => |v| v == rhs.float,
+        .number_string => |v| std.mem.eql(u8, v, rhs.number_string),
+        .string => |v| std.mem.eql(u8, v, rhs.string),
+        .array => |v| blk: {
+            if (v.items.len != rhs.array.items.len) break :blk false;
+            for (v.items, rhs.array.items) |x, y| if (!sameValue(x, y)) break :blk false;
+            break :blk true;
+        },
+        .object => |v| blk: {
+            if (v.count() != rhs.object.count()) break :blk false;
+            var it = v.iterator();
+            while (it.next()) |entry| if (!sameValue(entry.value_ptr.*, rhs.object.get(entry.key_ptr.*) orelse break :blk false)) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
 /// The same local roots are advertised by both persistent transports.
 pub fn roots(ctx: api.Ctx) !std.json.Value {
     var list: std.json.Array = .init(ctx.arena);
@@ -136,6 +160,17 @@ pub fn roots(ctx: api.Ctx) !std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(ctx.arena, "roots", .{ .array = list });
     return .{ .object = result };
+}
+
+test "JSON value equality ignores object member order but preserves JSON types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const left = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"outer\":{\"a\":1,\"b\":[true,null]},\"label\":\"x\"}", .{});
+    const reordered = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"label\":\"x\",\"outer\":{\"b\":[true,null],\"a\":1}}", .{});
+    const different = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"label\":\"x\",\"outer\":{\"b\":[true,null],\"a\":1.0}}", .{});
+    try std.testing.expect(sameValue(left, reordered));
+    try std.testing.expect(!sameValue(left, different));
 }
 
 test "MCP stdio messages are newline delimited JSON" {
