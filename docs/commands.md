@@ -50,8 +50,11 @@ m8 :crew/cody/+/tduyxbutjb -- "Tell me more."
 ```
 
 * `:MOB/AGENT` sits where a command would as convenience shorthand for `say`.
-  The launcher form puts `--` after the address and joins following words as
-  the prompt. Explicit `say` takes one quoted prompt argument without a separator:
+  Put `--` after the address for normal output, or `---` for just the unwrapped
+  reply (`say --answer --unwrap`). Both join following words as the prompt and
+  append redirected stdin as prose. For example:
+  `m8 :crew/cody --- "Summarize this:" <notes.txt`.
+  Explicit `say` can take one quoted prompt argument without a separator:
   `m8 say :crew/cody "tell me"`.
 * A bare `m8` shows help. There is no global/default chat and no `@` address.
 * An address explicitly names an agent's chat, a subchat, or an immutable turn:
@@ -72,9 +75,7 @@ m8 :crew/cody/+/tduyxbutjb -- "Tell me more."
   * A tool left without an answer is not automatically rerun: its side effects
     may already have happened.
 * A trailing `:` asks without advancing the chat. `-` starts from the authored
-  agent; `=` starts from the chat's parent. In launcher shorthand only, a
-  separate `--` after the address introduces prompt words. Explicit `say` takes
-  one quoted prompt argument directly.
+  agent; `=` starts from the chat's parent.
 * Compose the addressed run from filters when needed:
   `m8 say --no-send :crew/cody "hi" | m8 send | m8 tag :crew/cody`.
 * Every agent belongs to one mob: `mobs/crew/cody.md`. Agent definitions may

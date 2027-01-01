@@ -1,6 +1,9 @@
 # Building
 
-`zig build` makes one binary with every command in it. Everything below is a
+`zig build` makes the small build by default: a `ReleaseSmall` launcher with
+`card` beside it and the reduced default wire formats. Use
+`zig build -Dsmall=false` for the previous default build: the requested optimization mode,
+every wire format, and every command in the launcher. Everything below is a
 choice about what goes where, and none of it changes the command line or the
 stored data. [dev/SIZE_REPORT.md](../dev/SIZE_REPORT.md) reads the result.
 

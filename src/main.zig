@@ -43,26 +43,28 @@ fn overview(w: *std.Io.Writer) !void {
         \\m8 - the composable agentic shell harness
         \\
         \\  m8 :MOB/AGENT[:|-|=] [-r] [-v] [-- PROMPT]
+        \\  m8 :MOB/AGENT[:|-|=] [-v] --- [PROMPT]
         \\  m8 COMMAND [ARGS]
         \\
         \\CHATS:
         \\
         \\:MOB/AGENT is shorthand for `m8 say -i`: prompt text and stdin
-        \\prose are submitted. Put -- before a prompt given as arguments.
-        \\Use -r to render off-terminal and -v for progress on stderr.
+        \\prose are submitted. Use `--` for normal output or `---` for just
+        \\the unwrapped reply (`say --answer --unwrap`). Both accept stdin.
+        \\Use -r with normal output to render off-terminal, and -v for progress on stderr.
         \\
         \\:demo/mathy talks to that agent's own chat and moves it on.
         \\An address is always explicit: bare m8 shows this page, not a chat.
         \\A subchat forks from its parent; `:` asks without advancing it,
         \\`-` starts from its authored agent, and `=` starts from its parent.
         \\With no prompt, either resets the chat. The prompt separator is a
-        \\separate `--` after the address.
+        \\separate `--` or `---` after the address.
         \\
         \\An address alone at a terminal opens the configured `tui`; by default
         \\it is riff, sending each message with `m8 say -r -v -i :MOB/AGENT`.
         \\
         \\  m8 :demo/mathy -- "Tell me about the Riemann Sphere."
-        \\  m8 :demo/mathy -- "Tell me more."
+        \\  m8 :demo/mathy --- "And in one sentence?"
         \\  m8 :demo/mathy//aside -- "A different thought."
         \\
         \\COMPOSITION:
@@ -135,7 +137,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // The launcher owns its overview. Only the first word is reserved; a
-    // prompt's `--help` is prose after its required `--` separator.
+    // prompt's `--help` is prose after its separator.
     if (command.api.wantsHelp(@ptrCast(args))) {
         try overview(out);
         try siblings(io, arena, init.environ_map, self, out);
@@ -205,17 +207,22 @@ pub fn main(init: std.process.Init) !u8 {
         while (rest.len > 0 and (std.mem.eql(u8, rest[0], "-r") or
             std.mem.eql(u8, rest[0], "-v") or std.mem.eql(u8, rest[0], "-vv"))) : (rest = rest[1..])
             try say.append(arena, rest[0]);
+        if (rest.len > 0) {
+            if (std.mem.eql(u8, rest[0], "---")) {
+                try say.appendSlice(arena, &.{ "--answer", "--unwrap" });
+            } else if (!std.mem.eql(u8, rest[0], "--")) {
+                try err.writeAll("m8: put -- or --- before what you want to say\n");
+                try err.flush();
+                return 1;
+            }
+        }
         // A supplied prompt needs no terminal submission. Redirected prose
         // still follows it; without a prompt, a terminal may collect one.
         if (rest.len <= 1 or !try std.Io.File.stdin().isTty(io)) try say.append(arena, "-i");
         try say.append(arena, word);
-        if (rest.len > 0) {
-            if (!std.mem.eql(u8, rest[0], "--")) {
-                try err.writeAll("m8: put -- before what you want to say\n");
-                try err.flush();
-                return 1;
-            }
-            if (rest.len > 1) try say.append(arena, try std.mem.join(arena, " ", rest[1..]));
+        if (rest.len > 1) {
+            try say.append(arena, "--");
+            try say.append(arena, try std.mem.join(arena, " ", rest[1..]));
         }
         line = say.items;
     }

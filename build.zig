@@ -18,8 +18,8 @@ pub fn build(b: *std.Build) void {
     const said_small = b.option(
         bool,
         "small",
-        "Build ReleaseSmall artifacts with debug symbols omitted; -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to card",
-    ) orelse false;
+        "Build ReleaseSmall artifacts with debug symbols omitted (default: true); -Dformats then defaults to openai-responses,anthropic-messages,openai-completions and -Dsplit to card",
+    ) orelse true;
     const minimal = core or said_minimal;
     const small = minimal or said_small;
     const optimize: std.builtin.OptimizeMode = if (small) .ReleaseSmall else requested_optimize;

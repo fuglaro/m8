@@ -128,7 +128,7 @@ An address names an agent's chat, and saying something to it moves the chat on:
 
 ```bash
 m8 :crew/cody -- "Tell me about the Riemann Sphere."
-m8 :crew/cody -- "Tell me more."
+m8 :crew/cody --- "And in one sentence?"          # just the reply on stdout
 m8 :crew/cody//aside -- "And the Möbius strip?"     # a subchat, forked
 ```
 

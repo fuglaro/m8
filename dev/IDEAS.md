@@ -1,5 +1,6 @@
 # IDEAS
 
+* helps use demo/mathy but switch to ELIZA.
 * Feature list in README - "Here's what we have squeezed into the wee beastie".
 * zork provider which self downloads free games?
 * make .m8st8/mobs/shared/skills/spawn.md nice and discoverable via pre-existing agent-harnesses.

@@ -93,6 +93,40 @@ const Setup = struct {
     }
 };
 
+test "launcher --- writes only the reply and retains shorthand stdin and storage" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Setup.init(a);
+    defer {
+        s.env.deinit();
+        removeTree(s.root) catch {};
+    }
+
+    const words = try s.run(&.{ ":demo/echo", "---", "--help", "me" });
+    try t.expect(words.ok);
+    try t.expectEqualStrings("--help me\n", words.out);
+    try t.expectEqualStrings("", words.err);
+
+    const pointer_path = try path(a, &.{ s.root, "project/mobs/demo/.chats/echo/+.md" });
+    const prior = try std.Io.Dir.cwd().readFileAlloc(io, pointer_path, a, .limited(1 << 20));
+    const piped = try std.process.run(a, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf '%s' 'piped notes' | \"$@\"", "submit", s.executable, ":demo/echo", "---", "Summarize:" },
+        .cwd = .{ .path = s.root },
+        .environ_map = &s.env,
+    });
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, piped.term);
+    try t.expectEqualStrings("Summarize:\npiped notes\n", piped.stdout);
+    try t.expectEqualStrings("", piped.stderr);
+    const current = try std.Io.Dir.cwd().readFileAlloc(io, pointer_path, a, .limited(1 << 20));
+    try t.expect(!std.mem.eql(u8, prior, current));
+
+    const normal = try s.run(&.{ ":demo/echo", "--", "normal output" });
+    try t.expect(normal.ok);
+    try t.expect(std.mem.indexOf(u8, normal.out, "* :robot::") != null);
+}
+
 test "launcher persists storage, resets sessions, and inherits roots in delegated children" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
